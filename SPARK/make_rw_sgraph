@@ -29,6 +29,8 @@ sub write_sgraph {
     print "                                                  NETS row (they take room)\n";
     print "  BLOCKAGE <x0> <y0> <x1> <y1>                    a macro's halo (set_macro_halo) or a\n";
     print "                                                  placement blockage: no cell goes there\n";
+    print "  LAYER <name> <num> <H|V> <pitch>                each routing layer, bottom up: its\n";
+    print "                                                  direction and route pitch (the track supply)\n";
  }else {
     my $outFile = $TOP_MODULE.".sgraph";
     for(my $i=0; $i<$noOfArguments; $i++){
@@ -227,6 +229,21 @@ sub write_sgraph {
         push(@buf, "BLOCKAGE @$_\n") foreach ( @blkg );
         print "INFO-SPK-WR_SG : 004 : " . scalar(@blkg) . " placement blockage(s) written as BLOCKAGE\n" if ( @blkg );
     }
+    #<!-- the routing layers, bottom up: what a reader estimating congestion
+    #     needs for the track supply (1 / pitch per direction), from the tech
+    #     LEF electron already read -- so it need not find and read that LEF
+    #     itself, which a reader in another container may not even see.
+    #     Pitch is the route pitch (PITCHY on a horizontal layer), in DBU. -->
+    my @rl = sort { ($PTDB{$a}->dbTechGetLayerNum // 0) <=> ($PTDB{$b}->dbTechGetLayerNum // 0) }
+             grep { ($PTDB{$_}->dbTechGetLayerType // "") eq "ROUTING" } keys %PTDB;
+    my $nLay = 0;
+    foreach my $l ( @rl ) {
+        my $dir = $PTDB{$l}->dbTechGetLayerDir // ""; my $p = $PTDB{$l}->dbTechGetLayerRoutePitch;
+        next unless ( $dir =~ /^(H|V)/i && defined $p && $p =~ /^[\d.]+$/ && $p > 0 );
+        push(@buf, sprintf("LAYER %s %d %s %.4f\n", $l, $PTDB{$l}->dbTechGetLayerNum // 0, uc(substr($dir, 0, 1)), $p * $dbu));
+        $nLay++;
+    }
+    print "INFO-SPK-WR_SG : 006 : $nLay routing layer(s) written as LAYER\n" if ( $nLay );
     my %refs = map { $_ => 1 } keys %PLDB;
     foreach my $o ( keys %COMP_ALREADY ) {
         next if ( exists $onRow{$o} || !exists $CADB{$o} );
