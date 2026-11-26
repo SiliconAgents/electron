@@ -8,6 +8,7 @@
   plan_place try    <plan dir> ungroup <parent module> <child module>
   plan_place try    <plan dir> control <module>
   plan_place explore <plan dir> [--modules 2] [--target 0.9] [--no_size]
+  plan_place apply  --kb <dir> --netlist <v> --top <m> --out <dir> [--growth <file>]
   plan_place status <plan dir>
   plan_place stop   <plan dir>
 
@@ -41,6 +42,12 @@ the moved paths sized (size moved), blame again.  Kept if it beats the
 noise; every try goes to the knowledge base.  A rejected change is not
 undone in the session (v1 has no regroup): the plan leaves it out and the
 next try is measured from where the session is.
+
+apply carries a plan to another netlist -- the same tile after an RTL change:
+explore saves what it kept to <kb>/place_actions.jsonl keyed by structure (a
+module's base name without synthesis's __vN, its fingerprint), and apply
+matches the new netlist against them and writes the ungroups, the growth file
+and a cell-placer wrapper that make place PLACE_PLAN=<kb> uses.
 
 explore starts from Photon's analyze (which names each congested module's
 cause and the actions for it) and tries those actions on the live placement,
@@ -756,9 +763,15 @@ def cmd_try(a):
 #       2. contents  ungroup the children analyze names (walls), and/or the
 #                    cell pass with linear wirelength (wire-heavy) -- each an
 #                    -only re-place of the module, about a minute
-#       3. size      if it is still over the target, more area for it through
-#                    -block_growth: a full re-place (a block below the top
-#                    keeps its box in anything less), 20-30 min on 3M cells
+#       3. size      if it is still over the target by enough to show
+#                    (area need >= --min_growth), more area through
+#                    -block_growth.  A block below the top keeps its box in
+#                    anything less than a full re-place, and a full re-place has
+#                    noise of its own, so every module's size step is batched
+#                    into one pair at the end: a full re-place at the tile's own
+#                    growth (the control) and one with every queued factor,
+#                    each module judged against its own control measure
+#                    (-jobs for both, about 6 min each on 3M cells)
 #
 #     Each try is measured on that module (Photon analyze restricted to it:
 #     overflow, mean demand/supply), the die (congest) and timing (the moved
@@ -838,6 +851,26 @@ def explore_try(d, s, tag, lines, inst, depth, before, note):
     return rec
 
 
+def explore_full(d, s, tag, lines, targets):
+    """a full re-place, then each queued module measured: {die, tns, wns, mods: {module: analyze row}}"""
+    pos = log_size(d)
+    te = session_cmd(d, s, lines + [f"write_moves -all -output {d}/{tag}.moves"], tag, timeout=14400)
+    errs = [l for l in log_since(d, pos).splitlines() if re.search(r"ERR-TST-(UNGROUP|HR_PL_ALL)|ERR-SPK-WR_MOVES", l)]
+    if errs:
+        log(d, f"   {tag} refused in the session: {errs[-1][9:]}"); return None
+    t1 = time.time()
+    pq(s, f"moveby {d}/{tag}.moves")
+    tm = metrics([l for l in pq(s, "size moved 2") if "now:" in l]) or now(s)
+    mods = {}
+    for q in targets:
+        m = measure_module(d, s, q["inst"], q["depth"])
+        if m:
+            mods[q["module"]] = m
+    r = {"tns": tm["tns"], "wns": tm["wns"], "die": die_demand(s), "mods": mods}
+    log(d, f"   {tag}: die {r['die']}%, TNS {r['tns']:.1f}   [electron {te:.0f} s, photon {time.time() - t1:.0f} s]")
+    return r
+
+
 def judge(d, s, before, after, noise, tns_tol):
     if not after or after["overflow"] is None:
         return "invalid"
@@ -879,6 +912,7 @@ def cmd_explore(a):
     place = s.get("place_args", PLACE_ARGS); extra = s.get("place_extra", "")
     base_growth_file = growth_file_of(place)
     growth = read_growth(base_growth_file); growth.update(s["growth"])
+    size_q = []
     for t in todo:
         mdef, inst = t["module"], t["inst"]; depth = inst.count("/") + 1
         only = f"hier_place_all -only {mdef} --keep_shapes {place} {extra} -floorplan_spec {s['spec']}"
@@ -935,49 +969,63 @@ def cmd_explore(a):
                 else:
                     explore_try(d, s, tag("back"), [only], inst, depth, None, "the cell pass as before")   # put the plain placement back
                 save(d, s)
-        # 3. size, if still over the target
+        # 3. size, if still over the target: queued, all modules in one full re-place pair
         m_now = measure_module(d, s, inst, depth)
         if a.no_size or not m_now or m_now["mean"] <= a.target:
             continue
         need = m_now.get("area_need_after_best") or m_now.get("area_need") or 1.0
-        f = min(a.max_growth, max(1.15, need))
+        #<!-- a module needing little more area cannot show it: a full re-place
+        #     moved one small module's overflow 39% by itself, and a x1.2 step
+        #     spent 16 minutes inside that noise -->
+        if need < a.min_growth:
+            log(d, f"   size: area need x{need:.2f}, under --min_growth {a.min_growth}: not tried (a full re-place could not resolve it)")
+            continue
+        f = min(a.max_growth, need)
         chain = [paths[p] for p in sorted(paths, key=len) if inst == p or inst.startswith(p + "/")]
         base = next((growth[m] for m in reversed(chain) if m in growth), 1.0)
-        g = round(base * f, 3)
-        gfile = os.path.join(d, "plan.block_growth")
-        g2 = dict(growth); g2[mdef] = g
-        with open(gfile, "w") as fh:
-            fh.write("# plan_place explore: the tile's -block_growth plus the factors explore kept\n")
-            for k, v in g2.items():
-                fh.write(f"{k}\t{v}\n")
-        full = re.sub(r"-block_growth\s+\S+", f"-block_growth {gfile}", place) if "-block_growth" in place else place + f" -block_growth {gfile}"
-        #<!-- a full re-place moves everything, with noise of its own: compare
-        #     the grown one with a full re-place at the tile's own growth, not
-        #     with the -only state the contents tries left.  The first cut did
-        #     not, and rejected x1.6 on an overflow change inside that noise. -->
-        gctl = os.path.join(d, "control.block_growth")
+        size_q.append({"module": mdef, "inst": inst, "depth": depth, "need": need, "f": f, "g": round(base * f, 3),
+                       "base": base, "noise": noise, "cur": dict(cur)})
+        log(d, f"   size: area need x{need:.2f} after contents; queued x{f:.2f} ({mdef} growth {base} -> {round(base * f, 3)})")
+    #<!-- the size steps, batched: one full re-place at the tile's own growth (the
+    #     control: a full re-place moves everything and has noise of its own),
+    #     then one with every queued module's growth.  Each module is judged
+    #     against its own measure in the control.  Two full re-places for the
+    #     whole run instead of two per module (16 min each on 3M cells). -->
+    if size_q:
+        jobs = f" -jobs {a.jobs}" if a.jobs > 1 else ""
+        def full_place(gfile):
+            pl = re.sub(r"-block_growth\s+\S+", f"-block_growth {gfile}", place) if "-block_growth" in place else place + f" -block_growth {gfile}"
+            return ["edit_module --top", f"hier_place_all {pl} {extra}{jobs} -floorplan_spec {s['spec']}"]
+        gctl = os.path.join(d, "control.block_growth"); gtry = os.path.join(d, "try.block_growth")
         with open(gctl, "w") as fh:
             for k, v0 in growth.items():
                 fh.write(f"{k}\t{v0}\n")
-        fullc = re.sub(r"-block_growth\s+\S+", f"-block_growth {gctl}", place) if "-block_growth" in place else place + f" -block_growth {gctl}"
-        log(d, f"   size: area need x{need:.2f} after contents; a full re-place as it is first (the control), then x{f:.2f} ({mdef} growth {base} -> {g})")
-        fc = explore_try(d, s, tag("fullctl"), ["edit_module --top", f"hier_place_all {fullc} {extra} -floorplan_spec {s['spec']}"],
-                         inst, depth, cur, "full re-place, growth unchanged")
-        fnoise = dict(noise)
-        if fc:
-            fnoise = {"overflow": max(noise.get("overflow", 0.0), abs(fc["overflow"] - cur["overflow"]) / max(1.0, cur["overflow"])),
-                      "tns": max(noise.get("tns", 0.0), abs(fc["tns"] - cur["tns"]) / max(1e-9, abs(cur["tns"])))}
-            log(d, f"   full re-place noise: overflow {fnoise['overflow'] * 100:.1f}%, TNS {fnoise['tns'] * 100:.1f}%")
-            cur = {k: fc[k] for k in ("overflow", "mean", "die", "tns")}
-            s["explore"].append(dict(fc, module=mdef, action="full re-place control", verdict="noise")); save(d, s)
-        r = explore_try(d, s, tag("size"), ["edit_module --top", f"hier_place_all {full} {extra} -floorplan_spec {s['spec']}"],
-                        inst, depth, cur, f"block growth x{f:.2f}")
-        v = judge(d, s, cur, r, fnoise, a.tns_tol)
-        log(d, f"   size x{f:.2f}: {v}" + (f"; it needs x{need:.2f}, more than --max_growth {a.max_growth}: the parent's area is the next question" if need > a.max_growth else ""))
-        s["explore"].append(dict(r or {}, module=mdef, action=f"growth x{f:.2f}", growth=g, verdict=v))
-        if v == "kept":
-            growth[mdef] = g; s["growth"][mdef] = g
-            cur = {k: r[k] for k in ("overflow", "mean", "die", "tns")}
+        with open(gtry, "w") as fh:
+            g2 = dict(growth); g2.update({q["module"]: q["g"] for q in size_q})
+            for k, v0 in g2.items():
+                fh.write(f"{k}\t{v0}\n")
+        n0 = len(s["explore"])
+        log(d, f"explore size: {len(size_q)} module(s) in one pair of full re-places: " + ", ".join(f"{q['module']} x{q['f']:.2f}" for q in size_q))
+        fc = explore_full(d, s, f"x{n0}_fullctl", full_place(gctl), size_q)
+        ft = explore_full(d, s, f"x{n0}_size", full_place(gtry), size_q) if fc else None
+        for q in size_q:
+            if not fc or not ft or q["module"] not in fc["mods"] or q["module"] not in ft["mods"]:
+                s["explore"].append({"module": q["module"], "action": f"growth x{q['f']:.2f}", "verdict": "invalid"}); continue
+            c = fc["mods"][q["module"]]; t = ft["mods"][q["module"]]
+            before = {"overflow": c["overflow_um"], "mean": c["mean"], "die": fc["die"], "tns": fc["tns"]}
+            after = {"overflow": t["overflow_um"], "mean": t["mean"], "die": ft["die"], "tns": ft["tns"]}
+            fnoise = {"overflow": max(q["noise"].get("overflow", 0.0), abs(c["overflow_um"] - q["cur"]["overflow"]) / max(1.0, q["cur"]["overflow"])),
+                      "tns": max(q["noise"].get("tns", 0.0), abs(fc["tns"] - q["cur"]["tns"]) / max(1e-9, abs(q["cur"]["tns"])))}
+            v = judge(d, s, before, after, fnoise, a.tns_tol)
+            log(d, f"   {q['module']} x{q['f']:.2f}: overflow {c['overflow_um'] / 1e3:.0f} -> {t['overflow_um'] / 1e3:.0f} mm (full re-place noise "
+                   f"{fnoise['overflow'] * 100:.0f}%), mean {c['mean']:.2f} -> {t['mean']:.2f}: {v}"
+                   + (f"; it needs x{q['need']:.2f}, more than --max_growth {a.max_growth}: the parent's area is the next question" if q["need"] > a.max_growth else ""))
+            s["explore"].append(dict(after, module=q["module"], action=f"growth x{q['f']:.2f}", growth=q["g"], growth_rel=round(q["f"], 3), verdict=v,
+                                     tag=f"x{n0}_size_{q['module']}", control_overflow=c["overflow_um"]))
+            if v == "kept":
+                growth[q["module"]] = q["g"]; s["growth"][q["module"]] = q["g"]
+        log(d, f"   die {fc['die'] if fc else '-'} -> {ft['die'] if ft else '-'}%, TNS {fc['tns'] if fc else '-'} -> {ft['tns'] if ft else '-'}"
+               "  (the factors kept were tried together; the session holds that placement)")
         save(d, s)
     write_explore_plan(d, s, base_growth_file)
     return 0
@@ -1006,7 +1054,195 @@ def write_explore_plan(d, s, base_growth_file):
             tns = f"{r['tns']:.1f}" if r.get("tns") is not None else "-"
             fh.write(f"{r['module']:<40} {r.get('action', ''):<34} {r['verdict']:<9} {ov:>11} {mean:>6} {die:>6} {tns:>10} "
                      f"{r.get('electron_s', 0) + r.get('photon_s', 0):>6}\n")
+    save_actions(d, s); save(d, s)
     log(d, f"explore: plan in {d}/plan.ungroup, plan.block_growth, plan.placer; tries in explore.report")
+
+
+# ------------------------------------------------- plans that outlive a netlist --
+#<!-- What explore kept goes to the knowledge base, <kb>/place_actions.jsonl,
+#     keyed by structure, not by this netlist's names: a module's base name
+#     (synthesis numbers parameter variants, tt_bank__v0 / __v1, and the numbers
+#     move when the RTL does), its instance path with indices folded, and its
+#     fingerprint (cells, own cells, children, depth, port bits, pins per cell).
+#     An ungroup records each child the same way; a growth factor is stored
+#     relative to what the module inherited, so a changed tile file still scales
+#     it.  apply matches a new netlist against them: same base name, closest
+#     fingerprint, accepted when the cell count is within --tolerance and the
+#     number of children is the same -- and says which it applied, how closely,
+#     and which it could not place. -->
+BASE_RE = re.compile(r"__v\d+$")
+
+
+def base_name(m):
+    return BASE_RE.sub("", m)
+
+
+def fold(p):
+    return re.sub(r"\[\d+\]", "[*]", p)
+
+
+def fp_of(fps, m):
+    f = fps.get(m, {})
+    return {k: f[k] for k in ("fingerprint", "cells", "own_cells", "children", "depth", "port_bits", "pins_per_cell") if k in f}
+
+
+def save_actions(d, s):
+    """the kept explore actions, structurally keyed, into <kb>/place_actions.jsonl"""
+    fps = fingerprints(s)
+    recs = []
+    done = set(s.get("saved_tags", []))
+    for r in s.get("explore", []):
+        if r.get("verdict") != "kept" or r.get("tag") in done:
+            continue
+        s.setdefault("saved_tags", []).append(r.get("tag"))
+        m = r["module"]
+        rec = {"record": "place_action", "session": s.get("session", ""), "time": int(time.time()), "top": s["top"],
+               "module": m, "base": base_name(m), "fp": fp_of(fps, m),
+               "gain": {"overflow_um": r.get("overflow"), "mean": r.get("mean"), "die_pct": r.get("die"), "tns": r.get("tns")}}
+        if r["action"] == "ungroup":
+            rec["action"] = "ungroup"
+            rec["children"] = [{"module": c, "base": base_name(c), "fp": fp_of(fps, c)} for c in r.get("children", [])]
+        elif r["action"].startswith("growth"):
+            rec["action"] = "growth"; rec["factor"] = r.get("growth"); rec["relative"] = r.get("growth_rel")
+        elif r["action"].startswith("placer"):
+            rec["action"] = "linear"
+        else:
+            continue
+        recs.append(rec)
+    if not recs:
+        return 0
+    with open(os.path.join(s["kb"], "place_actions.jsonl"), "a") as fh:
+        for rec in recs:
+            fh.write(json.dumps(rec) + "\n")
+    log(d, f"explore: {len(recs)} kept action(s) saved to {s['kb']}/place_actions.jsonl, keyed by structure")
+    return len(recs)
+
+
+def fp_distance(a, b):
+    if a.get("fingerprint") and a.get("fingerprint") == b.get("fingerprint"):
+        return 0.0
+    d = 0.0
+    for k in ("cells", "own_cells", "port_bits"):
+        x, y = a.get(k, 0), b.get(k, 0)
+        d += abs(x - y) / max(1, x, y)
+    return d + abs(a.get("pins_per_cell", 0) - b.get("pins_per_cell", 0)) / max(1e-9, a.get("pins_per_cell", 1))
+
+
+def best_match(saved, cands, fps, tol):
+    """the candidate module closest to a saved one: (module, how) or (None, why)"""
+    if not cands:
+        return None, "no module of that base name"
+    scored = sorted((fp_distance(saved["fp"], fp_of(fps, c)), c) for c in cands)
+    dist, c = scored[0]
+    f = fp_of(fps, c)
+    if dist == 0.0:
+        return c, "exact"
+    if abs(f.get("cells", 0) - saved["fp"].get("cells", 0)) > tol * max(1, saved["fp"].get("cells", 0)):
+        return None, f"closest {c}: {f.get('cells', 0):,} cells against {saved['fp'].get('cells', 0):,}"
+    if f.get("children") != saved["fp"].get("children"):
+        return None, f"closest {c}: {f.get('children')} children against {saved['fp'].get('children')}"
+    return c, f"close ({dist:.2f})"
+
+
+def cmd_apply(a):
+    out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
+    tcl = open(a.edit).read() if a.edit else ""
+    if a.edit:
+        # the top and the tile's growth file come from the place script being edited
+        if not a.top:
+            m = re.search(r"^set TOP_MODULE\s+(\S+)", tcl, re.M); a.top = m.group(1) if m else ""
+        if not a.growth:
+            m = re.search(r"^hier_place_all .*?-block_growth\s+(\S+)", tcl, re.M); a.growth = m.group(1) if m else ""
+    if not a.top:
+        print("plan_place apply: no top module (--top, or set TOP_MODULE in --edit's script)"); return 1
+    acts = os.path.join(a.kb, "place_actions.jsonl")
+    recs = [json.loads(l) for l in open(acts)] if os.path.isfile(acts) else []
+    mods, paths = structure(a.netlist, a.top)
+    s = {"netlist": os.path.abspath(a.netlist), "top": a.top, "kb": os.path.abspath(a.kb)}
+    fps = fingerprints(s)
+    by_base = {}
+    for m in mods:
+        by_base.setdefault(base_name(m), []).append(m)
+    # the latest record per (base, action) wins
+    latest = {}
+    for r in recs:
+        latest[(r["base"], r["action"])] = r
+    ung, growth_rel, linear, rep = [], {}, [], []
+    for (b, kind), r in sorted(latest.items()):
+        m, how = best_match(r, by_base.get(b, []), fps, a.tolerance)
+        if not m:
+            rep.append(f"skipped  {kind:<8} {r['module']}: {how}"); continue
+        if kind == "ungroup":
+            kids = set(mods[m]["kids"].values())
+            done = []
+            for c in r.get("children", []):
+                cm, chow = best_match(c, [k for k in kids if base_name(k) == c["base"]], fps, a.tolerance)
+                if cm:
+                    ung.append((m, cm)); done.append(f"{cm} ({chow})")
+                else:
+                    rep.append(f"skipped  child    {c['module']} of {m}: {chow}")
+            if done:
+                rep.append(f"applied  ungroup  {m} ({how}, was {r['module']}): " + ", ".join(done))
+        elif kind == "growth":
+            # relative to what it inherits; a record without it (an older explore) keeps its absolute factor
+            if r.get("relative"):
+                growth_rel[m] = ("rel", r["relative"]); rep.append(f"applied  growth   {m} ({how}, was {r['module']}): x{r['relative']:.2f} relative to what it inherits")
+            elif r.get("factor"):
+                growth_rel[m] = ("abs", r["factor"]); rep.append(f"applied  growth   {m} ({how}, was {r['module']}): factor {r['factor']} (absolute: the record has no relative one)")
+        elif kind == "linear":
+            linear.append(m); rep.append(f"applied  linear   {m} ({how}, was {r['module']}): cell pass --linear")
+    with open(os.path.join(out, "ungroup.tcl"), "w") as fh:
+        fh.write("# plan_place apply: modules dissolved, matched from the knowledge base\n")
+        for p, c in ung:
+            fh.write(f"ungroup -module {p} -cell {c}\n")
+    base = read_growth(a.growth)
+    g = dict(base)
+    for m, (how_g, rel) in growth_rel.items():
+        if how_g == "abs":
+            g[m] = rel; continue
+        ip = next((q for q, mm in paths.items() if mm == m), "")
+        chain = [paths[ip[:i]] for i in range(len(ip)) if ip[i] == "/" and ip[:i] in paths]
+        inherit = next((base[x] for x in reversed(chain) if x in base), base.get(paths.get("", ""), 1.0))
+        g[m] = round(inherit * rel, 3)
+    with open(os.path.join(out, "block_growth.tsv"), "w") as fh:
+        fh.write("# plan_place apply: the tile's -block_growth plus the knowledge base's factors\n")
+        for k, v in g.items():
+            fh.write(f"{k}\t{v}\n")
+    qp = a.placer
+    with open(os.path.join(out, "cells_placer"), "w") as fh:
+        fh.write("#!/bin/bash\n# plan_place apply: the cell pass, with --linear for the modules the knowledge base kept it for\n"
+                 "mod=$(sed -n 's/^# hierarchical placement nodes for \\(.*\\), written by electron$/\\1/p' \"$1\" | head -1)\n"
+                 f"case \" {' '.join(linear)} \" in *\" $mod \"*) exec python3 {qp} \"$@\" --linear 1;; esac\n"
+                 f"exec python3 {qp} \"$@\"\n")
+    os.chmod(os.path.join(out, "cells_placer"), 0o755)
+    with open(os.path.join(out, "apply.report"), "w") as fh:
+        fh.write("\n".join(rep) + "\n")
+    #<!-- --edit: the place script (make place's knobs copy) runs the plan: the
+    #     ungroups before edit_module --top (where plan_place start puts its own),
+    #     else before hier_place_all; the merged growth file; the placer wrapper
+    #     where the script names a cell placer -->
+    if a.edit:
+        lines = tcl.splitlines(); done = False; outl = []
+        for l in lines:
+            if not done and re.match(r"^\s*(edit_module\s+--top\b|hier_place_all\s)", l):
+                outl.append(f"source {out}/ungroup.tcl"); done = True
+            if l.startswith("hier_place_all "):
+                l = re.sub(r"\s-block_growth\s+\S+", "", l) + f" -block_growth {out}/block_growth.tsv"
+                l = re.sub(r"(\s-cells_placer\s+)\S+", lambda m: m.group(1) + f"{out}/cells_placer", l)
+            outl.append(l)
+        open(a.edit, "w").write("\n".join(outl) + "\n")
+        print(f"  {a.edit}: ungroups sourced before placement, -block_growth and the cell placer from {out}")
+    print(f"plan_place apply: {len(latest)} saved action(s); {len(ung)} ungroup(s), {len(growth_rel)} growth factor(s), "
+          f"{len(linear)} linear cell pass(es) matched -> {out}")
+    for l in rep:
+        print("  " + l)
+    return 0
+
+
+def cmd_kb_save(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    save_actions(d, s); save(d, s)
+    return 0
 
 
 def cmd_status(a):
@@ -1101,7 +1337,21 @@ def main():
     x.add_argument("--tns_tol", type=float, default=0.03, help="TNS a kept change may cost, as a fraction (default 0.03)")
     x.add_argument("--max_growth", type=float, default=1.6, help="the most area one size step gives a module (default 1.6)")
     x.add_argument("--no_size", action="store_true", help="contents actions only: no full re-place for area")
+    x.add_argument("--min_growth", type=float, default=1.25, help="the smallest area need worth a size step (default 1.25)")
+    x.add_argument("--jobs", type=int, default=4, help="hier_place_all -jobs for the full re-places (default 4)")
     x.set_defaults(f=cmd_explore)
+    x = sp.add_parser("apply")
+    x.add_argument("--kb", required=True, help="the knowledge base explore saved its kept actions to")
+    x.add_argument("--netlist", required=True); x.add_argument("--top", default="")
+    x.add_argument("--growth", default="", help="the tile's -block_growth file, the factors scaled from")
+    x.add_argument("--edit", default="", help="a place script to rewrite so it runs the plan (make place PLACE_PLAN's knobs copy); "
+                   "the top and the growth file are read from it when not given")
+    x.add_argument("--placer", default=os.path.join(HERE, "hier_place_qp"), help="the cell placer the wrapper calls")
+    x.add_argument("--tolerance", type=float, default=0.2, help="cell count a matched module may differ by (default 0.2)")
+    x.add_argument("--out", required=True, help="where ungroup.tcl, block_growth.tsv, cells_placer, apply.report go")
+    x.set_defaults(f=cmd_apply)
+    x = sp.add_parser("kb_save"); x.add_argument("dir")
+    x.set_defaults(f=cmd_kb_save)
     x = sp.add_parser("status"); x.add_argument("dir"); x.set_defaults(f=cmd_status)
     x = sp.add_parser("stop"); x.add_argument("dir"); x.set_defaults(f=cmd_stop)
     a = ap.parse_args()
