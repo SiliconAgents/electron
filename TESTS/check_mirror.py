@@ -2,6 +2,13 @@
 """Check that mirrored children were reflected in their boxes.
 
   check_mirror.py before.def after.def V10=FN V11=FS V12=S [V9=N ...]
+  check_mirror.py --pair placed.def A B=FS [C=FN ...]
+
+--pair: one placement, several instances of one module: A as placed (N), the
+others mirrored in their slots by a floorplan spec (inst@FS).  Each must hold
+A's internal placement reflected: per axis not mirrored, coordinate_B -
+coordinate_A is one constant (their boxes' offset); per axis mirrored,
+coordinate_A + coordinate_B is one constant per master.
 
 before.def has every child at N; after.def the same placement with the named
 children mirrored (set_hier_orient, then hier2flat).  No cell widths are
@@ -42,7 +49,48 @@ FLIP = {"FN": {"N": "FN", "FN": "N", "FS": "S", "S": "FS"},
         "N": {o: o for o in ("N", "FN", "FS", "S")}}
 
 
+def pair():
+    c = load(sys.argv[2]); ref = sys.argv[3]
+    others = dict(x.split("=") for x in sys.argv[4:])
+
+    def under(inst):
+        out = {}
+        for n, v in c.items():
+            parts = n.lstrip("\\").split("/", 1)
+            if parts[0] == inst and len(parts) == 2:
+                out[parts[1]] = v
+        return out
+    A = under(ref); bad = []
+    if not A:
+        print(f"check_mirror: no cells under {ref}"); return 1
+    for inst, mode in others.items():
+        B = under(inst)
+        if set(B) != set(A):
+            bad.append(f"{inst} and {ref} hold different cells ({len(B)} and {len(A)})"); continue
+        mx, my = mode in ("FN", "S"), mode in ("FS", "S")
+        dx, dy = defaultdict(set), defaultdict(set)
+        for leaf, (m, xa, ya, oa) in A.items():
+            _, xb, yb, ob = B[leaf]
+            dx[m if mx else ""].add(xa + xb if mx else xb - xa)
+            dy[m if my else ""].add(ya + yb if my else yb - ya)
+            if FLIP[mode].get(oa, oa) != ob:
+                bad.append(f"{inst}/{leaf}: orientation {oa} in {ref}, {ob} here; {mode} should give {FLIP[mode].get(oa)}")
+        for axis, d in (("x", dx), ("y", dy)):
+            for m, vals in d.items():
+                if max(vals) - min(vals) > 1:
+                    bad.append(f"{inst} {axis}{' ' + m if m else ''}: {len(vals)} values ({min(vals)}..{max(vals)}) -- not {ref} {'reflected' if m else 'shifted'}")
+        print(f"check_mirror: {inst} ({mode}) against {ref}: {len(A)} cell(s)")
+    for l in bad[:20]:
+        print("check_mirror: " + l)
+    if bad:
+        print(f"check_mirror: {len(bad)} problem(s)"); return 1
+    print("check_mirror: every mirrored instance holds the reference's placement reflected in its slot")
+    return 0
+
+
 def main():
+    if sys.argv[1] == "--pair":
+        return pair()
     a, b = load(sys.argv[1]), load(sys.argv[2])
     want = dict(x.split("=") for x in sys.argv[3:])
     bad = []

@@ -221,6 +221,10 @@ nangate_mirror:
 	python3 check_mirror.py workarea/mirror0.def workarea/mirror1.def V10=FN V11=FS V12=S
 	grep -h "PLACED\|FIXED" workarea/mirror0.def | sort > workarea/mirror0.placed ; grep -h "PLACED\|FIXED" workarea/mirror2.def | sort > workarea/mirror2.placed
 	@cmp -s workarea/mirror0.placed workarea/mirror2.placed || { echo "nangate_mirror: back at N the placement differs from the first"; exit 1; }
+	cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_mirror_spec.tcl > mirror_spec.log 2>&1
+	@grep -q "vedic_16x16 arranged by the floorplan spec: 7 block(s)" workarea/mirror_spec.log || { echo "nangate_mirror: the spec with orientations was not used"; exit 1; }
+	@grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/mirror_spec.log || { echo "nangate_mirror: the mirrored placement did not legalize"; exit 1; }
+	python3 check_mirror.py --pair workarea/mirror_spec.def V10 V11=FS V12=S V9=FN
 	@echo "nangate_mirror: all expected results"
 
 nangate_ungroup:

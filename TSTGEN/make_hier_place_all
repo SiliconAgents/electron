@@ -1347,6 +1347,14 @@ return \%t;
 #
 #         mc_top : V( \core_hi  H( mem0 mem1 )  \core_lo )
 #
+#     An instance may carry an orientation, "inst@FN" (mirrored left to right),
+#     "@FS" (top to bottom), "@S" (both), "@N" (as placed, the default): the
+#     block keeps its slot and its contents are reflected in it by hier2flat --
+#     the same module facing the other way, e.g. two rows of columns facing a
+#     spine between them.  A block of standard cells cannot rotate.
+#
+#         chip : V( H( c0@FS c1@FS ) * H( c2 c3 ) )
+#
 #     It says which block sits beside which and nothing about microns: the
 #     sizes come from the sizing the walk already does, so a spec written
 #     from a hierBlame report, by a person or a language model, cannot ask for
@@ -1379,9 +1387,23 @@ while ( my $l = <$fh> ) {
 }
 close($fh);
 my %spec = ();
+%HIER_SPEC_ORIENT = ();
 foreach my $e ( @entries ) {
   my ($mod, $text, $line) = @$e;
   my @t = ( $text =~ m/([VH]\(|\)|[^\s()]+)/g );
+  #<!-- inst@O: the orientation off the name, kept per module -->
+  foreach my $tok ( @t ) {
+    next if ( $tok =~ m/^[VH]\($/ || $tok eq ")" );
+    if ( $tok =~ m/^(.+)\@([A-Za-z0-9]+)$/ ) {
+      my ($n, $o) = ($1, $2);
+      unless ( $o =~ m/^(N|FN|FS|S)$/ ) {
+        print "ERR-TST-HR_PL_ALL : 101 : $file line $line: $tok: a block of standard cells takes \@N, \@FN, \@FS or \@S (no rotation)\n";
+        return undef;
+      }
+      $HIER_SPEC_ORIENT{$mod}{$n} = $o;
+      $tok = $n;
+    }
+  }
   my $pos = 0;
   my $parse;
   $parse = sub {
@@ -2107,6 +2129,7 @@ if ( $fpSpecFile ne "" ) {
     return;
   }
   foreach my $c ( keys %HIER_UNSHARED ) { $fpSpec->{$c} = $fpSpec->{$HIER_UNSHARED{$c}} if ( exists $fpSpec->{$HIER_UNSHARED{$c}} && ! exists $fpSpec->{$c} ); }
+  foreach my $c ( keys %HIER_UNSHARED ) { $HIER_SPEC_ORIENT{$c} = { %{$HIER_SPEC_ORIENT{$HIER_UNSHARED{$c}}} } if ( exists $HIER_SPEC_ORIENT{$HIER_UNSHARED{$c}} && ! exists $HIER_SPEC_ORIENT{$c} ); }
   print "INFO-TST-HR_PL_ALL : 043 : floorplan spec for " . scalar(keys %$fpSpec) . " module(s) from $fpSpecFile: " .
         join(" ", sort keys %$fpSpec) . "\n";
 }
@@ -2586,6 +2609,23 @@ my $placeOne = sub {
         next unless ( @bb >= 4 && defined $bb[3] && $bb[2] > $bb[0] && $bb[3] > $bb[1] );
         $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBSetInstStatus("FIXED");
         push(@specHeld, $inst);
+        #<!-- inst@O in the spec: the child faces that way in its slot (commit
+        #     takes it into the floorplan, hier2flat reflects its contents, the
+        #     child-pin projection reads it); unnamed is N, so a spec without
+        #     it also undoes an earlier mirror.  Top to bottom also reflects the
+        #     rows: an odd number of them puts every cell on a row of the other
+        #     orientation. -->
+        my $o = ( exists $HIER_SPEC_ORIENT{$mod} && exists $HIER_SPEC_ORIENT{$mod}{$inst} ) ? $HIER_SPEC_ORIENT{$mod}{$inst} : "N";
+        my $was = $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstOrient;
+        $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBSetInstOrient($o) if ( $o ne "N" || ( defined $was && $was =~ m/^(FN|FS|S)$/ ) );
+        if ( $o =~ m/^(FS|S)$/ ) {
+          my $rh = $GLOBAL->dbGlobalGetRowHeight;
+          my $rows = ( defined $rh && $rh > 0 ) ? ( $bb[3] - $bb[1] ) / $rh : 0;
+          if ( $rows > 0 && ( abs($rows - int($rows + 0.5)) > 1e-6 || int($rows + 0.5) % 2 ) ) {
+            printf("WARN-TST-HR_PL_ALL : 102 : %s in %s is %s but %.2f rows tall: its cells land on rows of the other orientation (an even number of rows keeps them legal)\n", $inst, $mod, $o, $rows);
+          }
+        }
+        $mrec{oriented}++ if ( $o ne "N" );
       }
       $mrec{floorplan_spec} = $sum;
       printf("INFO-TST-HR_PL_ALL : 045 : %s arranged by the floorplan spec: %d block(s), worst aspect %.2f%s%s%s\n",
