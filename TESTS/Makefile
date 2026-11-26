@@ -225,6 +225,14 @@ nangate_mirror:
 	@grep -q "vedic_16x16 arranged by the floorplan spec: 7 block(s)" workarea/mirror_spec.log || { echo "nangate_mirror: the spec with orientations was not used"; exit 1; }
 	@grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/mirror_spec.log || { echo "nangate_mirror: the mirrored placement did not legalize"; exit 1; }
 	python3 check_mirror.py --pair workarea/mirror_spec.def V10 V11=FS V12=S V9=FN
+	python3 check_mirror.py --pair workarea/mirror_d0.def V10 V11=FS V12=S V9=FN
+	python3 check_mirror.py --pair workarea/mirror_only.def V10 V11=FS V12=S V9=FN
+	@grep -q "HIER2FLAT : 009 : 3596 cell(s) moved with their block" workarea/mirror_spec.log || { echo "nangate_mirror: the -only re-place did not take the rigid hier2flat"; exit 1; }
+	grep -h "PLACED\|FIXED" workarea/mirror_only.def | sort > workarea/mirror_only.placed ; grep -h "PLACED\|FIXED" workarea/mirror_only_full.def | sort > workarea/mirror_only_full.placed
+	@cmp -s workarea/mirror_only.placed workarea/mirror_only_full.placed || { echo "nangate_mirror: the rigid shift under mirrored instances differs from a full hier2flat"; exit 1; }
+	cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_mirror_state.tcl > mirror_state.log 2>&1
+	grep -h "PLACED\|FIXED" workarea/mirror_state.def | sort > workarea/mirror_state.placed
+	@cmp -s workarea/mirror_only_full.placed workarea/mirror_state.placed || { echo "nangate_mirror: read_hier_state did not give back the mirrored placement"; exit 1; }
 	@echo "nangate_mirror: all expected results"
 
 nangate_ungroup:

@@ -409,6 +409,11 @@ foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
       }
       $status = "PLACED";
       $PSEUDO_VINST_ALREADY{$module}{$inst}->dbPimDBSetInstRelBbox(@bbox);
+      #<!-- and its orientation: a reopened child starts at N, and the next
+      #     commit would write that back, unmirroring a block that a spec
+      #     (inst@FS) or set_hier_orient had mirrored -->
+      my $o = $PSEUDO_FLOORPLAN_ALREADY{$flplan}->dbFlplanGetHierInstOrient($inst);
+      $PSEUDO_VINST_ALREADY{$module}{$inst}->dbPimDBSetInstOrient($o) if ( defined $o && $o =~ m/^F?[NS]$/ );
     }
   }
   $PSEUDO_VINST_ALREADY{$module}{$inst}->dbPimDBSetInstStatus($status);

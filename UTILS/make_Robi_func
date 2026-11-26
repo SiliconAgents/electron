@@ -1568,29 +1568,38 @@ sub hier2flat{
           %HIER2FLAT_RIGID = ();
         }
         %HIER2FLAT_LAST = ();
+#<!-- a move in the module's frame is a move in the die's only up to sign: an
+#     instance of the module that sits mirrored (inst@FS, set_hier_orient)
+#     sees its children move the other way on that axis -->
+        my %rigidSign = ();
         if ( $rigid ) {
+          foreach my $P ( @rigidPaths ) {
+            my $T = ( $P eq "" ) ? [ 1, 0, 0, 1 ] : &dbfHierXformOf($P);
+            $rigidSign{$P} = [ $T->[0], $T->[3] ];
+          }
           my %sh = ();
           foreach my $P ( @rigidPaths ) {
             foreach my $c ( keys %rigidD ) {
               next unless ( $rigidD{$c}[0] != 0 || $rigidD{$c}[1] != 0 );
-              $sh{ $P eq "" ? $c : "$P/$c" } = $rigidD{$c};
+              $sh{ $P eq "" ? $c : "$P/$c" } = [ $rigidD{$c}[0] * $rigidSign{$P}[0], $rigidD{$c}[1] * $rigidSign{$P}[1] ];
             }
           }
           %HIER2FLAT_LAST = ( shifts => \%sh, cells => \@rigidTop );
         }
         foreach my $inst (keys %CADB){
             if ( $rigid ) {
-              my $rest;
+              my ($rest, $inP);
               my $atTop = 0;
               foreach my $P ( @rigidPaths ) {
-                if ( $P eq "" ) { $rest = $inst; $atTop = 1; last; }
-                if ( index($inst, "$P/") == 0 ) { $rest = substr($inst, length($P) + 1); last; }
+                if ( $P eq "" ) { $rest = $inst; $atTop = 1; $inP = $P; last; }
+                if ( index($inst, "$P/") == 0 ) { $rest = substr($inst, length($P) + 1); $inP = $P; last; }
               }
               unless ( defined $rest ) { $rigidOut++; next; }
               my $p = index($rest, "/");
               if ( $p > 0 && exists $rigidD{ substr($rest, 0, $p) }
                    && ! ( $atTop && $FLOORPLAN_ALREADY{$rf}->dbFlplanHasLeafInst($inst) ) ) {
                 my ($dx, $dy) = @{ $rigidD{ substr($rest, 0, $p) } };
+                $dx *= $rigidSign{$inP}[0]; $dy *= $rigidSign{$inP}[1];
                 if ( $dx != 0 || $dy != 0 ) {
                   my @l = $CADB{$inst}->dbCadbGetLoc;
                   $CADB{$inst}->dbCadbSetLoc($l[0] + $dx, $l[1] + $dy);
