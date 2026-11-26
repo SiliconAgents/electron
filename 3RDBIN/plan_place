@@ -7,6 +7,7 @@
   plan_place auto   <plan dir> [--n 3]
   plan_place try    <plan dir> ungroup <parent module> <child module>
   plan_place try    <plan dir> control <module>
+  plan_place explore <plan dir> [--modules 2] [--target 0.9] [--no_size]
   plan_place status <plan dir>
   plan_place stop   <plan dir>
 
@@ -40,6 +41,15 @@ the moved paths sized (size moved), blame again.  Kept if it beats the
 noise; every try goes to the knowledge base.  A rejected change is not
 undone in the session (v1 has no regroup): the plan leaves it out and the
 next try is measured from where the session is.
+
+explore starts from Photon's analyze (which names each congested module's
+cause and the actions for it) and tries those actions on the live placement,
+cheapest first: a control re-place for the noise, then the contents actions
+(dissolve the children analyze names, the cell pass with linear wirelength),
+each an -only re-place of the module; then, if the module is still over the
+target demand/supply, more area for it through -block_growth (a full
+re-place).  Each try is judged on the module's overflow, the die's demand and
+TNS; it writes plan.ungroup, plan.block_growth and plan.placer.
 
 Everything is logged to <plan dir>/plan.log -- `tail -f` it.  status shows
 the table of tries and the plan so far; stop writes the plan
@@ -181,6 +191,25 @@ def session_cmd(d, s, lines, marker, timeout=7200):
         time.sleep(5)
 
 
+#<!-- what the session wrote since a point: a try's errors are its own.  The
+#     whole tail was scanned before, and one refusal early in a session (an
+#     -only of a module the load had dissolved) marked every later try invalid. -->
+def log_size(d):
+    try:
+        return os.path.getsize(os.path.join(d, "session.log"))
+    except OSError:
+        return 0
+
+
+def log_since(d, pos):
+    try:
+        with open(os.path.join(d, "session.log"), "rb") as fh:
+            fh.seek(pos)
+            return fh.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
 def job_alive(j):
     r = sh(f"bjobs {j} 2>/dev/null")
     return any(w in r.stdout for w in (" RUN ", " PEND "))
@@ -226,6 +255,11 @@ def cmd_start(a):
     d = os.path.abspath(a.dir)
     os.makedirs(os.path.join(d, "blame"), exist_ok=True)
     open(os.path.join(d, "cmd"), "w").close()
+    #<!-- a session.log left by an earlier start still says PLAN_READY: start
+    #     read it, went on at once and appended its first step to cmd before the
+    #     new session's `tail -n0 -F cmd` was running, so the step was never read
+    #     and both sides waited for ever.  Start from an empty log. -->
+    open(os.path.join(d, "session.log"), "w").close()
     spec = os.path.join(d, "plan.spec")
     open(spec, "w").write(open(a.spec).read())
     s = {"dir": d, "top": a.top, "netlist": os.path.abspath(a.netlist), "kb": os.path.abspath(a.kb),
@@ -277,6 +311,12 @@ def cmd_start(a):
         if pre:
             log(d, "--from loads a placement of the netlist as it is; it cannot take --pre_ungroup"); return 1
         state = os.path.join(src, f"{a.top}.hier_state")
+        #<!-- the tile kit writes <tile>.hier_state, not <top>.hier_state: a tile
+        #     named other than its top was refused.  One state file there is it. -->
+        if not os.path.isfile(state):
+            found = [os.path.join(src, f) for f in os.listdir(src) if f.endswith(".hier_state")]
+            if len(found) == 1:
+                state = found[0]
         defs = [f for f in (os.path.join(src, f"{a.top}.hier.def"), os.path.join(src, f"{a.top}.hier.def.gz")) if os.path.isfile(f)]
         if os.path.isfile(state):
             place = f"read_hier_state -input {state}"
@@ -384,8 +424,15 @@ cd {d} && apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /pro
     #<!-- the control: a module that is charged but not huge.  An -only re-place
     #     of a 2.5M-cell block with nothing changed lost 5% by itself -- it does
     #     not reproduce the walk -- and the noise measured from it is meaningless. -->
+    #<!-- not a module the load script dissolved (an ungroup line in it): its
+    #     -only is refused, and the session's first try was wasted on it -->
+    gone = set()
+    for m in re.finditer(r"^\s*ungroup\s+-module\s+(\S+)\s+-(inst|cell)\s+(\S+)", loadtxt, re.M):
+        par, kind, x = m.group(1), m.group(2), m.group(3)
+        gone.add(x if kind == "cell" else mods.get(par, {}).get("kids", {}).get(x, ""))
     target = next((paths.get(o["module_path"]) for o in owners
-                   if paths.get(o["module_path"]) not in (None, s["top"]) and mods[paths.get(o["module_path"])]["cells"] <= 300000), None)
+                   if paths.get(o["module_path"]) not in (None, s["top"]) and paths.get(o["module_path"]) not in gone
+                   and mods[paths.get(o["module_path"])]["cells"] <= 300000), None)
     save(d, s)
     if target:
         do_try(d, s, ("control", target), mods, paths)
@@ -464,8 +511,9 @@ def do_try(d, s, action, mods, paths):
         owner_mod = parent
     lines.append(f"write_moves -output {d}/{tag}.moves")
     log(d, f"try {tag}: {desc}")
+    pos = log_size(d)
     te = session_cmd(d, s, lines, tag)
-    errs = [l for l in tail(f"{d}/session.log").splitlines() if "ERR-TST-UNGROUP" in l or "ERR-TST-HR_PL_ALL" in l]
+    errs = [l for l in log_since(d, pos).splitlines() if "ERR-TST-UNGROUP" in l or "ERR-TST-HR_PL_ALL" in l]
     if errs:
         log(d, f"   refused in the session: {errs[-1][9:]}")
         s["tries"].append({"tag": tag, "action": list(action), "verdict": "invalid", "note": errs[-1][9:]}); save(d, s)
@@ -699,6 +747,268 @@ def cmd_try(a):
     do_try(d, s, tuple(a.action), mods, paths)
 
 
+# ---------------------------------------------------------------- explore --
+#<!-- explore: from Photon's diagnosis to a tried plan.  analyze names each
+#     congested module's cause and the actions that answer it; explore tries
+#     them on the live placement, cheapest first, and keeps what helps:
+#
+#       1. control   the module placed again, nothing changed: the noise
+#       2. contents  ungroup the children analyze names (walls), and/or the
+#                    cell pass with linear wirelength (wire-heavy) -- each an
+#                    -only re-place of the module, about a minute
+#       3. size      if it is still over the target, more area for it through
+#                    -block_growth: a full re-place (a block below the top
+#                    keeps its box in anything less), 20-30 min on 3M cells
+#
+#     Each try is measured on that module (Photon analyze restricted to it:
+#     overflow, mean demand/supply), the die (congest) and timing (the moved
+#     endpoints sized, as every try is), and kept when the module's overflow
+#     falls by more than twice the control's noise, the die's demand does not
+#     rise, and TNS does not get worse by more than --tns_tol.  A size step is
+#     sized from analyze's area need after the kept contents actions, capped at
+#     --max_growth; more than that is for the parent (escalation, reported).
+#     Repeated instances are one module: every change applies to all of them.
+#
+#     Out: plan.ungroup (as before), plan.block_growth (the tile's file plus
+#     the new factors), plan.placer (modules whose cells want --linear),
+#     explore.report.  A rejected ungroup cannot be undone in the session (no
+#     regroup yet): it is left out of the plan, and later tries measure from
+#     where the session is. -->
+def die_demand(s):
+    for l in pq(s, "congest"):
+        m = re.search(r"demand/supply ([\d.]+)%", l)
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def measure_module(d, s, inst, depth):
+    """analyze restricted to one module: its overflow (um), mean, tiles over 1.0, area need"""
+    out = os.path.join(d, "explore_measure.json")
+    if os.path.exists(out):
+        os.remove(out)
+    pq(s, f"analyze {inst} depths {depth}-{depth} min_cells 1 top 400 all json {out}")
+    try:
+        for m in json.load(open(out))["modules"]:
+            if m["module"] == inst:
+                return m
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def growth_file_of(place_args):
+    m = re.search(r"-block_growth\s+(\S+)", place_args)
+    return m.group(1) if m else ""
+
+
+def read_growth(path):
+    g = {}
+    if path and os.path.isfile(path):
+        for l in open(path):
+            l = l.split("#")[0].strip()
+            if l:
+                f = l.split("\t") if "\t" in l else l.split()
+                if len(f) >= 2:
+                    g[f[0]] = float(f[1])
+    return g
+
+
+def explore_try(d, s, tag, lines, inst, depth, before, note):
+    """one change in the session, then Photon follows it; measured, not judged"""
+    pos = log_size(d)
+    te = session_cmd(d, s, lines + [f"write_moves {'-all ' if 'hier_place_all -only' not in ' '.join(lines) else ''}-output {d}/{tag}.moves"], tag, timeout=14400)
+    errs = [l for l in log_since(d, pos).splitlines() if re.search(r"ERR-TST-(UNGROUP|HR_PL_ALL)|ERR-SPK-WR_MOVES", l)]
+    if errs:
+        log(d, f"   {tag} refused in the session: {errs[-1][9:]}")
+        return None
+    t1 = time.time()
+    pq(s, f"moveby {d}/{tag}.moves")
+    sz = [l for l in pq(s, "size moved 2") if "now:" in l]
+    tm = metrics(sz) or now(s)
+    mm = measure_module(d, s, inst, depth)
+    dd = die_demand(s)
+    rec = {"tag": tag, "note": note, "electron_s": round(te), "photon_s": round(time.time() - t1),
+           "tns": tm["tns"], "wns": tm["wns"], "die": dd,
+           "overflow": mm["overflow_um"] if mm else None, "mean": mm["mean"] if mm else None,
+           "over_share": mm["over_share"] if mm else None, "area_need": mm.get("area_need_after_best") if mm else None}
+    if before and mm:
+        log(d, f"   {tag}: overflow {before['overflow'] / 1e3:.0f} -> {rec['overflow'] / 1e3:.0f} mm, mean {before['mean']:.2f} -> {rec['mean']:.2f}, "
+               f"die {before['die']:.1f} -> {dd:.1f}%, TNS {before['tns']:.1f} -> {tm['tns']:.1f}   [electron {te:.0f} s, photon {rec['photon_s']} s]")
+    return rec
+
+
+def judge(d, s, before, after, noise, tns_tol):
+    if not after or after["overflow"] is None:
+        return "invalid"
+    gain = (before["overflow"] - after["overflow"]) / max(1.0, before["overflow"])
+    tns_loss = (before["tns"] - after["tns"]) / max(1e-9, abs(before["tns"]))    # > 0: worse
+    if gain > max(0.03, 2 * noise.get("overflow", 0.0)) and (after["die"] or before["die"] or 0) <= (before["die"] or 0) + 0.3 \
+            and tns_loss <= max(tns_tol, 2 * noise.get("tns", 0.0)):
+        return "kept"
+    return "rejected" if gain < 0 or tns_loss > tns_tol else "noise"
+
+
+def cmd_explore(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    bad = check_session(d, s)
+    if bad:
+        log(d, "explore refused: " + bad); return 1
+    mods, paths = structure(s["netlist"], s["top"])
+    s.setdefault("explore", []); s.setdefault("growth", {}); s.setdefault("placer_linear", [])
+    log(d, f"explore: analyze depths {a.depths}, target {a.target}")
+    js = os.path.join(d, "analyze.json")
+    for l in pq(s, f"analyze depths {a.depths} min_cells {a.min_cells} top 60 target {a.target} json {js}"):
+        if l.startswith("analyze"):
+            log(d, "  " + l.strip())
+    rows = json.load(open(js))["modules"]
+    todo = []
+    for r in rows:
+        inst = r["module"]
+        if inst.endswith("/.") or not any(x["kind"] in ("ungroup", "placer", "area") for x in r["actions"]):
+            continue
+        mdef = paths.get(inst)
+        if not mdef or mdef == s["top"] or any(t["module"] == mdef for t in todo):
+            continue
+        todo.append({"module": mdef, "inst": inst, "row": r})
+        if len(todo) >= a.modules:
+            break
+    if not todo:
+        log(d, "explore: no module with an action to try"); return 0
+    log(d, "explore: " + ", ".join(f"{t['module']} ({t['inst']}, overflow {t['row']['overflow_um'] / 1e3:.0f} mm)" for t in todo))
+    place = s.get("place_args", PLACE_ARGS); extra = s.get("place_extra", "")
+    base_growth_file = growth_file_of(place)
+    growth = read_growth(base_growth_file); growth.update(s["growth"])
+    for t in todo:
+        mdef, inst = t["module"], t["inst"]; depth = inst.count("/") + 1
+        only = f"hier_place_all -only {mdef} --keep_shapes {place} {extra} -floorplan_spec {s['spec']}"
+        n0 = len(s["explore"])
+        def tag(k): return f"x{n0}_{k}"
+        log(d, f"explore {mdef} ({inst}): " + "; ".join(t["row"]["causes"]))
+        start = measure_module(d, s, inst, depth)
+        st0 = now(s)
+        cur = {"overflow": start["overflow_um"], "mean": start["mean"], "die": die_demand(s), "tns": st0["tns"]}
+        # 1. control: the module placed again, unchanged
+        c = explore_try(d, s, tag("control"), [only], inst, depth, cur, "control")
+        noise = {}
+        if c:
+            noise = {"overflow": abs(c["overflow"] - cur["overflow"]) / max(1.0, cur["overflow"]),
+                     "tns": abs(c["tns"] - cur["tns"]) / max(1e-9, abs(cur["tns"]))}
+            log(d, f"   noise: overflow {noise['overflow'] * 100:.1f}%, TNS {noise['tns'] * 100:.1f}%")
+            cur = {"overflow": c["overflow"], "mean": c["mean"], "die": c["die"], "tns": c["tns"]}
+            s["explore"].append(dict(c, module=mdef, action="control", verdict="noise")); save(d, s)
+        # 2. contents
+        for act in t["row"]["actions"]:
+            if act["kind"] == "ungroup":
+                kids = {i.replace("\\", ""): cdef for i, cdef in mods[mdef]["kids"].items()}
+                named = set()
+                for part in act["what"].split(": ", 1)[-1].split(", "):
+                    for side in part.rsplit(" ", 2)[0].split(" <-> "):
+                        side = side.strip()
+                        if side and side != "(own logic)" and side in kids:
+                            named.add(kids[side])
+                if not named:
+                    continue
+                lines = [f"ungroup -module {mdef} -cell {cdef}" for cdef in sorted(named)] + [only]
+                r = explore_try(d, s, tag("ungroup"), lines, inst, depth, cur, "ungroup " + " ".join(sorted(named)))
+                v = judge(d, s, cur, r, noise, a.tns_tol)
+                log(d, f"   ungroup {', '.join(sorted(named))}: {v}")
+                s["explore"].append(dict(r or {}, module=mdef, action="ungroup", children=sorted(named), verdict=v))
+                if v == "kept":
+                    s["ungrouped"] += [[mdef, cdef] for cdef in sorted(named)]
+                    cur = {k: r[k] for k in ("overflow", "mean", "die", "tns")}
+                save(d, s)
+            elif act["kind"] == "placer":
+                wrap = os.path.join(d, "qp_linear")
+                with open(wrap, "w") as fh:
+                    fh.write(f"#!/bin/bash\nexec python3 {s['electron']}/3RDBIN/hier_place_qp \"$@\" --linear 1\n")
+                os.chmod(wrap, 0o755)
+                lin = re.sub(r"-cells_placer\s+\S+", f"-cells_placer {wrap}", only) if "-cells_placer" in only else only + f" -cells_placer {wrap}"
+                r = explore_try(d, s, tag("linear"), [lin], inst, depth, cur, "cell pass --linear")
+                v = judge(d, s, cur, r, noise, a.tns_tol)
+                log(d, f"   cell pass --linear: {v}")
+                s["explore"].append(dict(r or {}, module=mdef, action="placer --linear", verdict=v))
+                if v == "kept":
+                    if mdef not in s["placer_linear"]:
+                        s["placer_linear"].append(mdef)
+                    cur = {k: r[k] for k in ("overflow", "mean", "die", "tns")}
+                else:
+                    explore_try(d, s, tag("back"), [only], inst, depth, None, "the cell pass as before")   # put the plain placement back
+                save(d, s)
+        # 3. size, if still over the target
+        m_now = measure_module(d, s, inst, depth)
+        if a.no_size or not m_now or m_now["mean"] <= a.target:
+            continue
+        need = m_now.get("area_need_after_best") or m_now.get("area_need") or 1.0
+        f = min(a.max_growth, max(1.15, need))
+        chain = [paths[p] for p in sorted(paths, key=len) if inst == p or inst.startswith(p + "/")]
+        base = next((growth[m] for m in reversed(chain) if m in growth), 1.0)
+        g = round(base * f, 3)
+        gfile = os.path.join(d, "plan.block_growth")
+        g2 = dict(growth); g2[mdef] = g
+        with open(gfile, "w") as fh:
+            fh.write("# plan_place explore: the tile's -block_growth plus the factors explore kept\n")
+            for k, v in g2.items():
+                fh.write(f"{k}\t{v}\n")
+        full = re.sub(r"-block_growth\s+\S+", f"-block_growth {gfile}", place) if "-block_growth" in place else place + f" -block_growth {gfile}"
+        #<!-- a full re-place moves everything, with noise of its own: compare
+        #     the grown one with a full re-place at the tile's own growth, not
+        #     with the -only state the contents tries left.  The first cut did
+        #     not, and rejected x1.6 on an overflow change inside that noise. -->
+        gctl = os.path.join(d, "control.block_growth")
+        with open(gctl, "w") as fh:
+            for k, v0 in growth.items():
+                fh.write(f"{k}\t{v0}\n")
+        fullc = re.sub(r"-block_growth\s+\S+", f"-block_growth {gctl}", place) if "-block_growth" in place else place + f" -block_growth {gctl}"
+        log(d, f"   size: area need x{need:.2f} after contents; a full re-place as it is first (the control), then x{f:.2f} ({mdef} growth {base} -> {g})")
+        fc = explore_try(d, s, tag("fullctl"), ["edit_module --top", f"hier_place_all {fullc} {extra} -floorplan_spec {s['spec']}"],
+                         inst, depth, cur, "full re-place, growth unchanged")
+        fnoise = dict(noise)
+        if fc:
+            fnoise = {"overflow": max(noise.get("overflow", 0.0), abs(fc["overflow"] - cur["overflow"]) / max(1.0, cur["overflow"])),
+                      "tns": max(noise.get("tns", 0.0), abs(fc["tns"] - cur["tns"]) / max(1e-9, abs(cur["tns"])))}
+            log(d, f"   full re-place noise: overflow {fnoise['overflow'] * 100:.1f}%, TNS {fnoise['tns'] * 100:.1f}%")
+            cur = {k: fc[k] for k in ("overflow", "mean", "die", "tns")}
+            s["explore"].append(dict(fc, module=mdef, action="full re-place control", verdict="noise")); save(d, s)
+        r = explore_try(d, s, tag("size"), ["edit_module --top", f"hier_place_all {full} {extra} -floorplan_spec {s['spec']}"],
+                        inst, depth, cur, f"block growth x{f:.2f}")
+        v = judge(d, s, cur, r, fnoise, a.tns_tol)
+        log(d, f"   size x{f:.2f}: {v}" + (f"; it needs x{need:.2f}, more than --max_growth {a.max_growth}: the parent's area is the next question" if need > a.max_growth else ""))
+        s["explore"].append(dict(r or {}, module=mdef, action=f"growth x{f:.2f}", growth=g, verdict=v))
+        if v == "kept":
+            growth[mdef] = g; s["growth"][mdef] = g
+            cur = {k: r[k] for k in ("overflow", "mean", "die", "tns")}
+        save(d, s)
+    write_explore_plan(d, s, base_growth_file)
+    return 0
+
+
+def write_explore_plan(d, s, base_growth_file):
+    with open(os.path.join(d, "plan.ungroup"), "w") as fh:
+        fh.write("# instances plan_place found worth dissolving: ungroup -module <parent> -cell <child>\n")
+        for p, c in s["ungrouped"]:
+            fh.write(f"{p} {c}\n")
+    g = read_growth(base_growth_file); g.update(s.get("growth", {}))
+    with open(os.path.join(d, "plan.block_growth"), "w") as fh:
+        fh.write("# -block_growth: the tile's factors plus those plan_place explore kept\n")
+        for k, v in g.items():
+            fh.write(f"{k}\t{v}\n")
+    with open(os.path.join(d, "plan.placer"), "w") as fh:
+        fh.write("# modules whose cell pass wants --linear (hier_place_qp), kept by plan_place explore\n")
+        for m in s.get("placer_linear", []):
+            fh.write(f"{m}\t--linear 1\n")
+    with open(os.path.join(d, "explore.report"), "w") as fh:
+        fh.write(f"{'module':<40} {'action':<34} {'verdict':<9} {'overflow mm':>11} {'mean':>6} {'die %':>6} {'TNS':>10} {'s':>6}\n")
+        for r in s.get("explore", []):
+            ov = f"{r['overflow'] / 1e3:.0f}" if r.get("overflow") is not None else "-"
+            mean = f"{r['mean']:.2f}" if r.get("mean") is not None else "-"
+            die = f"{r['die']:.1f}" if r.get("die") is not None else "-"
+            tns = f"{r['tns']:.1f}" if r.get("tns") is not None else "-"
+            fh.write(f"{r['module']:<40} {r.get('action', ''):<34} {r['verdict']:<9} {ov:>11} {mean:>6} {die:>6} {tns:>10} "
+                     f"{r.get('electron_s', 0) + r.get('photon_s', 0):>6}\n")
+    log(d, f"explore: plan in {d}/plan.ungroup, plan.block_growth, plan.placer; tries in explore.report")
+
+
 def cmd_status(a):
     d = os.path.abspath(a.dir); s = load(d)
     b = s.get("baseline", {})
@@ -783,6 +1093,15 @@ def main():
     x.add_argument("--tree", default="", help="the module's cut tree, written to plan.spec before placing")
     x.add_argument("--note", default=""); x.set_defaults(f=cmd_level)
     x = sp.add_parser("save"); x.add_argument("dir"); x.add_argument("--note", default=""); x.set_defaults(f=cmd_save)
+    x = sp.add_parser("explore"); x.add_argument("dir")
+    x.add_argument("--depths", default="1-5", help="hierarchy depths analyze diagnoses (default 1-5)")
+    x.add_argument("--min_cells", type=int, default=5000)
+    x.add_argument("--modules", type=int, default=2, help="the worst N modules with an action to try (default 2)")
+    x.add_argument("--target", type=float, default=0.9, help="demand/supply to reach (default 0.9)")
+    x.add_argument("--tns_tol", type=float, default=0.03, help="TNS a kept change may cost, as a fraction (default 0.03)")
+    x.add_argument("--max_growth", type=float, default=1.6, help="the most area one size step gives a module (default 1.6)")
+    x.add_argument("--no_size", action="store_true", help="contents actions only: no full re-place for area")
+    x.set_defaults(f=cmd_explore)
     x = sp.add_parser("status"); x.add_argument("dir"); x.set_defaults(f=cmd_status)
     x = sp.add_parser("stop"); x.add_argument("dir"); x.set_defaults(f=cmd_stop)
     a = ap.parse_args()
