@@ -183,6 +183,16 @@ $self->{HChild}{$name}{BBOX} = [ @_ ];
 $self->{HChild}{$name}{O} = ( defined $orient && $orient ne "" ) ? $orient : "N";
 }# sub dbFlplanAddHierInst
 
+#<!-- a placed child's orientation, its box unchanged: N, FN (mirrored left to
+#     right), FS (top to bottom) or S (both).  hier2flat mirrors the child's
+#     contents inside its box (dbfHierXformOf). -->
+sub dbFlplanSetHierInstOrient {
+my ($self, $name, $orient) = @_;
+return 0 unless ( exists $self->{HChild}{$name} );
+$self->{HChild}{$name}{O} = $orient;
+return 1;
+}# sub dbFlplanSetHierInstOrient
+
 sub dbFlplanGetHierInstList {
 my ($self) = @_;
 return ( keys %{$self->{HChild}} );

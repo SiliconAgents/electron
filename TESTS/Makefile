@@ -206,6 +206,23 @@ nangate_jobs:
 # cells freely, nothing outside it moves, the rigid hier2flat gives what a full
 # one gives, and legalize_flat finds no overlap.
 UG_EXPECT = grep -q "$(1)" workarea/ungroup.log || { echo "nangate_ungroup: expected \"$(1)\" in workarea/ungroup.log"; exit 1; }
+# Mirrored children: one module placed four times, three of its instances
+# mirrored (FN, FS, S) with set_hier_orient.  Fails unless hier2flat reflects
+# each mirrored child's cells inside its box and leaves the rest alone
+# (check_mirror.py), a rotation is refused, and putting them back to N gives the
+# first placement again, every component the same.
+MR_EXPECT = grep -q "$(1)" workarea/mirror.log || { echo "nangate_mirror: expected \"$(1)\" in workarea/mirror.log"; exit 1; }
+nangate_mirror:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_mirror.tcl > mirror.log 2>&1
+	$(call MR_EXPECT,V10 in vedic_16x16 is FN)
+	$(call MR_EXPECT,SET_HR_OR : 001 : -orient 'E')
+	python3 check_mirror.py workarea/mirror0.def workarea/mirror1.def V10=FN V11=FS V12=S
+	grep -h "PLACED\|FIXED" workarea/mirror0.def | sort > workarea/mirror0.placed ; grep -h "PLACED\|FIXED" workarea/mirror2.def | sort > workarea/mirror2.placed
+	@cmp -s workarea/mirror0.placed workarea/mirror2.placed || { echo "nangate_mirror: back at N the placement differs from the first"; exit 1; }
+	@echo "nangate_mirror: all expected results"
+
 nangate_ungroup:
 	mkdir -p workarea
 	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg

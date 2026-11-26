@@ -1517,7 +1517,7 @@ sub hier2flat{
         }
 
         ############################## Adding COMPONENTS ##################################
-        %hier_inst_abs_location = ();
+        %hier_inst_abs_location = (); %HIER_XFORM = ();
 #<!-- Only the instances that actually have a location come out PLACED.
 #
 #     This used to set PLACED on every key of %CADB unconditionally, and
@@ -1617,7 +1617,7 @@ sub hier2flat{
         }
         print "INFO-UTS-HIER2FLAT : 001 : $h2fPlaced instance(s) placed, $h2fFixed kept FIXED,\n";
         print "INFO-UTS-HIER2FLAT : 002 : $h2fUnplaced left UNPLACED with no location in the hierarchy\n";
-        %hier_inst_abs_location = ();
+        %hier_inst_abs_location = (); %HIER_XFORM = ();
         if ( $rigid ) {
           print "INFO-UTS-HIER2FLAT : 009 : $rigidShifted cell(s) moved with their block, ".scalar(@rigidTop)." of the module's own looked up, $rigidOut outside it untouched\n";
           $DEF_DATABASE_UNIT = $GLOBAL->dbfGlobalGetDBU;
@@ -1784,6 +1784,82 @@ sub getListOfConnectedNets {
 #############################################################################################
 #############################################################################################
 #############################################################################################
+#<!-- A placed child of a module may be mirrored inside its box: N, FN
+#     (left-right), FS (top-bottom) or S (both); a block of standard cells
+#     cannot be rotated, its rows would stand on end.  A cell's flat place is
+#     then its place in its module's frame put through every level above it.
+#     Per axis one level maps x to x0 + x, or mirrored to x0 + W - x - w (w the
+#     object's own width), so a chain of levels is x' = a x + b + c w with a in
+#     {1, -1}: kept per instance path as [ax bx cx ay by cy mx my], composed top
+#     down and cached in %HIER_XFORM (cleared with %hier_inst_abs_location).
+#     With every child at N it is the plain sum of offsets it always was. -->
+my %HIER_ORIENT_FLAGS = ( N => [0, 0], FN => [1, 0], FS => [0, 1], S => [1, 1] );
+sub dbfHierOrientFlags {
+my ($o) = @_;
+return exists $HIER_ORIENT_FLAGS{$o // ""} ? @{$HIER_ORIENT_FLAGS{$o}} : (0, 0);
+}
+sub dbfHierFlagsOrient {
+my ($mx, $my) = @_;
+return $mx ? ( $my ? "S" : "FN" ) : ( $my ? "FS" : "N" );
+}
+#<!-- a cell's orientation under the levels above it: its own flips and theirs.
+#     A rotated cell (a macro at W or E) under a mirrored block keeps its own;
+#     composing a rotation with a mirror is not done here. -->
+sub dbfHierOrientCompose {
+my ($T, $o) = @_;
+return $o unless ( $T->[6] || $T->[7] );
+return $o unless ( exists $HIER_ORIENT_FLAGS{$o} );
+my ($mx, $my) = &dbfHierOrientFlags($o);
+return &dbfHierFlagsOrient($mx ^ $T->[6], $my ^ $T->[7]);
+}
+sub dbfHierXformApply {
+my ($T, $x, $y, $w, $h) = @_;
+return ( $T->[0] * $x + $T->[1] + $T->[2] * $w, $T->[3] * $y + $T->[4] + $T->[5] * $h );
+}
+#<!-- a cell's size in DBU, for mirroring it in place (0 when unknown: a cell
+#     with no library entry has no size to mirror and keeps its corner) -->
+sub dbfHierCellSizeDbu {
+my ($name) = @_;
+return (0, 0) unless ( exists $CADB{$name} );
+my $ref = $CADB{$name}->dbCadbGetCellref;
+return (0, 0) unless ( defined $ref && exists $PLDB{$ref} );
+my @s = $PLDB{$ref}->dbMdbGetSize;
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+return (0, 0) unless ( @s >= 2 && $dbu );
+return ( $s[0] * $dbu, $s[1] * $dbu );
+}
+#<!-- the transform from the frame inside the deepest instance of a name's chain
+#     to the top, filling %hier_inst_abs_location for each instance on the way
+#     (its box's lower left in the top frame, and its composed orientation) -->
+sub dbfHierXformOf {
+my ($name, $chain, $mods) = @_;
+($chain, $mods) = &dbfHierSplitFlatName($name) unless ( $chain );
+my @T = (1, 0, 0, 1, 0, 0, 0, 0);
+my $path = "";
+for ( my $k = 0 ; $k < @$chain ; $k++ ) {
+  my $c = $chain->[$k];
+  $path = ( $path eq "" ) ? $c : "$path/$c";
+  if ( exists $HIER_XFORM{$path} ) { @T = @{$HIER_XFORM{$path}}; next; }
+  my $pf = &get_floorplanID_of_module($mods->[$k]);
+  if ( $pf != -1 && exists $FLOORPLAN_ALREADY{$pf} && $FLOORPLAN_ALREADY{$pf}->dbFlplanHasHierInst($c) ) {
+    my ($x0, $y0, $x1, $y1) = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetHierInstExtent($c);
+    my $o = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetHierInstOrient($c);
+    my ($W, $H) = ( $x1 - $x0, $y1 - $y0 );
+    my ($mx, $my) = &dbfHierOrientFlags($o);
+    my ($llx, $lly) = ( $T[0] * $x0 + $T[1] + $T[2] * $W, $T[3] * $y0 + $T[4] + $T[5] * $H );
+    my ($ax, $bx, $cx) = $mx ? ( -1, $x0 + $W, -1 ) : ( 1, $x0, 0 );
+    my ($ay, $by, $cy) = $my ? ( -1, $y0 + $H, -1 ) : ( 1, $y0, 0 );
+    @T = ( $T[0] * $ax, $T[0] * $bx + $T[1], $T[0] * $cx + $T[2],
+           $T[3] * $ay, $T[3] * $by + $T[4], $T[3] * $cy + $T[5], $T[6] ^ $mx, $T[7] ^ $my );
+    @{$hier_inst_abs_location{$path}} = ( $llx, $lly, ( $o eq "N" || $o eq "" ) && !$T[6] && !$T[7] ? $o : &dbfHierFlagsOrient($T[6], $T[7]) );
+  } else {
+    @{$hier_inst_abs_location{$path}} = ( $T[1], $T[4], "UND" );
+  }
+  $HIER_XFORM{$path} = [ @T ];
+}
+return \@T;
+}# sub dbfHierXformOf
+
 sub get_location_of_flat_inst_from_pseudo_db
 {
   my $curr_inst_hier_name = $_[0];
@@ -1800,31 +1876,20 @@ sub get_location_of_flat_inst_from_pseudo_db
   #     "u_x" for a block, found no such module and died. -->
   if ( $curr_inst_hier_name =~ /\// && ! exists $hier_inst_abs_location{$curr_inst_hier_name} ) {
     my ($chain, $mods, $leaf) = &dbfHierSplitFlatName($curr_inst_hier_name);
-    my ($x, $y, $o, $path) = ( 0, 0, "UND", "" );
-    for ( my $k = 0 ; $k < @$chain ; $k++ ) {
-      my $c = $chain->[$k];
-      $path = ( $path eq "" ) ? $c : "$path/$c";
-      if ( exists $hier_inst_abs_location{$path} ) {
-        ($x, $y, $o) = @{$hier_inst_abs_location{$path}};
-        next;
-      }
-      my $pf = &get_floorplanID_of_module($mods->[$k]);
-      my @rel = ( 0, 0, "UND" );
-      if ( $pf != -1 && exists $FLOORPLAN_ALREADY{$pf} && $FLOORPLAN_ALREADY{$pf}->dbFlplanHasHierInst($c) ) {
-        my @hierBbox = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetHierInstExtent($c);
-        my $orient = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetHierInstOrient($c);
-        @rel = ( $hierBbox[0], $hierBbox[1], $orient );
-      }
-      ($x, $y, $o) = ( $x + $rel[0], $y + $rel[1], $rel[2] );
-      @{$hier_inst_abs_location{$path}} = ( $x, $y, $o );
-    }
+    my $T = &dbfHierXformOf($curr_inst_hier_name, $chain, $mods);
     if ( $leaf ne "" ) {
       my $pf = &get_floorplanID_of_module($mods->[-1]);
       my @l = ( 0, 0, "UND" );
       if ( $pf != -1 && exists $FLOORPLAN_ALREADY{$pf} && $FLOORPLAN_ALREADY{$pf}->dbFlplanHasLeafInst($leaf) ) {
         @l = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetLeafInstLoc($leaf);
       }
-      @{$hier_inst_abs_location{$curr_inst_hier_name}} = ( $x + $l[0], $y + $l[1], $l[2] );
+      if ( defined $l[2] && $l[2] ne "UND" ) {
+        my ($w, $h) = &dbfHierCellSizeDbu($curr_inst_hier_name);
+        my ($fx, $fy) = &dbfHierXformApply($T, $l[0], $l[1], $w, $h);
+        @{$hier_inst_abs_location{$curr_inst_hier_name}} = ( $fx, $fy, &dbfHierOrientCompose($T, $l[2]) );
+      } else {
+        @{$hier_inst_abs_location{$curr_inst_hier_name}} = ( $T->[1] + $l[0], $T->[4] + $l[1], $l[2] );
+      }
     }
     return @{$hier_inst_abs_location{$curr_inst_hier_name}};
   }

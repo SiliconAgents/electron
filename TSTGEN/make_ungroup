@@ -233,13 +233,77 @@ while ( $j > 0 ) {
     return () unless ( defined $pf && $pf != -1 && exists $FLOORPLAN_ALREADY{$pf} );
     my ($x, $y, $o) = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetLeafInstLoc($leaf);
     return ( 0, 0, "UND" ) unless ( defined $x );
-    my ($ox, $oy) = ( 0, 0 );
-    ($ox, $oy) = ( &get_location_of_flat_inst_from_pseudo_db($pp) )[0, 1] if ( $pp ne "" );
-    return ( $x + $ox, $y + $oy, $o );
+    return ( $x, $y, $o ) if ( $pp eq "" );
+    #<!-- through the parent's transform, which mirrors the cell in place when a
+    #     block above it is FN, FS or S (dbfHierXformOf); at N it is the sum of
+    #     offsets this used to add -->
+    my $T = &dbfHierXformOf($pp);
+    return ( $T->[1] + $x, $T->[4] + $y, $o ) if ( !defined $o || $o eq "UND" );
+    my ($w, $h) = &dbfHierCellSizeDbu($name);
+    return ( &dbfHierXformApply($T, $x, $y, $w, $h), &dbfHierOrientCompose($T, $o) );
   }
   $j = rindex($name, "/", $j - 1);
 }
 return ();
 }# sub dbfUngroupFlatLoc
+
+#<!-- set_hier_orient: mirror a placed child inside its box.  The box stays; its
+#     contents are reflected by hier2flat (dbfHierXformOf): FN left to right,
+#     FS top to bottom, S both.  A block of standard cells cannot rotate (its
+#     rows would stand on end), so W, E and their flips are refused.  FS and S
+#     reflect the rows too: a block an odd number of rows tall would put every
+#     cell on a row of the other orientation, so that is refused unless -force.
+#     Run hier2flat after it. -->
+sub set_hier_orient {
+my $noOfArguments = @_;
+if ( $noOfArguments < 1 || $_[0] eq "-h" || $_[0] eq "-help" || $_[0] eq "-HELP" ) {
+  print "Usage : set_hier_orient -module <parent module> -inst <child instance> -orient <N|FN|FS|S> [-force]\n";
+  print "        mirror a placed child inside its box: FN left-right, FS top-bottom, S both;\n";
+  print "        hier2flat then reflects its contents.  -force allows FS/S on a block an odd\n";
+  print "        number of rows tall (its cells would land on rows of the other orientation).\n";
+  return;
+}
+my ($mod, $inst, $orient, $force) = ("", "", "", 0);
+for ( my $i = 0 ; $i < $noOfArguments ; $i++ ) {
+  if    ( $_[$i] eq "-module" ) { $mod = $_[$i + 1]; }
+  elsif ( $_[$i] eq "-inst" )   { $inst = $_[$i + 1]; }
+  elsif ( $_[$i] eq "-orient" ) { $orient = $_[$i + 1]; }
+  elsif ( $_[$i] eq "-force" )  { $force = 1; }
+}
+unless ( $orient =~ /^(N|FN|FS|S)$/ ) {
+  print "ERR-TST-SET_HR_OR : 001 : -orient '$orient': a block of standard cells takes N, FN, FS or S (no rotation)\n";
+  return;
+}
+my $pf = &get_floorplanID_of_module($mod);
+unless ( defined $pf && $pf != -1 && exists $FLOORPLAN_ALREADY{$pf} ) {
+  print "ERR-TST-SET_HR_OR : 002 : $mod has no floorplan: place it first\n";
+  return;
+}
+unless ( $FLOORPLAN_ALREADY{$pf}->dbFlplanHasHierInst($inst) ) {
+  print "ERR-TST-SET_HR_OR : 003 : $inst is not a placed child of $mod\n";
+  return;
+}
+my ($x0, $y0, $x1, $y1) = $FLOORPLAN_ALREADY{$pf}->dbFlplanGetHierInstExtent($inst);
+if ( $orient =~ /^(FS|S)$/ && !$force ) {
+  my $rh = &dbfHierRowHeightDbu;
+  if ( $rh > 0 ) {
+    my $rows = ( $y1 - $y0 ) / $rh;
+    if ( abs($rows - int($rows + 0.5)) > 1e-6 || int($rows + 0.5) % 2 ) {
+      printf("ERR-TST-SET_HR_OR : 004 : %s is %.3f rows tall: mirrored top to bottom its cells would land on rows of the other orientation (an even number of rows is legal; -force to do it anyway)\n", $inst, $rows);
+      return;
+    }
+  }
+}
+$FLOORPLAN_ALREADY{$pf}->dbFlplanSetHierInstOrient($inst, $orient);
+%hier_inst_abs_location = (); %HIER_XFORM = ();
+print "INFO-TST-SET_HR_OR : 005 : $inst in $mod is $orient; run hier2flat to reflect its contents\n";
+return 1;
+}# sub set_hier_orient
+
+#<!-- the standard-cell row height in DBU: the first row's step, else 0 -->
+sub dbfHierRowHeightDbu {
+my $rows = eval { FreeRows::flatRows() };
+return ( $rows && $rows->{rowH} ) ? $rows->{rowH} : 0;
+}
 
 1;
