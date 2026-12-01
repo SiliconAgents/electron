@@ -234,6 +234,13 @@ if($stop_reading_tech_lef == 0 && $start_reading_tech_layers == 1){
                                        ${$layerName}{'DIRECTION'} = $layerDirection;
                         $PTDB{$layerName}->dbTechSetLayerDir($layerDirection);
                                           }
+                     #<!-- "MASK n": the layer is multi-patterned with n
+                     #     colours (N2's M0, M2, M5).  write_def colours the
+                     #     tracks it generates for such a layer.  Anchored, so
+                     #     "AREA a MASK m" and PROPERTY strings are not taken. -->
+                     elsif($_ =~ /^\s*MASK\s+(\d+)\s*;\s*$/){
+                                       ${$layerName}{'MASK'} = $1;
+                                          }
                      elsif($_ =~ /^\s*\bWIDTH\b\s+/){
                            my @w =split(/\s+/, $_);
                            my $length = @w;

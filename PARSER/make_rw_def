@@ -79,7 +79,9 @@ open (WRITE, ">$OUTPUT_DEF");#|| die("Cannot open file for writing");
 if ( -w $OUTPUT_DEF ){
 print WRITE "#DEF written from electron verion-$TOOL_VERSION\n"; 
 print WRITE "\n";
-print WRITE "VERSION 5.7 \;\n";
+#<!-- 5.8: the TRACKS below can carry MASK / SAMEMASK, which a 5.7 reader
+#     (Innovus's DEFPARS) refuses -- and then reads nothing after it. -->
+print WRITE "VERSION 5.8 \;\n";
 print WRITE "NAMESCASESENSITIVE ON \;\n";
 print WRITE "DIVIDERCHAR \"\/\" \;\n";
 print WRITE "BUSBITCHARS \"\[\]\" \;\n";
@@ -177,8 +179,10 @@ if(%DEF_TRACKS_ALREADY){
         #my $new_metal_layer = &metal_layer_name_changed($layerName);
         my $new_metal_layer = $layerName;
         #print WRITE "TRACKS $trackDir $start DO $tracks STEP $layerPitch LAYER $new_metal_layer ;\n";
-        print WRITE "TRACKS $trackDir $start DO $tracks STEP $step_dbu LAYER $new_metal_layer ;\n";
-      }#if horizontal 
+        #<!-- a multi-patterned layer's tracks alternate colours (MASK 1) -->
+        print WRITE &dbfDefTracksText($trackDir, $start, $tracks, $step_dbu,
+                                      &dbfDefLayerTrackMask($layerName), 0, $new_metal_layer) . "\n";
+      }#if horizontal
       if ($LD eq "VERTICAL"){
         my $trackDir = "X";
         #my $max_pitch = &get_pitch_for_track($LD);
@@ -186,14 +190,15 @@ if(%DEF_TRACKS_ALREADY){
         #     dbTechGetLayerRoutePitch returns for it -->
         my $max_pitch = $PTDB{$layerName}->dbTechGetLayerRoutePitch ;
         my $step_dbu = $max_pitch*$dbu;
-        my $start2 = $PTDB{$layerName}->dbTechGetLayerRouteOffset * $dbu; 
+        my $start2 = $PTDB{$layerName}->dbTechGetLayerRouteOffset * $dbu;
         #my $tracks2 = int(($DIE_ALREADY{dieArea}[2]-$DIE_ALREADY{dieArea}[0])/$step_dbu);
         my $tracks2 = int(($dieArea[2]-$dieArea[0])/$step_dbu);
         #my $new_metal_layer = &metal_layer_name_changed($layerName);
         my $new_metal_layer = $layerName;
         #print WRITE "TRACKS $trackDir $start2 DO $tracks2 STEP $layerPitch2 LAYER $new_metal_layer ;\n";
-        print WRITE "TRACKS $trackDir $start2 DO $tracks2 STEP $step_dbu LAYER $new_metal_layer ;\n";
-      }#if vertical  
+        print WRITE &dbfDefTracksText($trackDir, $start2, $tracks2, $step_dbu,
+                                      &dbfDefLayerTrackMask($layerName), 0, $new_metal_layer) . "\n";
+      }#if vertical
     }#if routing
   }#foreach
 }
@@ -860,42 +865,8 @@ if( $_ =~ /^DIEAREA /) {
 
 
 ########################### Reading Tracks ##############################
-if ( $_ =~ /^TRACKS/) { 
-              my @track_data = split(/\s+/, $_);
-              my $axis  = 0 ;
-              my $start = 0;
-              my $do    = 0;
-              my $step  = 0;
-              while( defined ($track_tag = shift @track_data)){
-                     if($track_tag eq "TRACKS"){ # if first token is TRACK
-                     $axis  = shift @track_data;
-                     $start = shift @track_data;
-                                 shift @track_data;
-                     $do    = shift @track_data;
-                                 shift @track_data;
-                     $step  = shift @track_data;
-                                 shift @track_data;
-                                                }
-                     elsif ( $track_tag eq ";" ) {}
-                     else { 
-   if ( exists $TECHNOLOGY_PHYSICAL{$track_tag} ){
-                    $track_metal = TRACK.$track_tag; 
-                    $track_metal_dir = TRACK.$track_tag.$axis; 
-
-                    if( exists $DEF_TRACKS_ALREADY{$track_tag}) { }else{ %{$track_metal} = ();}
-                    $DEF_TRACKS_ALREADY{$track_tag} = \%{$track_metal};
-                    %{$track_metal_dir} = ();
-                    if ( $axis eq "X" ){ ${$track_metal}{Vertical} = \%{$track_metal_dir}; }
-                    elsif ( $axis eq "Y" ) { ${$track_metal}{Horizontal} = \%{$track_metal_dir}; }
-
-                          ${$track_metal_dir}{start} = $start;
-                          ${$track_metal_dir}{do} = $do;
-                          ${$track_metal_dir}{step} = $step;
-
-                                          } # if the track layer exists in the lef technology 
-                          }
-                          
-                                                              }#while
+if ( $_ =~ /^TRACKS/) {
+              &dbfDefReadTracksLine($_);
                       }# if track statement
 if( $_ =~ /^UNITS/ ) { $DEF_DATABASE_UNIT = (split(/\s+/, $_))[3]; 
                        $GLOBAL->dbfGlobalSetDBU($DEF_DATABASE_UNIT);
@@ -1314,42 +1285,8 @@ elsif( $_ =~ /^ROW\s+/ ) {
 
 
 ########################### Reading Tracks ##############################
-elsif ( $_ =~ /^TRACKS/) { 
-              my @track_data = split(/\s+/, $_);
-              my $axis  = 0 ;
-              my $start = 0;
-              my $do    = 0;
-              my $step  = 0;
-              while( defined ($track_tag = shift @track_data)){
-                     if($track_tag eq "TRACKS"){ # if first token is TRACK
-                     $axis  = shift @track_data;
-                     $start = shift @track_data;
-                                 shift @track_data;
-                     $do    = shift @track_data;
-                                 shift @track_data;
-                     $step  = shift @track_data;
-                                 shift @track_data;
-                                                }
-                     elsif ( $track_tag eq ";" ) {}
-                     else { 
-   if ( exists $TECHNOLOGY_PHYSICAL{$track_tag} ){
-                    $track_metal = TRACK.$track_tag; 
-                    $track_metal_dir = TRACK.$track_tag.$axis; 
-
-                    if( exists $DEF_TRACKS_ALREADY{$track_tag}) { }else{ %{$track_metal} = ();}
-                    $DEF_TRACKS_ALREADY{$track_tag} = \%{$track_metal};
-                    %{$track_metal_dir} = ();
-                    if ( $axis eq "X" ){ ${$track_metal}{Vertical} = \%{$track_metal_dir}; }
-                    elsif ( $axis eq "Y" ) { ${$track_metal}{Horizontal} = \%{$track_metal_dir}; }
-
-                          ${$track_metal_dir}{start} = $start;
-                          ${$track_metal_dir}{do} = $do;
-                          ${$track_metal_dir}{step} = $step;
-
-                                          } # if the track layer exists in the lef technology 
-                          }
-                          
-                                                              }#while
+elsif ( $_ =~ /^TRACKS/) {
+              &dbfDefReadTracksLine($_);
                       }# if track statement
 elsif( $_ =~ /^UNITS/ ) { $DEF_DATABASE_UNIT = (split(/\s+/, $_))[3];
                        $GLOBAL->dbfGlobalSetDBU($DEF_DATABASE_UNIT);
@@ -2640,19 +2577,100 @@ sub get_tracks_old {
                                                   }#for
 }#sub get_tracks_old
 ###################################################################################################################################
+#<!-- The tracks read from a DEF, written back as read: every statement of a
+#     layer/direction in file order, each with its MASK / SAMEMASK.  Writing
+#     only the first statement, without its colour, is what lost N2's M0 row
+#     pattern and the M0/M2 colours on a read_def -> write_def round trip. -->
 sub get_tracks {
 my $moduleName = $_[0];
 foreach my $metal (sort keys %DEF_TRACKS_ALREADY) {
-    foreach my $dir (keys %{$DEF_TRACKS_ALREADY{$metal}}) {
-	%trackProp = %{$DEF_TRACKS_ALREADY{$metal}{$dir}};
-	if ($dir eq "Horizontal") {
-	    print WRITE "TRACKS Y $trackProp{start} DO $trackProp{do} STEP $trackProp{step} LAYER $metal \;\n";
-	} else {
-	    print WRITE "TRACKS X $trackProp{start} DO $trackProp{do} STEP $trackProp{step} LAYER $metal \;\n";
-	} #else
-    } #foreach $dir 
+    foreach my $dir (sort keys %{$DEF_TRACKS_ALREADY{$metal}}) {
+	my $tp = $DEF_TRACKS_ALREADY{$metal}{$dir};
+	my $axis = ($dir eq "Horizontal") ? "Y" : "X";
+	my @sts = ( ref($tp->{list}) eq "ARRAY" && @{$tp->{list}} ) ? @{$tp->{list}} : ($tp);
+	foreach my $st (@sts) {
+	    print WRITE &dbfDefTracksText($axis, $st->{start}, $st->{do}, $st->{step},
+	                                  $st->{mask}, $st->{samemask}, $metal) . "\n";
+	}
+    } #foreach $dir
 } #foreach $metal
 }#sub get_tracks
+
+#-----------------------------------------------------------------------------
+# dbfDefTracksText(axis, start, do, step, mask, samemask, layer): one TRACKS
+# statement, DEF 5.8 syntax:
+#   TRACKS {X|Y} start DO n STEP s [MASK m [SAMEMASK]] LAYER layer ;
+# mask undef or "" writes no MASK (an uncoloured layer).
+#-----------------------------------------------------------------------------
+sub dbfDefTracksText {
+  my ( $axis, $start, $do, $step, $mask, $same, $layer ) = @_;
+  my $m = "";
+  if ( defined $mask && $mask ne "" ) {
+    $m = " MASK $mask" . ( $same ? " SAMEMASK" : "" );
+  }
+  return "TRACKS $axis $start DO $do STEP $step$m LAYER $layer ;";
+}#sub dbfDefTracksText
+
+#-----------------------------------------------------------------------------
+# dbfDefLayerTrackMask(layer): the MASK to give the tracks write_def generates
+# for a layer -- 1 (colours then alternate 1, 2, ..., from the first track)
+# when the tech LEF says the layer is multi-patterned ("MASK n", n >= 2),
+# else undef.
+#-----------------------------------------------------------------------------
+sub dbfDefLayerTrackMask {
+  my $layer = $_[0];
+  return undef if ( !exists $TECHNOLOGY_PHYSICAL{$layer} );
+  my $n = $TECHNOLOGY_PHYSICAL{$layer}{MASK};
+  return ( defined $n && $n =~ /^\d+$/ && $n >= 2 ) ? 1 : undef;
+}#sub dbfDefLayerTrackMask
+
+#-----------------------------------------------------------------------------
+# dbfDefReadTracksLine(line): one DEF TRACKS statement into %DEF_TRACKS_ALREADY.
+#
+#   TRACKS {X|Y} start DO n STEP s [MASK m [SAMEMASK]] LAYER l1 [l2 ...] ;
+#
+# A multi-patterned layer needs its tracks' colours, and a layer whose tracks
+# are not evenly spaced (N2's M0, four tracks per row) needs several
+# statements.  Each layer/direction keeps start/do/step of its FIRST
+# statement, as before (make_def_analysis reads those), and in {list} every
+# statement in file order with its mask -- what write_def writes back.  The
+# old reader took the token after STEP's value to be LAYER, so a MASK lost its
+# colour, and each statement replaced the last.  Layers no LEF defines are
+# skipped, as before.
+#-----------------------------------------------------------------------------
+sub dbfDefReadTracksLine {
+  my $line = $_[0];
+  $line =~ s/;.*$//s;
+  $line =~ s/^\s+//;
+  my @t = split(/\s+/, $line);
+  return if ( @t < 3 || $t[0] ne "TRACKS" );
+  my ( $axis, $start ) = ( $t[1], $t[2] );
+  my ( $do, $step, $mask, $same ) = ( undef, undef, undef, 0 );
+  my @layers = ();
+  my $i = 3;
+  while ( $i <= $#t ) {
+    my $k = $t[$i];
+    if    ( $k eq "DO" )       { $do   = $t[$i+1]; $i += 2; }
+    elsif ( $k eq "STEP" )     { $step = $t[$i+1]; $i += 2; }
+    elsif ( $k eq "MASK" )     { $mask = $t[$i+1]; $i += 2; }
+    elsif ( $k eq "SAMEMASK" ) { $same = 1; $i++; }
+    elsif ( $k eq "LAYER" )    { $i++; while ( $i <= $#t ) { push(@layers, $t[$i++]); } }
+    else                       { $i++; }
+  }
+  my $dir = ( $axis eq "X" ) ? "Vertical" : ( ( $axis eq "Y" ) ? "Horizontal" : undef );
+  return if ( !defined $dir || !defined $do || !defined $step );
+  foreach my $layer (@layers) {
+    next if ( !exists $TECHNOLOGY_PHYSICAL{$layer} );
+    my %st = ( start => $start, do => $do, step => $step );
+    $st{mask} = $mask if ( defined $mask );
+    $st{samemask} = 1 if ( $same );
+    $DEF_TRACKS_ALREADY{$layer} = {} if ( ref($DEF_TRACKS_ALREADY{$layer}) ne "HASH" );
+    if ( !exists $DEF_TRACKS_ALREADY{$layer}{$dir} ) {
+      $DEF_TRACKS_ALREADY{$layer}{$dir} = { %st, list => [] };
+    }
+    push( @{ $DEF_TRACKS_ALREADY{$layer}{$dir}{list} }, { %st } );
+  }
+}#sub dbfDefReadTracksLine
 ###################################################################################################################################
 sub write_def_for_router {
 use Benchmark;
