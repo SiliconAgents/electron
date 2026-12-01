@@ -40,6 +40,15 @@ row of each pair, which only a legalizer that knows it can place -- and a
 prints the node's "wire-model": a table of R and C per micron by net length
 and pin density, calibrated on routed designs, which Photon's estimate uses in
 place of the two constants above.  Exits 1 when the node has none.
+
+    arc_store ... --layer L --cell-family F --clock-tree KEY
+
+prints one entry of the cell family's "clock-tree": what the library says a
+clock tree is built from -- "clock-pin" (the flops' clock pin), "buffer-pins"
+(the clock buffer's input then output pin), "buffers", "inverters" (clock
+cells, smallest drive first).  A list prints space-separated.  Settings of a
+CTS run -- the slew target, the fanout -- are not the library's and are not
+kept here.  Exits 1 when the family has no such entry.
 """
 import argparse
 import json
@@ -70,6 +79,9 @@ def main():
     ap.add_argument("--cell-sizing", action="store_true", help="print the layer's cell-sizing table")
     ap.add_argument("--opt-cell-sizing", action="store_true",
                     help="print the layer's opt-cell-sizing table, or its cell-sizing table when it has none")
+    ap.add_argument("--cell-family", default="", help="the cell family, for --clock-tree")
+    ap.add_argument("--clock-tree", metavar="KEY",
+                    help="print the cell family's clock-tree entry KEY (clock-pin, buffer-pins, buffers, inverters)")
     a = ap.parse_args()
     c = json.load(open(a.config))
     for n in c.get(a.foundry, {}).get("node", []):
@@ -88,6 +100,14 @@ def main():
             print(f"{float(r):g} {float(f) * 1e15:g}")
             return 0
         for f in n.get("files", []):
+            if a.clock_tree:
+                if str(f.get("layer")) != str(a.layer):
+                    continue
+                v = (f.get("cell-families") or {}).get(a.cell_family, {}).get("clock-tree", {}).get(a.clock_tree)
+                if v is None or v == "" or v == []:
+                    return 1
+                print(" ".join(str(x) for x in v) if isinstance(v, list) else v)
+                return 0
             if a.cell_sizing or a.opt_cell_sizing:
                 key = "opt-cell-sizing" if a.opt_cell_sizing and f.get("opt-cell-sizing") else "cell-sizing"
                 if str(f.get("layer")) == str(a.layer) and f.get(key):
