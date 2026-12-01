@@ -139,6 +139,7 @@ if($norows == 1 ){
     @sl = split(/\s+/,$l);
     print WRITE "ROW $sl[0] $sl[1] $sl[2] $sl[3] $sl[4] DO $sl[5] BY $sl[6] STEP $sl[7] $sl[8] \;\n";
   }# foreach row
+  foreach my $l ( &dbfDefMultiRowLines(@rows) ) { print WRITE "$l\n"; }
   #print join " \;\n", @rows; print "\n";
   print WRITE "\n\n";
 }#else
@@ -2729,6 +2730,7 @@ if ( $OUTPUT_ROWS == 1 || $DEFAULT == 1) {
     @sl = split(/\s+/,$l);
     print WRITE "ROW $sl[0] $sl[1] $sl[2] $sl[3] $sl[4] DO $sl[5] BY $sl[6] STEP $sl[7] $sl[8] \;\n";
   }# foreach row
+  foreach my $l ( &dbfDefMultiRowLines(@rows) ) { print WRITE "$l\n"; }
   print WRITE "\n\n";
 }# if rows have to be output
 #------------------------------------------------------------------------------------------------------------------------------#
@@ -7799,6 +7801,81 @@ sub write_flat_floorplan {
 }#sub write_flat_floorplan
 
 ####################################################################################
+
+#-----------------------------------------------------------------------------
+# dbfDefMultiRowLines(@rows): the ROW lines for the multi-row sites.
+#
+# The floorplan holds one set of rows, of the single-height site.  A PDK with
+# multi-row cells defines their own sites -- one per starting orientation,
+# e.g. a double-height site for cells starting on an N row and another for
+# those starting on an FS row -- and the config's cell-families "row-start"
+# names them (%ROW_START_SITE, site -> N|FS).  legalize_flat already starts
+# every such cell only on a row of its site's orientation; this writes the
+# rows that say so, or another tool reads the cells as off their site.
+#
+# For each such site: one row on every base row of that orientation whose
+# span (site height / base row height rows) fits under the last base row,
+# same x, the width in that site's steps.  A site the floorplan rows already
+# use (rows read from another tool's DEF) is left alone, and so is one no LEF
+# defined.  Returns the lines, without the trailing newline.
+#-----------------------------------------------------------------------------
+sub dbfDefMultiRowLines {
+  my @rows = @_;
+  return () if ( !%ROW_START_SITE || !@rows );
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my $siteSize = sub {
+    my $s = $_[0];
+    my $sz = exists $CELL_LEF_SITES{$s} ? $CELL_LEF_SITES{$s}{SIZE}
+           : ( exists $TECHNOLOGY_PHYSICAL{$s} ? $TECHNOLOGY_PHYSICAL{$s}{SIZE} : undef );
+    return () if ( !defined $sz );
+    return split(/\s+/, $sz);
+  };
+  my ( %have, %byY, @base );
+  foreach my $l (@rows) {
+    my @sl = split(/\s+/, $l);
+    $have{$sl[1]} = 1;
+    push(@base, \@sl);
+  }
+  my $baseSite = $base[0][1];
+  my ( $bw, $bh ) = $siteSize->($baseSite);
+  if ( !defined $bh || $bh <= 0 ) {
+    print "WARN-PAR-DEF : 060 : no SITE size for row site '$baseSite', multi-row site rows not written\n";
+    return ();
+  }
+  my $hDbu = int( $bh * $dbu + 0.5 );
+  @base = grep { $_->[1] eq $baseSite } @base;
+  foreach my $r (@base) { $byY{ $r->[3] } = $r; }
+  my @out = ();
+  foreach my $site ( sort keys %ROW_START_SITE ) {
+    next if ( $have{$site} );
+    my $orient = $ROW_START_SITE{$site};
+    my ( $sw, $sh ) = $siteSize->($site);
+    if ( !defined $sh ) {
+      print "WARN-PAR-DEF : 061 : no LEF defines SITE '$site' (config row-start), its rows not written\n";
+      next;
+    }
+    my $span = int( $sh / $bh + 0.5 );
+    my $swDbu = int( $sw * $dbu + 0.5 );
+    next if ( $span < 1 || $swDbu <= 0 );
+    my ( $k, $n ) = ( 0, 0 );
+    foreach my $y ( sort { $a <=> $b } keys %byY ) {
+      my $r = $byY{$y};
+      next if ( $r->[4] ne $orient );
+      my $fits = 1;
+      for ( my $j = 1; $j < $span; $j++ ) {
+        if ( !exists $byY{ $y + $j * $hDbu } ) { $fits = 0; last; }
+      }
+      next if ( !$fits );
+      my $width = $r->[5] * $r->[7];               # DO * STEP of the base row
+      my $do = int( $width / $swDbu );
+      next if ( $do < 1 );
+      push(@out, "ROW ${site}_ROW_$k $site $r->[2] $y $orient DO $do BY 1 STEP $swDbu 0 ;");
+      $k++;
+    }
+    print "INFO-PAR-DEF : 062 : $k row(s) of multi-row site $site (starts on $orient rows, $span row(s) tall)\n";
+  }
+  return @out;
+}#sub dbfDefMultiRowLines
 
 
 1;
