@@ -141,7 +141,7 @@ if($norows == 1 ){
     @sl = split(/\s+/,$l);
     print WRITE "ROW $sl[0] $sl[1] $sl[2] $sl[3] $sl[4] DO $sl[5] BY $sl[6] STEP $sl[7] $sl[8] \;\n";
   }# foreach row
-  foreach my $l ( &dbfDefMultiRowLines(@rows) ) { print WRITE "$l\n"; }
+  foreach my $l ( &dbfDefMultiRowLines($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}) ) { print WRITE "$l\n"; }
   #print join " \;\n", @rows; print "\n";
   print WRITE "\n\n";
 }#else
@@ -1276,7 +1276,7 @@ elsif( $_ =~ /^ROW\s+/ ) {
              if ( $READ_FLPLAN == 1) {
                   ($rowName, $sitename, $x0, $y0, $orient,$numX,$numY,$spaceX,$spaceY) = (split(/\s+/, $_))[1,2,3,4,5,7,9,11,12];
                    my $rowdata = $rowName ." $sitename ".$x0." ".$y0." ".$orient." $numX $numY $spaceX $spaceY";
-                   $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanAddRows($rowdata);
+                   &dbfFlplanAddRow($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}, $rowdata);
 #print "row data $rowdata\n";
 #                   print "reading $TOP_MODULE $rowName\n";
                                      }
@@ -1977,6 +1977,10 @@ else{next;}
 }#while
 #$progress->update($progBarMax);
 print "INFO-PAR-DEF : 041 : End reading the def file\n";
+#<!-- the multi-row site rows a DEF with rows did not bring: made, as
+#     set_floorplan makes them (rows it did bring were kept as they are) -->
+&dbfFlplanMakeSiteRows($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}})
+  if ( $READ_FLPLAN == 1 && exists $FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"} );
 
     &set_inst_box;
     }# if correct no of arguments
@@ -2253,7 +2257,7 @@ elsif( $_ =~ /^ROW\s+/ ) {
              if ( $READ_FLPLAN == 1) {
                   ($rowName, $sitename, $x0, $y0, $orient,$numX,$numY,$spaceX,$spaceY) = (split(/\s+/, $_))[1,2,3,4,5,7,9,11,12];
                    my $rowdata = $rowName ." $sitename ".$x0." ".$y0." ".$orient." $numX $numY $spaceX $spaceY";
-                   $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanAddRows($rowdata);
+                   &dbfFlplanAddRow($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}, $rowdata);
 #print "row data $rowdata\n";
 #                   print "reading $TOP_MODULE $rowName\n";
                                      }
@@ -2748,7 +2752,7 @@ if ( $OUTPUT_ROWS == 1 || $DEFAULT == 1) {
     @sl = split(/\s+/,$l);
     print WRITE "ROW $sl[0] $sl[1] $sl[2] $sl[3] $sl[4] DO $sl[5] BY $sl[6] STEP $sl[7] $sl[8] \;\n";
   }# foreach row
-  foreach my $l ( &dbfDefMultiRowLines(@rows) ) { print WRITE "$l\n"; }
+  foreach my $l ( &dbfDefMultiRowLines($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}) ) { print WRITE "$l\n"; }
   print WRITE "\n\n";
 }# if rows have to be output
 #------------------------------------------------------------------------------------------------------------------------------#
@@ -3633,7 +3637,7 @@ else {
             if($READ_FLPLAN == 1){
               ($rowName, $sitename, $x0, $y0, $orient,$numX,$numY,$spaceX,$spaceY) = (split(/\s+/, $_))[1,2,3,4,5,7,9,11,12];
               $rowdata = $rowName ." $sitename ".$x0." ".$y0." ".$orient." $numX $numY $spaceX $spaceY";
-              $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$moduleName/_self_"}}->dbFlplanAddRows($rowdata);
+              &dbfFlplanAddRow($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$moduleName/_self_"}}, $rowdata);
             }else { next;}  
           }elsif ( $_ =~ /^UNITS/){$DEF_DATABASE_UNIT = (split(/\s+/,$_))[3];
             $GLOBAL->dbfGlobalSetDBU($DEF_DATABASE_UNIT);
@@ -7821,26 +7825,43 @@ sub write_flat_floorplan {
 ####################################################################################
 
 #-----------------------------------------------------------------------------
-# dbfDefMultiRowLines(@rows): the ROW lines for the multi-row sites.
+# Multi-row site rows, held by the floorplan.
 #
-# The floorplan holds one set of rows, of the single-height site.  A PDK with
-# multi-row cells defines their own sites -- one per starting orientation,
-# e.g. a double-height site for cells starting on an N row and another for
-# those starting on an FS row -- and the config's cell-families "row-start"
-# names them (%ROW_START_SITE, site -> N|FS).  legalize_flat already starts
-# every such cell only on a row of its site's orientation; this writes the
-# rows that say so, or another tool reads the cells as off their site.
+# The floorplan's rows (dbFlplanGetRows) are of the single-height site.  A PDK
+# with multi-row cells defines their own sites -- one per starting
+# orientation, e.g. a double-height site for cells starting on an N row and
+# another for those starting on an FS row -- and the config's cell-families
+# "row-start" names them (%ROW_START_SITE, site -> N|FS).  legalize_flat
+# already starts every such cell only on a row of its site's orientation;
+# these rows say so, or another tool reads the cells as off their site.
 #
-# For each such site: one row on every base row of that orientation whose
-# span (site height / base row height rows) fits under the last base row,
-# same x, the width in that site's steps.  A site the floorplan rows already
-# use (rows read from another tool's DEF) is left alone, and so is one no LEF
-# defined.  Returns the lines, without the trailing newline.
+# They are kept apart, in dbFlplanGetSiteRows: each one lies over the base
+# rows it spans, and some forty readers of the row list merge rows by y and
+# take the widest step as the site.  Made where rows are made (set_floorplan,
+# read_def, read_floorplan_def), kept as they are when a DEF has them, carried
+# by dbFlplanCopy, written by write_def and write_def_for_router.  Nothing
+# that places reads them.
 #-----------------------------------------------------------------------------
-sub dbfDefMultiRowLines {
+
+#<!-- a row read from a DEF goes to the list its site belongs to -->
+sub dbfFlplanAddRow {
+  my ( $fp, $rowdata ) = @_;
+  my $site = (split(/\s+/, $rowdata))[1];
+  if ( %ROW_START_SITE && exists $ROW_START_SITE{$site} ) { $fp->dbFlplanAddSiteRows($rowdata); }
+  else { $fp->dbFlplanAddRows($rowdata); }
+}#sub dbfFlplanAddRow
+
+#<!-- dbfMultiRowSiteRows(@rows): the rows of each row-start site none of
+#     @rows already is, as row strings ("name site x y orient DO BY STEPX
+#     STEPY").  @rows: the base rows, then any site rows held.  For each such
+#     site: one row on every base row of its orientation whose span (site
+#     height / base row height) fits under the last base row, same x, the base
+#     row's width in that site's steps.  The DBU comes from the base rows
+#     themselves (their step over the site's width), so the result is on their
+#     grid whatever the session's DBU global says. -->
+sub dbfMultiRowSiteRows {
   my @rows = @_;
   return () if ( !%ROW_START_SITE || !@rows );
-  my $dbu = $GLOBAL->dbfGlobalGetDBU;
   my $siteSize = sub {
     my $s = $_[0];
     my $sz = exists $CELL_LEF_SITES{$s} ? $CELL_LEF_SITES{$s}{SIZE}
@@ -7852,14 +7873,16 @@ sub dbfDefMultiRowLines {
   foreach my $l (@rows) {
     my @sl = split(/\s+/, $l);
     $have{$sl[1]} = 1;
-    push(@base, \@sl);
+    push(@base, \@sl) if ( !exists $ROW_START_SITE{$sl[1]} );
   }
+  return () if ( !@base );
   my $baseSite = $base[0][1];
   my ( $bw, $bh ) = $siteSize->($baseSite);
   if ( !defined $bh || $bh <= 0 ) {
-    print "WARN-PAR-DEF : 060 : no SITE size for row site '$baseSite', multi-row site rows not written\n";
+    print "WARN-PAR-DEF : 060 : no SITE size for row site '$baseSite', multi-row site rows not made\n";
     return ();
   }
+  my $dbu = ( $bw > 0 && $base[0][7] > 0 ) ? $base[0][7] / $bw : $GLOBAL->dbfGlobalGetDBU;
   my $hDbu = int( $bh * $dbu + 0.5 );
   @base = grep { $_->[1] eq $baseSite } @base;
   foreach my $r (@base) { $byY{ $r->[3] } = $r; }
@@ -7869,13 +7892,13 @@ sub dbfDefMultiRowLines {
     my $orient = $ROW_START_SITE{$site};
     my ( $sw, $sh ) = $siteSize->($site);
     if ( !defined $sh ) {
-      print "WARN-PAR-DEF : 061 : no LEF defines SITE '$site' (config row-start), its rows not written\n";
+      print "WARN-PAR-DEF : 061 : no LEF defines SITE '$site' (config row-start), its rows not made\n";
       next;
     }
     my $span = int( $sh / $bh + 0.5 );
     my $swDbu = int( $sw * $dbu + 0.5 );
     next if ( $span < 1 || $swDbu <= 0 );
-    my ( $k, $n ) = ( 0, 0 );
+    my $k = 0;
     foreach my $y ( sort { $a <=> $b } keys %byY ) {
       my $r = $byY{$y};
       next if ( $r->[4] ne $orient );
@@ -7887,12 +7910,32 @@ sub dbfDefMultiRowLines {
       my $width = $r->[5] * $r->[7];               # DO * STEP of the base row
       my $do = int( $width / $swDbu );
       next if ( $do < 1 );
-      push(@out, "ROW ${site}_ROW_$k $site $r->[2] $y $orient DO $do BY 1 STEP $swDbu 0 ;");
+      push(@out, "${site}_ROW_$k $site $r->[2] $y $orient $do 1 $swDbu 0");
       $k++;
     }
     print "INFO-PAR-DEF : 062 : $k row(s) of multi-row site $site (starts on $orient rows, $span row(s) tall)\n";
   }
   return @out;
+}#sub dbfMultiRowSiteRows
+
+#<!-- the floorplan's missing site rows made and kept: a site it already holds
+#     rows of (read from a DEF) is left as it is -->
+sub dbfFlplanMakeSiteRows {
+  my ( $fp ) = @_;
+  return if ( !defined $fp || !%ROW_START_SITE );
+  foreach my $r ( &dbfMultiRowSiteRows($fp->dbFlplanGetRows, $fp->dbFlplanGetSiteRows) ) {
+    $fp->dbFlplanAddSiteRows($r);
+  }
+}#sub dbfFlplanMakeSiteRows
+
+#<!-- write_def's ROW lines for them: the ones held, then any site still
+#     missing (a floorplan made before they were held), made on the spot -->
+sub dbfDefMultiRowLines {
+  my ( $fp ) = @_;
+  my @held = $fp->dbFlplanGetSiteRows;
+  my @made = &dbfMultiRowSiteRows($fp->dbFlplanGetRows, @held);
+  return map { my @s = split(/\s+/, $_);
+               "ROW $s[0] $s[1] $s[2] $s[3] $s[4] DO $s[5] BY $s[6] STEP $s[7] $s[8] ;" } ( @held, @made );
 }#sub dbfDefMultiRowLines
 
 

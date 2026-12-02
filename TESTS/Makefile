@@ -573,7 +573,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -773,6 +773,28 @@ nangate_rowstart:
 	grep "LEGAL : 054" workarea/rowstart_inc.log | tail -1 | grep -q "already legal and kept, 0 moved" || { echo "nangate_rowstart: --incremental left cells to move"; grep "LEGAL : 05[45]" workarea/rowstart_inc.log; exit 1; }
 	python3 rowstart/check_rowstart.py workarea/rowstart.inc.def $(NG_LEF) rowstart/tall.lef --rule tallStartN=N,tallStartFS=FS
 	@echo "nangate_rowstart: $$(grep -oE '[0-9]+ multi-row cell\(s\) were on a row of the wrong orientation' workarea/rowstart_inc.log) -- moved back; legal"
+
+# The rows of multi-row sites, held by the floorplan.  rowstart.config is the
+# nangate entry with one cell family whose row-start names tall.lef's two
+# sites, so the row-start rule comes from the config (no -row_start).
+# set_floorplan makes the base rows and, beside them, a tallStartN row on every
+# N row and a tallStartFS row on every FS row with a row above; check_multirow
+# checks them without electron.  Read back with read_def --floorplan, and as a
+# floorplan with read_floorplan_def (with them, and stripped), the same ROW
+# lines come out, none twice.  The sgraph -- what Photon and placement see --
+# has the base rows only, and --incremental finds nothing to move.
+nangate_multirow_rows:
+	mkdir -p workarea
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../rowstart/multirow.tcl > multirow.log 2>&1
+	grep -q "LEGAL : 060 : 80 multi-row" workarea/multirow.log || { echo "nangate_multirow_rows: the config's row-start rule was not applied, see workarea/multirow.log"; exit 1; }
+	python3 rowstart/check_rowstart.py workarea/multirow.legal.def $(NG_LEF) rowstart/tall.lef --rule tallStartN=N,tallStartFS=FS
+	python3 rowstart/check_multirow.py workarea/multirow.legal.def --strip workarea/multirow.nosite.def
+	test $$(grep -c '^ROW ' workarea/multirow.sgraph) -eq $$(grep -c '^ROW [^ ]* NCSU_FreePDK_45nm ' workarea/multirow.legal.def) || { echo "nangate_multirow_rows: the sgraph has rows other than the base rows"; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../rowstart/multirow_reread.tcl > multirow_reread.log 2>&1
+	grep "LEGAL : 054" workarea/multirow_reread.log | tail -1 | grep -q "already legal and kept, 0 moved" || { echo "nangate_multirow_rows: read back, the placement was not legal"; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../rowstart/multirow_fpdef.tcl > multirow_fpdef.log 2>&1
+	python3 rowstart/check_multirow.py workarea/multirow.legal.def workarea/multirow.reread.def workarea/multirow.fpdef.def workarea/multirow.fpmade.def
+	@echo "nangate_multirow_rows: site rows made, kept and written once; placement sees the base rows only"
 
 # Photon's own trees (repeat.sca), then two rounds of sizing in place: a wire
 # of 2000 ohm/um so that this design's short nets need repeaters at all;

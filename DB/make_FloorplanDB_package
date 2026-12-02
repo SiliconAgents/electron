@@ -6,6 +6,11 @@ package Floorplan;
 ## ID : floorplan ID used in lookup table, same as hash key
 ## CR : cell ref for instance associated with this floorplan
 ## R is an array of Rows of the partition
+## MR: the rows of the multi-row sites (a double-height site per starting
+##     orientation, the config's cell-families "row-start"), kept apart from R:
+##     each lies over the base rows it spans, and every reader of R merges rows
+##     by y and takes the widest step as the site -- so R holds the base rows
+##     only and placement never sees MR.  write_def writes both.
 ## S is the size of partition.
 ## AR is the Aspect Ratio of partition.
 ## T is the track definition of the partition.
@@ -24,6 +29,7 @@ my $partition = {
                     CR => "",
                     DBU => 1,
                     R => [],
+                    MR => [],
                     S => [],
                     T => [],
                     IO => [],
@@ -89,6 +95,27 @@ my ($self) = @_;
   my @rowData = @{$self->{R}};
 return(@rowData);
 }# sub dbFlplanGetRows
+
+#<!-- the multi-row site rows (MR above), same string as a base row.  A row
+#     whose name is already held is not added again: read_def appends to the
+#     floorplan it reads into, and reading two DEFs must not double them. -->
+sub dbFlplanAddSiteRows {
+my ($self, $rowData) = @_;
+  my $name = (split(/\s+/, $rowData))[0];
+  return if ( exists $self->{MRN}{$name} );
+  $self->{MRN}{$name} = 1;
+  push(@{$self->{MR}}, $rowData);
+}# sub dbFlplanAddSiteRows
+
+sub dbFlplanGetSiteRows {
+my ($self) = @_;
+return( @{ $self->{MR} || [] } );
+}# sub dbFlplanGetSiteRows
+
+sub dbFlplanClearSiteRows {
+my ($self) = @_;
+  $self->{MR} = []; $self->{MRN} = {};
+}# sub dbFlplanClearSiteRows
 
 
 sub dbFlplanGetSize {
@@ -552,6 +579,8 @@ my ($self, $other) = @_;
 $self->dbFlplanCopyBoundary($other);
 
 $self->{R} = [ @{$other->{R}} ];  # rows
+$self->{MR} = [ @{ $other->{MR} || [] } ];  # multi-row site rows
+$self->{MRN} = { %{ $other->{MRN} || {} } };
 $self->{PB} = [ @{$other->{PB}} ];
 $self->{RB} = [ @{$other->{RB}} ];
 

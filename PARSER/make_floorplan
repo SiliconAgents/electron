@@ -357,6 +357,9 @@ $guiMuDieury = $dieSize[3]/$DBSCALEFACTOR;
                     print "DBG-PAR : 005 : adding $rowdata for $moduleName \n" if ($DEBUG == 20);
                     $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$moduleName/_self_"}}->dbFlplanAddRows($rowdata);
                                                                }#for
+#<!-- and the rows of the multi-row sites the config names (make_rw_def,
+#     dbfFlplanMakeSiteRows), kept beside these, never among them -->
+&dbfFlplanMakeSiteRows($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$moduleName/_self_"}});
 
 }#sub dbgGenerateRows
 #------------------------------------------------------------------------------------------------------------------------------#

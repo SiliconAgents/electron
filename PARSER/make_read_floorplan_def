@@ -305,13 +305,24 @@ if ( $site eq "" && %bySite ) {
 }
 if ( $site ne "" && exists $bySite{$site} ) {
   @{$FLOORPLAN_ALREADY{$fid}->{R}} = ();
-  foreach my $r ( grep { $_->[2] eq $site } @{$D->{rows}} ) {
+  $FLOORPLAN_ALREADY{$fid}->dbFlplanClearSiteRows;
+  #<!-- the base site's rows are the rows; those of a multi-row site the
+  #     config names (row-start) are kept beside them as its site rows; any
+  #     other site's are left out -->
+  my %kept = ();
+  foreach my $r ( grep { $_->[2] eq $site || ( %ROW_START_SITE && exists $ROW_START_SITE{$_->[2]} ) } @{$D->{rows}} ) {
     #<!-- ROW name site x y orient DO n BY m STEP sx sy -->
     my ($name, $s, $x, $y, $o, $nx, $ny, $sx, $sy) = @{$r}[1, 2, 3, 4, 5, 7, 9, 11, 12];
-    $FLOORPLAN_ALREADY{$fid}->dbFlplanAddRows(join(" ", $name, $s, $sc->($x), $sc->($y), $o, $nx, $ny, $sc->($sx), $sc->($sy)));
+    my $row = join(" ", $name, $s, $sc->($x), $sc->($y), $o, $nx, $ny, $sc->($sx), $sc->($sy));
+    if ( $s eq $site ) { $FLOORPLAN_ALREADY{$fid}->dbFlplanAddRows($row); }
+    else { $FLOORPLAN_ALREADY{$fid}->dbFlplanAddSiteRows($row); $kept{$s}++; }
   }
-  printf("INFO-PAR-RD_FP_DEF : 013 : rows: the DEF's %d of site %s%s\n", $bySite{$site}, $site,
-         ( keys %bySite > 1 ) ? " (" . join(", ", map { "$bySite{$_} of $_" } grep { $_ ne $site } sort keys %bySite) . " left out)" : "");
+  my @out = grep { $_ ne $site && !exists $kept{$_} } sort keys %bySite;
+  printf("INFO-PAR-RD_FP_DEF : 013 : rows: the DEF's %d of site %s%s%s\n", $bySite{$site}, $site,
+         %kept ? ", and as multi-row site rows " . join(", ", map { "$kept{$_} of $_" } sort keys %kept) : "",
+         @out ? " (" . join(", ", map { "$bySite{$_} of $_" } @out) . " left out)" : "");
+  #<!-- a row-start site the DEF has no rows of: made, as set_floorplan does -->
+  &dbfFlplanMakeSiteRows($FLOORPLAN_ALREADY{$fid});
 }
 else {
   print "WARN-PAR-RD_FP_DEF : 014 : no rows of a usable site in the DEF (" . join(", ", sort keys %bySite) . "); set_floorplan's rows kept\n";
