@@ -8,7 +8,7 @@ read_lef -lef ../physcells/phys.lef
 read_verilog -v ../rowstart/rowstart.v
 set TOP_MODULE rowstart
 elaborate
-set_floorplan_parameters -ASPECT_RATIO 1 -UTILIZATION 40
+set_floorplan_parameters -ASPECT_RATIO 1 -UTILIZATION 30
 set_floorplan
 set_placement_blockage -rect 10 10 20 20
 add_endcap

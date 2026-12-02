@@ -164,7 +164,7 @@ for (my $i = 0; $i < $noOfArguments; $i++) {
 #<!-- the placement blockages in DBU, [x0, y0, x1, y1], snapped outward to the
 #     row and site grid as a halo is, so no row is left a partial strip -->
 sub dbfPlacementBlockageBoxes {
-return () unless ( @PLACEMENT_BLOCKAGES );
+return () unless ( @PLACEMENT_BLOCKAGES || @PHYS_KEEPOUTS );
 my $dbu = $GLOBAL->dbfGlobalGetDBU;
 my $R = FreeRows::flatRows();
 my @boxes = ();
@@ -178,6 +178,9 @@ foreach my $b ( @PLACEMENT_BLOCKAGES ) {
   }
   push(@boxes, [ map { int($_ + ($_ < 0 ? -0.5 : 0.5)) } ($x0, $y0, $x1, $y1) ]);
 }
+#<!-- and the enclosures add_endcap held blocks with (the cell family's
+#     physical-cells recipe), already in DBU on the grid -->
+push(@boxes, [ @$_ ]) foreach ( @PHYS_KEEPOUTS );
 return @boxes;
 }# sub dbfPlacementBlockageBoxes
 

@@ -63,6 +63,7 @@ $ROW_SITE_NAME     = "";
 @CELL_FAMILY_MATCH = ();
 %ROW_START_SITE    = ();
 %PHYS_CELLS        = ();
+@PHYS_KEEPOUTS     = ();
 }#sub delete_technology_physical
 #-----------------------------------------------------------------------------------------------------------------------------------------#
 sub delete_vdb {

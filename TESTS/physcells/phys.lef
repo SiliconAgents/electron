@@ -1,7 +1,8 @@
 # Stand-ins for a library's boundary and well-tap cells, for nangate_physcells:
 # one-row left/right cells, two-row boundary cells that also tap the well, and
 # two-row taps -- each two-row cell on one of tall.lef's sites, so it starts on
-# rows of one orientation.  No signal pins: physical only.
+# rows of one orientation; top/bottom boundary row cells (8/4/2/1 sites) and
+# outer and inner corners, one to three rows tall.  No signal pins: physical only.
 VERSION 5.5 ;
 NAMESCASESENSITIVE ON ;
 BUSBITCHARS "[]" ;
@@ -84,5 +85,122 @@ MACRO PCTAPN
       RECT 0 0 1.52 2.8 ;
   END
 END PCTAPN
+
+MACRO PCROW8
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCROW8 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 1.52 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 1.52 1.4 ;
+  END
+END PCROW8
+
+MACRO PCROW4
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCROW4 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.76 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.76 1.4 ;
+  END
+END PCROW4
+
+MACRO PCROW2
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCROW2 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.38 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.38 1.4 ;
+  END
+END PCROW2
+
+MACRO PCROW1
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCROW1 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.19 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.19 1.4 ;
+  END
+END PCROW1
+
+MACRO PCCORNER
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCCORNER 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.95 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.95 1.4 ;
+  END
+END PCCORNER
+
+MACRO PCCORNERTAP
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCCORNERTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 2.09 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 2.09 2.8 ;
+  END
+END PCCORNERTAP
+
+MACRO PCINCORNER
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCINCORNER 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.95 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.95 2.8 ;
+  END
+END PCINCORNER
+
+MACRO PCINCORNERPTAP
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCINCORNERPTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 2.09 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 2.09 2.8 ;
+  END
+END PCINCORNERPTAP
+
+MACRO PCINCORNERNTAP
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCINCORNERNTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 1.9 BY 4.2 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 1.9 4.2 ;
+  END
+END PCINCORNERNTAP
 
 END LIBRARY

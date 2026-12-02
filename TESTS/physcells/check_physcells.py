@@ -11,10 +11,13 @@ family's physical-cells recipe from the config.  Checks, all in integer DBU:
   - both ends of every row segment (the rows less the blockage) are closed by
     a boundary cell flush with the end, a two-row tap cell closing the row
     above too;
-  - the tap rule: every site of every segment has a P-well and an N-well tap
-    within distance-um horizontally and range-y-um vertically (the recipe's
-    two tap cells, and the boundary cells that tap: left-tap N-well,
-    right-tap P-well).
+  - no empty space at the boundary: every site of a segment whose row below
+    or above is not free there (the die's edge, the blockage) is under a
+    top/bottom boundary row cell or a corner;
+  - the tap rule: every standard-cell site (a segment's sites not under a
+    boundary row cell or corner) has a P-well and an N-well tap within
+    distance-um horizontally and range-y-um vertically (the recipe's two tap
+    cells, and the boundary cells that tap: left-tap N-well, right-tap P-well).
 """
 import json, re, sys
 dfile, cfg, blk = sys.argv[1], sys.argv[2], [float(v) for v in sys.argv[3].split(",")]
@@ -37,6 +40,11 @@ rs = c["nangate"]["node"][0]["files"][0]["cell-families"]["ng45"]["row-start"]
 B, T = pc["boundary"], pc["tap"]
 role = {B["left"]: "left", B["right"]: "right", B["left-tap"]["cell"]: "left-tap", B["right-tap"]["cell"]: "right-tap",
         T["cells"]["N"]: "tap", T["cells"]["FS"]: "tap"}
+for b in B.get("top-bottom", []): role[b] = "row"
+corient = {}
+for kind in ("outer", "inner"):
+    for pos, v in B.get("corners", {}).get(kind, {}).items():
+        role[v["cell"]] = "corner"; corient.setdefault(v["cell"], set()).add(v["orient"])
 ptap = {T["cells"]["N"], B["right-tap"]["cell"]}     # P-well taps
 ntap = {T["cells"]["FS"], B["left-tap"]["cell"]}     # N-well taps
 
@@ -68,8 +76,11 @@ for c in phys:
     if st != "FIXED": die(f"{n} is {st}, not FIXED")
     if (x - xo) % sx: die(f"{n} is off the site grid")
     if y not in rows: die(f"{n} is not on a row")
-    want = T.get("orient") if role[ref] == "tap" else rows[y][2]
-    if o != want: die(f"{n} is {o}, its place wants {want}")
+    if role[ref] == "corner":
+        if o not in corient[ref]: die(f"{n} is {o}, the recipe gives {sorted(corient[ref])}")
+    else:
+        want = T.get("orient") if role[ref] == "tap" else rows[y][2]
+        if o != want: die(f"{n} is {o}, its place wants {want}")
     if site.get(ref) in rs and rows[y][2] != rs[site[ref]]: die(f"{n} ({ref}) starts on a {rows[y][2]} row")
 # overlaps: a sweep per row over every cell's row span, and the blockage
 occ = {}
@@ -100,8 +111,20 @@ for y in ys:
     for p, q in segs(y):
         nseg += 1
         L = cover.get(y, [])
-        if not any(a == p and role[r] in ("left", "left-tap") for a, b, r in L): die(f"row y={y}: segment [{p},{q}) has no left boundary cell at its start")
-        if not any(b == q and role[r] in ("right", "right-tap") for a, b, r in L): die(f"row y={y}: segment [{p},{q}) has no right boundary cell at its end")
+        if not any(a == p and role[r] in ("left", "left-tap", "corner") for a, b, r in L): die(f"row y={y}: segment [{p},{q}) has no left boundary cell at its start")
+        if not any(b == q and role[r] in ("right", "right-tap", "corner") for a, b, r in L): die(f"row y={y}: segment [{p},{q}) has no right boundary cell at its end")
+# no empty space at the boundary
+def freeat(y, x):
+    return y in rows and any(p <= x < q for p, q in segs(y))
+nedge = 0
+for y in ys:
+    L = cover.get(y, [])
+    for p, q in segs(y):
+        for x in range(p, q, sx):
+            if freeat(y - rowH, x) and freeat(y + rowH, x): continue
+            nedge += 1
+            if not any(a <= x < b and role[r] in ("row", "corner") for a, b, r in L):
+                die(f"row y={y}: site x={x} touches the boundary and is not under a boundary row cell or corner")
 # the tap rule
 Rx, Ry = D(T["distance-um"]), D(T["range-y-um"])
 taps = {"P": [], "N": []}
@@ -111,8 +134,10 @@ for c in phys:
         taps["P" if c[1] in ptap else "N"].append((x0, y0, x1, y1))
 worst = {"P": 0, "N": 0}
 for y in ys:
+    L = cover.get(y, [])
     for p, q in segs(y):
         for x in range(p, q, sx):
+            if any(a <= x < b and role[r] in ("row", "corner") for a, b, r in L): continue
             cx, cy = x + sx // 2, y + rowH // 2
             for k in ("P", "N"):
                 d = min([max(0, a - cx, cx - b) for a, yy0, b, yy1 in taps[k]
@@ -123,5 +148,6 @@ for k in ("P", "N"):
 n = lambda r: sum(1 for c in phys if role[c[1]] == r)
 print(f"check_physcells: {len(ys)} rows, {nseg} segments, each closed at both ends "
       f"({n('left')} left, {n('left-tap')} left-tap, {n('right')} right, {n('right-tap')} right-tap); "
+      f"{nedge} boundary sites all under {n('row')} row cells / {n('corner')} corners; "
       f"{n('tap')} taps; nearest P-/N-well tap at most {worst['P'] / dbu:.3f} / {worst['N'] / dbu:.3f} um "
       f"(rule {Rx / dbu} um within {Ry / dbu} um); FIXED, on grid, in their rows' orientation, no overlaps")
