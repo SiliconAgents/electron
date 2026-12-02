@@ -1,0 +1,88 @@
+# Stand-ins for a library's boundary and well-tap cells, for nangate_physcells:
+# one-row left/right cells, two-row boundary cells that also tap the well, and
+# two-row taps -- each two-row cell on one of tall.lef's sites, so it starts on
+# rows of one orientation.  No signal pins: physical only.
+VERSION 5.5 ;
+NAMESCASESENSITIVE ON ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+MACRO PCLEFT
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCLEFT 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.95 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.95 1.4 ;
+  END
+END PCLEFT
+
+MACRO PCRIGHT
+  CLASS CORE ENDCAP POST ;
+  FOREIGN PCRIGHT 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE NCSU_FreePDK_45nm ;
+  SIZE 0.95 BY 1.4 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.95 1.4 ;
+  END
+END PCRIGHT
+
+MACRO PCLEFTTAP
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCLEFTTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartFS ;
+  SIZE 1.9 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 1.9 2.8 ;
+  END
+END PCLEFTTAP
+
+MACRO PCRIGHTTAP
+  CLASS CORE ENDCAP POST ;
+  FOREIGN PCRIGHTTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 2.09 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 2.09 2.8 ;
+  END
+END PCRIGHTTAP
+
+MACRO PCTAPP
+  CLASS CORE WELLTAP ;
+  FOREIGN PCTAPP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 1.71 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 1.71 2.8 ;
+  END
+END PCTAPP
+
+MACRO PCTAPN
+  CLASS CORE WELLTAP ;
+  FOREIGN PCTAPN 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartFS ;
+  SIZE 1.52 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 1.52 2.8 ;
+  END
+END PCTAPN
+
+END LIBRARY

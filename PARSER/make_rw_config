@@ -67,6 +67,7 @@ my $config = parse_config($config_file);
     $ROW_SITE_PINNED   = 0;
     $ROW_SITE_NAME     = "";
     %ROW_START_SITE    = ();
+    %PHYS_CELLS        = ();
     my $families = [];
     my $group = &dbfConfigFileGroup($config, $foundry, $tech_node, $layer);
     $LIBCFG_CELL_STUBS = &dbfConfigCellStubs($group);
@@ -309,6 +310,14 @@ my $config = parse_config($config_file);
             print "INFO-PAR-CONFIG : 018 : multi-row cells start on rows by site: " .
                   join(", ", map { "$_ on $ROW_START_SITE{$_}" } sort keys %ROW_START_SITE) . "\n";
         }
+        #<!-- the family's physical cells: its type lists and the boundary / tap
+        #     recipe add_endcap and add_wellties place by -->
+        if ( @$families && ref($families->[0]{physical_cells}) eq 'HASH' ) {
+            %PHYS_CELLS = %{$families->[0]{physical_cells}};
+            print "INFO-PAR-CONFIG : 019 : physical cells of family $families->[0]{name}: " .
+                  join(", ", grep { ref($PHYS_CELLS{$_}) eq 'HASH' && ( $_ eq "boundary" || $_ eq "tap" ) } sort keys %PHYS_CELLS) .
+                  ( $PHYS_CELLS{'name-suffix'} ? " (names <base>$PHYS_CELLS{'name-suffix'}" . ( $PHYS_CELLS{vt} || "" ) . ")" : "" ) . "\n";
+        }
         print "INFO-PAR-CONFIG : 011 : rows fixed: " .
               ( $pin_site ne "" ? "site $pin_site, " : "" ) . "height $h um ($from)\n";
     }
@@ -407,7 +416,8 @@ sub dbfConfigCellFamilies {
         }
         push(@families, { name => $name, match => $fam->{match},
                           site => $fam->{site}, height => $fam->{'row-height'},
-                          row_start => $fam->{'row-start'} });
+                          row_start => $fam->{'row-start'},
+                          physical_cells => $fam->{'physical-cells'} });
     }
     return \@families;
 }

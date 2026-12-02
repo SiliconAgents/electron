@@ -1022,51 +1022,243 @@ sub delete_buffer {
 }#sub delete_buffer
 
 ##############################################################################################
+############################ add_endcap / add_wellties #######################################
+##############################################################################################
+#<!-- Physical cells, FIXED, before placement: a boundary cell at both ends of
+#     every row segment (add_endcap) and well taps along the rows
+#     (add_wellties).
+#
+#     A row segment is a row less what cuts it -- a block (with its halo when
+#     set_macro_halo is on), a FIXED cell already there, a placement blockage:
+#     the obstacles legalize_flat holds, so these cells sit exactly where the
+#     legalizer will leave room for them.  Cells come out FIXED, on the site
+#     grid, in their row's orientation, named for their row and x, and marked
+#     physical, so delete_physical_cells takes them out again.  Running a
+#     command again replaces what it added before.
+#
+#     The cells and rules come from the cell family's "physical-cells" in the
+#     library config (read_config_file -cell_family): "boundary" for
+#     add_endcap, "tap" for add_wellties, a cell named by its base name and
+#     completed with the family's "name-suffix" and "vt".  -cell gives one
+#     cell instead, the commands' original form. -->
+
+#<!-- a cell named in the config, to a library cell: as given, or completed -->
+sub dbfPhysCellName {
+  my ($base) = @_;
+  return undef unless ( defined $base && $base ne "" );
+  return $base if ( exists $PLDB{$base} );
+  my $full = $base . ( $PHYS_CELLS{'name-suffix'} || "" ) . ( $PHYS_CELLS{vt} || "" );
+  return exists $PLDB{$full} ? $full : undef;
+}#sub dbfPhysCellName
+
+#<!-- the flat rows and their free segments: (R, FreeRows, x origin), R as
+#     FreeRows::flatRows gives it, the FreeRows built -- {GAP}[r] is row r's
+#     segments, [x0, x1) in DBU, and take() claims space in them -->
+sub dbfPhysSegments {
+  my $R = FreeRows::flatRows();
+  return () unless ( $R );
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my $fr = FreeRows::new($R->{Y}, $R->{X0}, $R->{X1}, $R->{rowH}, $R->{siteX});
+  my $xo; foreach my $y ( @{$R->{Y}} ) { $xo = $R->{X0}{$y} if ( ! defined $xo || $R->{X0}{$y} < $xo ); }
+  my $haloOn = &dbfMacroHaloOn;
+  my @box = ();
+  foreach my $inst ( sort keys %CADB ) {
+    my $ref = $CADB{$inst}->dbCadbGetCellref;
+    next unless ( defined $ref && exists $PLDB{$ref} );
+    my $st = $CADB{$inst}->dbCadbGetStatus;
+    next unless ( defined $st && ( $st eq "PLACED" || $st eq "FIXED" ) );
+    my $class = $PLDB{$ref}->dbMdbGetClass; $class = "" unless ( defined $class );
+    my $core = ( $class =~ m/^CORE/ ) ? 1 : 0;
+    #<!-- a standard cell the placer will move is not an obstacle -->
+    next if ( $core && $st ne "FIXED" );
+    my @s = $PLDB{$ref}->dbMdbGetSize;
+    next unless ( @s >= 2 && $s[0] > 0 && $s[1] > 0 );
+    my @l = $CADB{$inst}->dbCadbGetLoc;
+    next unless ( @l >= 2 && defined $l[0] && defined $l[1] );
+    my $o = $CADB{$inst}->dbCadbGetOrient;
+    my ($w, $h) = ($s[0] * $dbu, $s[1] * $dbu);
+    ($w, $h) = ($h, $w) if ( defined $o && $o =~ m/^F?[EW]$/ );
+    my @b = ( $l[0], $l[1], $l[0] + $w, $l[1] + $h );
+    @b = &dbfMacroHaloBox(@b, $xo, $R->{siteX}, $R->{Y}[0], $R->{rowH}) if ( $haloOn && ! $core );
+    push(@box, \@b);
+  }
+  push(@box, [ @$_ ]) foreach ( &dbfPlacementBlockageBoxes );
+  foreach my $b ( @box ) {
+    my ($x0, $y0, $x1, $y1) = @$b;
+    for ( my $r = $fr->rowAt($y0) ; $r < $fr->rows ; $r++ ) {
+      my $y = $fr->rowY($r);
+      last if ( $y >= $y1 );
+      next if ( $y + $R->{rowH} <= $y0 );
+      my $a = ( $x0 > $R->{X0}{$y} ) ? $x0 : $R->{X0}{$y};
+      my $c = ( $x1 < $R->{X1}{$y} ) ? $x1 : $R->{X1}{$y};
+      $fr->occupy($r, $a, $c) if ( $c > $a );
+    }
+  }
+  $fr->build(1);
+  return ($R, $fr, $xo);
+}#sub dbfPhysSegments
+
+#<!-- one physical cell, FIXED, as read_floorplan_def adds them -->
+sub dbfPhysAdd {
+  my ($name, $ref, $x, $y, $o) = @_;
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  %{$name} = ();
+  $CADB{$name} = CompAttDB::new();
+  $COMP_ALREADY{$name} = \%{$name};
+  $CADB{$name}->dbCadbSetCellref($ref);
+  $CADB{$name}->dbCadbSetStatus("FIXED");
+  $CADB{$name}->dbCadbSetLoc($x, $y);
+  $CADB{$name}->dbCadbSetOrient($o);
+  my @s = $PLDB{$ref}->dbMdbGetSize;
+  $CADB{$name}->dbCadbSetbBox($x, $y, $x + $s[0] * $dbu, $y + $s[1] * $dbu);
+  $FP_PHYSICAL_ONLY{$name} = 1;
+}#sub dbfPhysAdd
+
+#<!-- what an earlier run of the same command added, taken out -->
+sub dbfPhysRemove {
+  my ($re) = @_;
+  my $n = 0;
+  foreach my $inst ( grep { m/$re/ && exists $FP_PHYSICAL_ONLY{$_} } keys %CADB ) {
+    delete $CADB{$inst}; delete $COMP_ALREADY{$inst}; delete $FP_PHYSICAL_ONLY{$inst};
+    $n++;
+  }
+  return $n;
+}#sub dbfPhysRemove
+
+#<!-- the cell's size in DBU: (w, rows tall) -->
+sub dbfPhysSize {
+  my ($ref, $rowH) = @_;
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my @s = $PLDB{$ref}->dbMdbGetSize;
+  return ( int($s[0] * $dbu + 0.5), int($s[1] * $dbu / $rowH + 0.5) );
+}#sub dbfPhysSize
+
+##############################################################################################
 ##################################### add endcap command ###################################
 ##############################################################################################
+#<!-- With a recipe, the ends follow its "end-pattern": a group of
+#     "end-pattern-rows" rows, one role per row and side -- "left", "right",
+#     "left-tap", "right-tap" (a boundary cell that also taps the well, rows
+#     tall, starting on its "starts-on" orientation), or null where the tap
+#     cell of the row below already covers the end.  The group is anchored on
+#     the first row of the left tap's orientation.  A tap cell goes in only
+#     where the row above ends at the same x; elsewhere the plain cell does. -->
 sub add_endcap {
   use Benchmark;
-  my $t0 = new Benchmark; 
-
-  my $noOfArg = @_;
-  if($noOfArg < 2 || $_[0] eq "-h" || $_[0] eq "-help" || $_[0] eq "-HELP"){
-     print"Usage: add_endcap -cell <cell name>\n";
-     return;
-  }else{
-     my $endcapCell = "";
-     for(my $i=0; $i<$noOfArg; $i++){
-         if($_[$i] eq "-cell"){$endcapCell = $_[$i+1];}
-     }
-      
-     my $dbu = $GLOBAL->dbfGlobalGetDBU;
-     if(exists $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}){
-	my @size = $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanGetSize;
-        my @rows = $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanGetRows;
-	my @cellSize = $PLDB{$endcapCell}->dbMdbGetSize;
-	my $instCnt = keys %CADB;
-        foreach my $tag ( @rows ){
-          my ($x,$y) = (split(/\s+/, $tag))[2,3];
-	  my $sEndCapInst = "endCapInst_".$instCnt;
-          $CADB{$sEndCapInst} = CompAttDB::new();
-          $CADB{$sEndCapInst}->dbCadbSetCellref($endcapCell);
-	  $CADB{$sEndCapInst}->dbCadbSetLoc($x,$y);
-	  $CADB{$sEndCapInst}->dbCadbSetbBox($x,$y,$x+$cellSize[0]*$dbu, $y+$cellSize[1]*$dbu);
-          $CADB{$sEndCapInst}->dbCadbSetStatus("PLACED");
-          $CADB{$sEndCapInst}->dbCadbSetOrient(N);
-	  $instCnt++;
-	  my $endCapInst = "endCapInst_".$instCnt;
-          $CADB{$endCapInst} = CompAttDB::new();
-          $CADB{$endCapInst}->dbCadbSetCellref($endcapCell);
-	  $x = $size[2] - $cellSize[0]*$dbu;
-	  $CADB{$endCapInst}->dbCadbSetLoc($x,$y);
-	  $CADB{$endCapInst}->dbCadbSetbBox($x,$y,$x+$cellSize[0]*$dbu, $y+$cellSize[1]*$dbu);
-          $CADB{$endCapInst}->dbCadbSetStatus("PLACED");
-          $CADB{$endCapInst}->dbCadbSetOrient(N);
-	  $instCnt++;
-	}
-     }
-  }#if correct num of arg
-     
+  my $t0 = new Benchmark;
+  my $cell = "";
+  for ( my $i = 0 ; $i < @_ ; $i++ ) {
+    if ( $_[$i] eq "-h" || $_[$i] eq "-help" || $_[$i] eq "-HELP" ) {
+      print "Usage: add_endcap [-cell <cell>]\n";
+      print "       A boundary cell at both ends of every row segment -- the die's edges and both\n";
+      print "       sides of every block, FIXED cell and placement blockage -- FIXED, in the row's\n";
+      print "       orientation.  With no -cell, the cell family's physical-cells \"boundary\"\n";
+      print "       recipe (read_config_file -cell_family): left, right and well-tap boundary cells\n";
+      print "       in its row pattern.  -cell: that one cell at both ends.  A second run replaces\n";
+      print "       the first; delete_physical_cells takes them out.\n";
+      return;
+    }
+    elsif ( $_[$i] eq "-cell" ) { $cell = $_[$i+1]; $i++; }
+    else { print "WARN-ALG-AD_EC : 001 : invalid option $_[$i]\n"; }
+  }
+  my (%cells, %startsOn, @left, @right);
+  my $grp = 1;
+  if ( $cell ne "" ) {
+    unless ( exists $PLDB{$cell} ) { print "ERR-ALG-AD_EC : 002 : no cell $cell in any LEF read\n"; return; }
+    %cells = ( left => $cell, right => $cell );
+    @left = ("left"); @right = ("right");
+  } else {
+    my $B = $PHYS_CELLS{boundary};
+    unless ( ref($B) eq 'HASH' ) {
+      print "ERR-ALG-AD_EC : 003 : give -cell <cell>, or read_config_file -cell_family <a family whose physical-cells has a \"boundary\" recipe>\n";
+      return;
+    }
+    foreach my $role ( "left", "right", "left-tap", "right-tap" ) {
+      my $v = $B->{$role};
+      next unless ( defined $v );
+      if ( ref($v) eq 'HASH' ) { $startsOn{$role} = $v->{'starts-on'}; $v = $v->{cell}; }
+      my $c = &dbfPhysCellName($v);
+      unless ( defined $c ) { print "ERR-ALG-AD_EC : 004 : boundary $role cell $v is not in any LEF read\n"; return; }
+      $cells{$role} = $c;
+    }
+    unless ( $cells{left} && $cells{right} ) { print "ERR-ALG-AD_EC : 005 : the boundary recipe names no left and right cells\n"; return; }
+    my $P = $B->{'end-pattern'};
+    if ( ref($P) eq 'HASH' && ref($P->{left}) eq 'ARRAY' && ref($P->{right}) eq 'ARRAY' && @{$P->{left}} && @{$P->{right}} ) {
+      @left = @{$P->{left}}; @right = @{$P->{right}};
+      $grp = $B->{'end-pattern-rows'} || scalar(@left);
+    } else { @left = ("left"); @right = ("right"); }
+  }
+  my $old = &dbfPhysRemove('^ENDCAP_[LR]_');
+  print "INFO-ALG-AD_EC : 006 : $old endcap(s) from an earlier add_endcap taken out first\n" if ( $old );
+  my ($R, $fr, $xo) = &dbfPhysSegments;
+  unless ( $R ) { print "ERR-ALG-AD_EC : 007 : no floorplan rows (set_floorplan or read_floorplan_def first)\n"; return; }
+  my ($sx, $rowH) = ( $R->{siteX}, $R->{rowH} );
+  my $Y = $R->{Y}; my $n = scalar(@$Y);
+  my (%w, %h);
+  foreach my $role ( keys %cells ) { ($w{$role}, $h{$role}) = &dbfPhysSize($cells{$role}, $rowH); }
+  #<!-- the group's row 0: the left tap's starting orientation, at its place
+  #     in the pattern -->
+  my $r0 = 0;
+  my ($kL) = grep { defined $left[$_] && $left[$_] eq "left-tap" } 0 .. $#left;
+  if ( defined $kL && defined $startsOn{'left-tap'} ) {
+    for ( my $r = 0 ; $r < $n ; $r++ ) { if ( $R->{O}{$Y->[$r]} eq $startsOn{'left-tap'} ) { $r0 = $r - $kL; last; } }
+  }
+  my $up   = sub { my $x = $_[0]; return $sx > 0 ? $xo + POSIX::ceil(($x - $xo) / $sx) * $sx : $x; };
+  my $down = sub { my $x = $_[0]; return $sx > 0 ? $xo + POSIX::floor(($x - $xo) / $sx) * $sx : $x; };
+  my (%startAt, %endAt);
+  for ( my $r = 0 ; $r < $n ; $r++ ) {
+    foreach my $g ( @{$fr->{GAP}[$r]} ) { $startAt{$r}{$g->[0]} = $g->[1]; $endAt{$r}{$g->[1]} = $g->[0]; }
+  }
+  my $tall = sub {   #<!-- rows r .. r+k-1 consecutive -->
+    my ($r, $k) = @_;
+    return 0 if ( $r + $k - 1 >= $n );
+    for ( my $j = 1 ; $j < $k ; $j++ ) { return 0 unless ( $Y->[$r + $j] == $Y->[$r] + $j * $rowH ); }
+    return 1;
+  };
+  my (%covL, %covR, %byCell);
+  my ($nSeg, $narrow, $added) = (0, 0, 0);
+  for ( my $r = 0 ; $r < $n ; $r++ ) {
+    my $y = $Y->[$r]; my $o = $R->{O}{$y};
+    my $k = ( ( $r - $r0 ) % $grp + $grp ) % $grp;
+    foreach my $g ( @{$fr->{GAP}[$r]} ) {
+      my ($a, $b) = @$g;
+      my ($xa, $xb) = ( $up->($a), $down->($b) );
+      $nSeg++;
+      if ( $xb - $xa < $w{left} + $w{right} ) { $narrow++; next; }
+      unless ( $covL{$r}{$a} ) {
+        my $role = $left[$k % scalar(@left)];
+        $role = "left" unless ( defined $role && exists $cells{$role} );
+        if ( $role eq "left-tap" ) {
+          my $hh = $h{$role};
+          my $ok = ( $xb - $xa >= $w{$role} + $w{right} && $tall->($r, $hh) ) ? 1 : 0;
+          for ( my $j = 1 ; $ok && $j < $hh ; $j++ ) {
+            $ok = 0 unless ( exists $startAt{$r + $j}{$a} && $down->($startAt{$r + $j}{$a}) - $xa >= $w{$role} + $w{right} );
+          }
+          if ( $ok ) { $covL{$r + $_}{$a} = 1 foreach ( 1 .. $hh - 1 ); } else { $role = "left"; }
+        }
+        &dbfPhysAdd("ENDCAP_L_${r}_$xa", $cells{$role}, $xa, $y, $o);
+        $byCell{$cells{$role}}++; $added++;
+      }
+      unless ( $covR{$r}{$b} ) {
+        my $role = $right[$k % scalar(@right)];
+        $role = "right" unless ( defined $role && exists $cells{$role} );
+        if ( $role eq "right-tap" ) {
+          my $hh = $h{$role};
+          my $ok = ( $xb - $xa >= $w{$role} + $w{left} && $tall->($r, $hh) ) ? 1 : 0;
+          for ( my $j = 1 ; $ok && $j < $hh ; $j++ ) {
+            $ok = 0 unless ( exists $endAt{$r + $j}{$b} && $xb - $up->($endAt{$r + $j}{$b}) >= $w{$role} + $w{left} );
+          }
+          if ( $ok ) { $covR{$r + $_}{$b} = 1 foreach ( 1 .. $hh - 1 ); } else { $role = "right"; }
+        }
+        my $x = $xb - $w{$role};
+        &dbfPhysAdd("ENDCAP_R_${r}_$x", $cells{$role}, $x, $y, $o);
+        $byCell{$cells{$role}}++; $added++;
+      }
+    }
+  }
+  print "INFO-ALG-AD_EC : 008 : $added endcap(s) FIXED at the ends of $nSeg row segment(s) in $n row(s): " .
+        join(", ", map { "$byCell{$_} $_" } sort keys %byCell) . "\n";
+  print "WARN-ALG-AD_EC : 009 : $narrow row segment(s) narrower than a left and a right cell left without endcaps\n" if ( $narrow );
   my $t1 = new Benchmark;
   my $td = timediff($t1, $t0);
   print "command add_endcap took:",timestr($td),"\n";
@@ -1075,47 +1267,241 @@ sub add_endcap {
 ##############################################################################################
 ##################################### add wellties command ###################################
 ##############################################################################################
+#<!-- With a recipe ("tap"): the cell for each row orientation ("cells":
+#     {N: .., FS: ..}), "rows" tall, starting on its row; one every
+#     "pitch-sites" along every row, each row shifted "row-shift-sites" from
+#     the row below, the shift repeating every "phase-rows" rows (anchored on
+#     the first N row), from "offset-sites" past the die's left edge.  Where a
+#     tap's place is not free (an endcap, a block, a blockage) it goes to the
+#     nearest free place within half a pitch, or is reported missing.  Run add_endcap first: its cells are then in the way
+#     and the taps step around them. -->
 sub add_wellties {
   use Benchmark;
-  my $t0 = new Benchmark; 
-
-  my $noOfArg = @_;
-  if($noOfArg < 4 || $_[0] eq "-h" || $_[0] eq "-help" || $_[0] eq "-HELP"){
-     print"Usage: add_wellties -cell <cell name>\n";
-     print"                    -x < distance in micron between two wellties>\n";
-     return;
-  }else{
-     my ($welltiesCell, $disX) = ("", 0);
-     for(my $i=0; $i<$noOfArg; $i++){
-         if($_[$i] eq "-cell"){$welltiesCell = $_[$i+1];}
-         if($_[$i] eq "-x"){$disX = $_[$i+1];}
-     }
-      
-     my $dbu = $GLOBAL->dbfGlobalGetDBU;
-     if(exists $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}){
-	my @size = $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanGetSize;
-        my @rows = $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanGetRows;
-	my @cellSize = $PLDB{$welltiesCell}->dbMdbGetSize;
-	my $instCnt = keys %CADB;
-        foreach my $tag ( @rows ){
-          my ($x,$y) = (split(/\s+/, $tag))[2,3];
-	  #print "$x,$y,$size[2],$y\n";
-	  $x = $x + $disX*$dbu;
-	  while (($x+$cellSize[0]*$dbu) < $size[2]){
-	     my $welltiesInst = "welltiesInst_".$instCnt;
-             $CADB{$welltiesInst} = CompAttDB::new();
-             $CADB{$welltiesInst}->dbCadbSetCellref($welltiesCell);
-	     $CADB{$welltiesInst}->dbCadbSetLoc($x,$y);
-	     $CADB{$welltiesInst}->dbCadbSetbBox($x,$y,$x+$cellSize[0]*$dbu, $y+$cellSize[1]*$dbu);
-             $CADB{$welltiesInst}->dbCadbSetStatus("PLACED");
-             $CADB{$welltiesInst}->dbCadbSetOrient(N);
-	     $instCnt++;
-	     $x = $x + $disX*$dbu;
+  my $t0 = new Benchmark;
+  my ($cell, $disX, $checker) = ("", 0, 0);
+  for ( my $i = 0 ; $i < @_ ; $i++ ) {
+    if ( $_[$i] eq "-h" || $_[$i] eq "-help" || $_[$i] eq "-HELP" ) {
+      print "Usage: add_wellties [-cell <cell> -x <um> [--checkerboard]]\n";
+      print "       Well taps along every row segment, FIXED.  With no -cell, the cell family's\n";
+      print "       physical-cells \"tap\" recipe (read_config_file -cell_family): its cells, pitch\n";
+      print "       and row-to-row stagger.  -cell / -x: that cell every <um> microns along each\n";
+      print "       row, --checkerboard shifting alternate rows by half of it.  Run add_endcap\n";
+      print "       first.  A second run replaces the first.\n";
+      return;
+    }
+    elsif ( $_[$i] eq "-cell" ) { $cell = $_[$i+1]; $i++; }
+    elsif ( $_[$i] eq "-x" ) { $disX = $_[$i+1]; $i++; }
+    elsif ( $_[$i] eq "--checkerboard" ) { $checker = 1; }
+    else { print "WARN-ALG-AD_WT : 001 : invalid option $_[$i]\n"; }
+  }
+  my $old = &dbfPhysRemove('^WELLTAP_');
+  print "INFO-ALG-AD_WT : 002 : $old well tap(s) from an earlier add_wellties taken out first\n" if ( $old );
+  my ($R, $fr, $xo) = &dbfPhysSegments;
+  unless ( $R ) { print "ERR-ALG-AD_WT : 003 : no floorplan rows (set_floorplan or read_floorplan_def first)\n"; return; }
+  #<!-- each row's segments before any tap takes space: the sites to cover -->
+  $R->{_seg0} = [ map { [ map { [ @$_ ] } @$_ ] } @{$fr->{GAP}} ];
+  my ($sx, $rowH) = ( $R->{siteX}, $R->{rowH} );
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my (%c, $pitch, $shift, $phase, $offset, $orient);
+  if ( $cell ne "" ) {
+    unless ( exists $PLDB{$cell} ) { print "ERR-ALG-AD_WT : 004 : no cell $cell in any LEF read\n"; return; }
+    unless ( $disX > 0 && $sx > 0 ) { print "ERR-ALG-AD_WT : 005 : -cell needs -x <um between two taps>\n"; return; }
+    %c = ( N => $cell, FS => $cell );
+    $pitch = int($disX * $dbu / $sx + 0.5);
+    ($shift, $phase) = $checker ? ( int($pitch / 2), 2 ) : ( 0, 1 );
+    $offset = $pitch;
+  } else {
+    my $T = $PHYS_CELLS{tap};
+    unless ( ref($T) eq 'HASH' && ref($T->{cells}) eq 'HASH' ) {
+      print "ERR-ALG-AD_WT : 006 : give -cell <cell> -x <um>, or read_config_file -cell_family <a family whose physical-cells has a \"tap\" recipe>\n";
+      return;
+    }
+    foreach my $o ( keys %{$T->{cells}} ) {
+      my $x = &dbfPhysCellName($T->{cells}{$o});
+      unless ( defined $x ) { print "ERR-ALG-AD_WT : 007 : tap cell $T->{cells}{$o} ($o rows) is not in any LEF read\n"; return; }
+      $c{$o} = $x;
+    }
+    $pitch  = $T->{'pitch-sites'} || 0;
+    $shift  = $T->{'row-shift-sites'} || 0;
+    $phase  = $T->{'phase-rows'} || 1;
+    $offset = $T->{'offset-sites'} || 0;
+    $orient = $T->{orient};
+    unless ( $pitch > 0 ) { print "ERR-ALG-AD_WT : 008 : the tap recipe has no pitch-sites\n"; return; }
+  }
+  my $Y = $R->{Y}; my $n = scalar(@$Y);
+  my $xmax; foreach my $y ( @$Y ) { $xmax = $R->{X1}{$y} if ( ! defined $xmax || $R->{X1}{$y} > $xmax ); }
+  my $rN0 = 0; for ( my $r = 0 ; $r < $n ; $r++ ) { if ( $R->{O}{$Y->[$r]} eq "N" ) { $rN0 = $r; last; } }
+  #<!-- how far a blocked tap may move along its row: the recipe's
+  #     "move-sites", else the widest tap cell -- out of the way of whatever
+  #     took its place, no further.  Letting it move half a pitch (or half a
+  #     stagger step) slid taps tens of microns into the narrow strips between
+  #     memories, where the boundary cells that tap already meet the rule:
+  #     17,790 taps against the foundry tool's 8,156 on one block.  What the pattern leaves
+  #     uncovered, the hole pass below fills. -->
+  my $lim = 0;
+  if ( $cell eq "" && ref($PHYS_CELLS{tap}) eq 'HASH' && defined $PHYS_CELLS{tap}{'move-sites'} ) { $lim = $PHYS_CELLS{tap}{'move-sites'}; }
+  else { foreach my $x ( values %c ) { my ($w) = &dbfPhysSize($x, $rowH); my $s = $sx > 0 ? POSIX::ceil($w / $sx) : 1; $lim = $s if ( $s > $lim ); } }
+  $lim = 1 if ( $lim < 1 );
+  my $free = sub {   #<!-- [x, x+w) free in rows r .. r+k-1 -->
+    my ($r, $x, $w, $k) = @_;
+    for ( my $j = 0 ; $j < $k ; $j++ ) {
+      my $L = $fr->{GAP}[$r + $j];
+      my $i = &FreeRows::firstEnd($L, $x);
+      return 0 unless ( $i < @$L && $L->[$i][0] <= $x && $x + $w <= $L->[$i][1] );
+    }
+    return 1;
+  };
+  my ($added, $moved, $missed, %byCell) = (0, 0, 0);
+  for ( my $r = 0 ; $r < $n ; $r++ ) {
+    my $y = $Y->[$r]; my $o = $R->{O}{$y};
+    my $ref = $c{$o};
+    next unless ( defined $ref );
+    my ($w, $k) = &dbfPhysSize($ref, $rowH);
+    $k = 1 if ( $k < 1 );
+    next if ( $r + $k - 1 >= $n );
+    my $consec = 1;
+    for ( my $j = 1 ; $j < $k ; $j++ ) { $consec = 0 unless ( $Y->[$r + $j] == $y + $j * $rowH ); }
+    next unless ( $consec );
+    my $p = ( ( $r - $rN0 ) % $phase + $phase ) % $phase;
+    for ( my $xs = $xo + ( $offset + $p * $shift ) * $sx ; $xs + $w <= $xmax ; $xs += $pitch * $sx ) {
+      my $at;
+      for ( my $d = 0 ; $d <= $lim && ! defined $at ; $d++ ) {
+        foreach my $x ( $d == 0 ? ( $xs ) : ( $xs + $d * $sx, $xs - $d * $sx ) ) {
+          if ( $free->($r, $x, $w, $k) ) { $at = $x; last; }
+        }
+      }
+      #<!-- a place inside no segment (beyond a row's end, inside a block) is
+      #     not a missing tap; one where the rows are there but taken is -->
+      unless ( defined $at ) {
+        my $L = $fr->{GAP}[$r];
+        my $i = &FreeRows::firstEnd($L, $xs - $lim * $sx);
+        $missed++ if ( $i < @$L && $L->[$i][0] <= $xs + $lim * $sx );
+        next;
+      }
+      $moved++ if ( $at != $xs );
+      &dbfPhysAdd("WELLTAP_${r}_$at", $ref, $at, $y, ( defined $orient && $orient ne "" ) ? $orient : $o);
+      $fr->take($r, $at, $w, $k);
+      $byCell{$ref}++; $added++;
+    }
+  }
+  #<!-- The rule, not the pattern, is what has to hold: every site within
+  #     "distance-um" across and "range-y-um" up or down of a tap of each well
+  #     type.  The pattern alone thins out where rows are cut -- below a block
+  #     a two-row tap whose upper row is blocked cannot go in, and on
+  #     nangate_physcells a site 8 um from its P-well tap on a 6 um rule was
+  #     left that way.  So the holes are found and filled: per row, the sites
+  #     no tap of a type covers, and for each hole a tap of that type at the
+  #     nearest free place on a row of its orientation in range.  A boundary
+  #     cell that taps counts as the type of the tap cell that starts on its
+  #     orientation. -->
+  my ($extra, $holes) = (0, 0);
+  my $T = $PHYS_CELLS{tap};
+  my $Rx = ( $cell eq "" && ref($T) eq 'HASH' ) ? ( $T->{'distance-um'} || 0 ) * $dbu : 0;
+  my $Ry = ( $cell eq "" && ref($T) eq 'HASH' ) ? ( $T->{'range-y-um'} || 0 ) * $dbu : 0;
+  if ( $Rx > 0 && defined $c{N} && defined $c{FS} ) {
+    my %type = ( $c{N} => "P", $c{FS} => "N" );
+    my %orientOf = ( P => "N", N => "FS" );
+    my $B = $PHYS_CELLS{boundary};
+    if ( ref($B) eq 'HASH' ) {
+      foreach my $role ( "left-tap", "right-tap" ) {
+        my $v = $B->{$role};
+        next unless ( ref($v) eq 'HASH' && defined $v->{'starts-on'} );
+        my $x = &dbfPhysCellName($v->{cell});
+        $type{$x} = ( $v->{'starts-on'} eq "N" ) ? "P" : "N" if ( defined $x );
+      }
+    }
+    my %rIdx; for ( my $r = 0 ; $r < $n ; $r++ ) { $rIdx{$Y->[$r]} = $r; }
+    my @tapsAt = map { [] } 0 .. $n - 1;    #<!-- per starting row: [x0, x1, y0, y1, type] -->
+    foreach my $inst ( keys %FP_PHYSICAL_ONLY ) {
+      next unless ( exists $CADB{$inst} );
+      my $ref = $CADB{$inst}->dbCadbGetCellref;
+      next unless ( defined $ref && exists $type{$ref} );
+      my @l = $CADB{$inst}->dbCadbGetLoc;
+      next unless ( exists $rIdx{$l[1]} );
+      my @s = $PLDB{$ref}->dbMdbGetSize;
+      push(@{$tapsAt[$rIdx{$l[1]}]}, [ $l[0], $l[0] + $s[0] * $dbu, $l[1], $l[1] + $s[1] * $dbu, $type{$ref} ]);
+    }
+    my $win = int( $Ry / $rowH ) + 3;
+    my $vd = sub { my ($cy, $y0, $y1) = @_; return $cy < $y0 ? $y0 - $cy : ( $cy > $y1 ? $cy - $y1 : 0 ); };
+    #<!-- the x ranges type t covers on row r, merged -->
+    my $covered = sub {
+      my ($r, $t) = @_;
+      my $cy = $Y->[$r] + $rowH / 2;
+      my @iv = ();
+      for ( my $q = ( $r - $win < 0 ? 0 : $r - $win ) ; $q <= $r + $win && $q < $n ; $q++ ) {
+        foreach my $tp ( @{$tapsAt[$q]} ) {
+          next unless ( $tp->[4] eq $t && $vd->($cy, $tp->[2], $tp->[3]) <= $Ry );
+          push(@iv, [ $tp->[0] - $Rx, $tp->[1] + $Rx ]);
+        }
+      }
+      @iv = sort { $a->[0] <=> $b->[0] } @iv;
+      my @m = ();
+      foreach my $v ( @iv ) { if ( @m && $v->[0] <= $m[-1][1] ) { $m[-1][1] = $v->[1] if ( $v->[1] > $m[-1][1] ); } else { push(@m, [ @$v ]); } }
+      return @m;
+    };
+    for ( my $r = 0 ; $r < $n ; $r++ ) {
+      my $cy = $Y->[$r] + $rowH / 2;
+      #<!-- the sites to cover are the row's segments before any tap took
+      #     space in them ($R->{_seg0}), not what is free now -->
+      foreach my $t ( "P", "N" ) {
+        my $guard = 0;
+        while ( $guard++ < 1000 ) {
+          my @cov = $covered->($r, $t);
+          #<!-- the first site centre in this row's original extent that no
+          #     interval covers -->
+          my $hole;
+          ROWSITE: foreach my $g ( @{$R->{_seg0}[$r] || []} ) {
+            my $x = $g->[0] + $sx / 2;
+            foreach my $cv ( @cov ) {
+              next if ( $cv->[1] <= $x );
+              last if ( $cv->[0] > $x );
+              $x = $cv->[1];
+            }
+            if ( $x < $g->[1] ) {
+              #<!-- snap back onto a site centre -->
+              $x = $g->[0] + ( POSIX::ceil( ( $x - $g->[0] - $sx / 2 ) / $sx ) ) * $sx + $sx / 2 if ( $x > $g->[0] + $sx / 2 );
+              $hole = $x if ( $x < $g->[1] );
+              last ROWSITE if ( defined $hole );
+            }
           }
-	}
-     }
-  }#if correct num of arg
-     
+          last unless ( defined $hole );
+          #<!-- a tap of type t whose box reaches this row, nearest the hole -->
+          my $ref = $c{$orientOf{$t}};
+          my ($w, $k) = &dbfPhysSize($ref, $rowH); $k = 1 if ( $k < 1 );
+          my ($best, $bd);
+          for ( my $q = ( $r - $win < 0 ? 0 : $r - $win ) ; $q <= $r + $win && $q + $k - 1 < $n ; $q++ ) {
+            next unless ( $R->{O}{$Y->[$q]} eq $orientOf{$t} );
+            next unless ( $vd->($cy, $Y->[$q], $Y->[$q] + $k * $rowH) <= $Ry );
+            my $ok = 1; for ( my $j = 1 ; $j < $k ; $j++ ) { $ok = 0 unless ( $Y->[$q + $j] == $Y->[$q] + $j * $rowH ); }
+            next unless ( $ok );
+            my $x0 = $xo + POSIX::floor( ( $hole - $w / 2 - $xo ) / $sx ) * $sx;
+            for ( my $d = 0 ; $d * $sx <= $Rx ; $d++ ) {
+              foreach my $x ( $d == 0 ? ( $x0 ) : ( $x0 + $d * $sx, $x0 - $d * $sx ) ) {
+                next unless ( $free->($q, $x, $w, $k) );
+                my $dist = abs( $x + $w / 2 - $hole ) + abs( $q - $r ) * $sx;
+                ($best, $bd) = ( [ $q, $x ], $dist ) if ( ! defined $bd || $dist < $bd );
+              }
+              last if ( defined $bd );
+            }
+          }
+          unless ( defined $best ) { $holes++; last; }
+          my ($q, $x) = @$best;
+          &dbfPhysAdd("WELLTAP_${q}_$x", $ref, $x, $Y->[$q], ( defined $orient && $orient ne "" ) ? $orient : $R->{O}{$Y->[$q]});
+          $fr->take($q, $x, $w, $k);
+          push(@{$tapsAt[$q]}, [ $x, $x + $w, $Y->[$q], $Y->[$q] + $k * $rowH, $t ]);
+          $byCell{$ref}++; $added++; $extra++;
+        }
+      }
+    }
+  }
+  print "INFO-ALG-AD_WT : 009 : $added well tap(s) FIXED in $n row(s), every $pitch site(s)" .
+        ( $shift ? ", each row shifted $shift site(s), repeating every $phase row(s)" : "" ) . ": " .
+        join(", ", map { "$byCell{$_} $_" } sort keys %byCell) . "\n";
+  print "INFO-ALG-AD_WT : 010 : $moved of them moved off their pitch to the nearest free place\n" if ( $moved );
+  print "WARN-ALG-AD_WT : 011 : $missed tap place(s) with no free room within $lim site(s): left without a tap\n" if ( $missed );
+  print "INFO-ALG-AD_WT : 012 : $extra of them added where the pattern left a site farther than " . ( $Rx / $dbu ) .
+        " um across and " . ( $Ry / $dbu ) . " um up or down from a tap of its well type\n" if ( $extra );
+  print "WARN-ALG-AD_WT : 013 : $holes such hole(s) with no free room for a tap in range: left uncovered\n" if ( $holes );
   my $t1 = new Benchmark;
   my $td = timediff($t1, $t0);
   print "command add_wellties took:",timestr($td),"\n";

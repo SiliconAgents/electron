@@ -573,7 +573,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -795,6 +795,24 @@ nangate_multirow_rows:
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../rowstart/multirow_fpdef.tcl > multirow_fpdef.log 2>&1
 	python3 rowstart/check_multirow.py workarea/multirow.legal.def workarea/multirow.reread.def workarea/multirow.fpdef.def workarea/multirow.fpmade.def
 	@echo "nangate_multirow_rows: site rows made, kept and written once; placement sees the base rows only"
+
+# Boundary cells and well taps from the cell family's physical-cells recipe
+# (physcells/physcells.config, physcells/phys.lef's stand-ins for a library's
+# one-row and two-row boundary cells and two-row taps), on rows a placement
+# blockage cuts in two: add_endcap closes both ends of every row segment in
+# the recipe's 4-row pattern, add_wellties lays its staggered taps and fills
+# the holes the pattern leaves below the blockage; run twice, the second
+# replaces the first.  check_physcells.py checks the DEF without electron:
+# every segment closed at both ends, every site within the tap rule of a P- and
+# an N-well tap, all FIXED, on grid, in their rows' orientation, no overlaps.
+nangate_physcells:
+	mkdir -p workarea
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../physcells/physcells.tcl > physcells.log 2>&1
+	grep -q "INFO-ALG-AD_EC : 008" workarea/physcells.log || { echo "nangate_physcells: add_endcap added nothing, see workarea/physcells.log"; exit 1; }
+	test $$(grep -c "INFO-ALG-AD_WT : 002" workarea/physcells.log) -eq 1 || { echo "nangate_physcells: the second add_wellties did not replace the first"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/physcells.log || { echo "nangate_physcells: legalize_flat left overlaps"; exit 1; }
+	python3 physcells/check_physcells.py workarea/physcells.legal.def physcells/physcells.config 10,10,20,20 $(NG_LEF) rowstart/tall.lef physcells/phys.lef
+	@echo "nangate_physcells: $$(grep -o '[0-9]* endcap(s) FIXED' workarea/physcells.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physcells.log | tail -1); the rule holds everywhere"
 
 # Photon's own trees (repeat.sca), then two rounds of sizing in place: a wire
 # of 2000 ohm/um so that this design's short nets need repeaters at all;
