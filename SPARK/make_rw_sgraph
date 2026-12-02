@@ -6,6 +6,9 @@ sub write_sgraph {
  if($noOfArguments < 0 || $_[0] eq "-h" || $_[0] eq "-help" || $_[0] eq "-HELP"){ 
     print "Usage : write_sgraph\n";
     print "        -output <output file name (default value is TOP.sgraph)\n";
+    print "        --physical_only   no NETS rows: the header and the physical section\n";
+    print "                          alone, every placed instance as an INST line\n";
+    print "                          (what a reader building the power grid needs)\n";
     print "\n";
     print "The timing graph of the data network: one row per driver pin to sink\n";
     print "pin connection, with the clock and scan pins of sequential cells cut,\n";
@@ -31,11 +34,19 @@ sub write_sgraph {
     print "                                                  placement blockage: no cell goes there\n";
     print "  LAYER <name> <num> <H|V> <pitch>                each routing layer, bottom up: its\n";
     print "                                                  direction and route pitch (the track supply)\n";
+    print "  MPIN <inst> <pin> <layer> <x0> <y0> <x1> <y1>   --physical_only: each power or ground\n";
+    print "                                                  pin rectangle of a macro (CLASS BLOCK),\n";
+    print "                                                  placed and oriented\n";
  }else {
     my $outFile = $TOP_MODULE.".sgraph";
     for(my $i=0; $i<$noOfArguments; $i++){
         if($_[$i] =~ /-output/){$outFile = $_[$i+1];}
     }#for
+    #<!-- --physical_only: the die, rows, blockages, layers and every placed
+    #     instance with its cell's size and class, and no timing graph.  The
+    #     power grid needs where the macros are and where the rows run, not
+    #     sixteen million driver-to-sink rows. -->
+    my $physOnly = grep { $_ eq "--physical_only" } @_;
 
     print "Writing graph connectivity for $TOP_MODULE\n";
     open(WRITE,">$outFile");
@@ -148,7 +159,7 @@ sub write_sgraph {
     }
 
     #------------------------------------------------NETS SECTION---------------------------------------------#
-    foreach my $net (keys %NETS_ALREADY){
+    foreach my $net ($physOnly ? () : keys %NETS_ALREADY){
       #<!-- A net with no %NADB entry is a signal net, not a net to skip.
       #     %NADB is only what read_def or the flat placer recorded about a
       #     net -- its type among them -- and after hier_place_all it holds
@@ -253,6 +264,10 @@ sub write_sgraph {
         next unless ( @l >= 2 && defined $l[0] && defined $l[1] );
         my $ref = $CADB{$o}->dbCadbGetCellref;
         push(@buf, "INST $o $ref $st $l[0] $l[1]\n");
+        #<!-- --physical_only: a macro's power and ground pins, where they
+        #     land on the die -- what the power grid's vias go down to -->
+        push(@buf, &sgraphMacroPgPins($o, $ref, $l[0], $l[1], $CADB{$o}->dbCadbGetOrient, $dbu))
+            if ( $physOnly && exists $PLDB{$ref} && ($PLDB{$ref}->dbMdbGetClass // "") =~ /^BLOCK/i );
         $refs{$ref} = 1;
     }
     my @cells = grep { exists $PLDB{$_} && scalar(my @s = $PLDB{$_}->dbMdbGetSize) >= 2 } sort keys %refs;
@@ -271,6 +286,39 @@ sub write_sgraph {
     print "Command write_sgraph took:",timestr($td),"\n";
  }
 }#write_sgraph 
+
+#<!-- MPIN lines for one placed macro: each RECT of each POWER or GROUND
+#     pin, moved by the instance's orientation (DEF's: the cell's box lands
+#     with its lower left at the location) and location, in DBU. -->
+sub sgraphMacroPgPins {
+  my ($inst, $ref, $x, $y, $orient, $dbu) = @_;
+  my @out = ();
+  my @sz = $PLDB{$ref}->dbMdbGetSize;
+  return () unless ( @sz >= 2 );
+  my ($W, $H) = @sz;
+  $orient = "N" unless ( defined $orient && $orient ne "" );
+  my %xf = ( N  => sub { ($_[0], $_[1]) },      S  => sub { ($W - $_[0], $H - $_[1]) },
+             FN => sub { ($W - $_[0], $_[1]) }, FS => sub { ($_[0], $H - $_[1]) },
+             W  => sub { ($H - $_[1], $_[0]) }, E  => sub { ($_[1], $W - $_[0]) },
+             FW => sub { ($_[1], $_[0]) },      FE => sub { ($H - $_[1], $W - $_[0]) } );
+  my $f = $xf{$orient} // $xf{N};
+  foreach my $pin ( sort $PLDB{$ref}->dbMdbGetPins ) {
+    next unless ( $PLDB{$ref}->dbMdbGetPinIsPower($pin) || $PLDB{$ref}->dbMdbGetPinIsGround($pin) );
+    foreach my $r ( $PLDB{$ref}->dbMdbGetPinRect($pin) ) {
+      my @t = split(/\s+/, $r);
+      my $layer = $t[0];
+      my @n = grep { /^-?[\d.]+$/ } @t[1 .. $#t];
+      next unless ( @n >= 4 );
+      my ($ax, $ay) = $f->($n[-4], $n[-3]);
+      my ($bx, $by) = $f->($n[-2], $n[-1]);
+      ($ax, $bx) = ($bx, $ax) if ( $ax > $bx );
+      ($ay, $by) = ($by, $ay) if ( $ay > $by );
+      push(@out, sprintf("MPIN %s %s %s %d %d %d %d\n", $inst, $pin, $layer,
+                         $x + int($ax * $dbu + 0.5), $y + int($ay * $dbu + 0.5), $x + int($bx * $dbu + 0.5), $y + int($by * $dbu + 0.5)));
+    }
+  }
+  return @out;
+}#sub sgraphMacroPgPins
 
 #------------------------------------------------------------------------------------------------#
 #<!-- write_moves: what the last rigid re-place changed -- hier_place_all

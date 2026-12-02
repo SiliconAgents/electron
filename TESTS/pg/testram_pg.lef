@@ -1,0 +1,49 @@
+VERSION 5.7 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+# fixed_fp/testram.lef with power pins: VDD, VDDM (its array supply) and VSS
+# on metal4, off-centre so that a flipped instance moves them
+MACRO TESTRAM
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 9.88 BY 7 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 0 3.4 0.2 3.6 ;
+    END
+  END A
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER metal4 ;
+        RECT 1.0 0.5 1.3 6.5 ;
+    END
+  END VDD
+  PIN VDDM
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER metal4 ;
+        RECT 4.0 0.5 4.3 6.5 ;
+    END
+  END VDDM
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER metal4 ;
+        RECT 7.0 0.5 7.3 6.5 ;
+    END
+  END VSS
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 9.88 7 ;
+  END
+END TESTRAM
+
+END LIBRARY

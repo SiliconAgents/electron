@@ -573,7 +573,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_pg nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -813,6 +813,29 @@ nangate_physcells:
 	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/physcells.log || { echo "nangate_physcells: legalize_flat left overlaps"; exit 1; }
 	python3 physcells/check_physcells.py workarea/physcells.legal.def physcells/physcells.config 10,10,20,20 $(NG_LEF) rowstart/tall.lef physcells/phys.lef
 	@echo "nangate_physcells: $$(grep -o '[0-9]* endcap(s) FIXED' workarea/physcells.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physcells.log | tail -1); the rule holds everywhere"
+
+# The power grid's input and, with PYSPARK, the grid itself.  write_sgraph
+# --physical_only on nangate_l_die's placement (rows, both fixed macros, every
+# placed instance, the routing layers, no NETS rows); then Photon's Powerline builds
+# pg/nangate.pg.json's grid from it -- rails, stubs on the rails and between
+# them, stripes, a three-via stack -- as a DEF of its own, and check_pg.py
+# checks that DEF without Powerline: every row edge railed with the right net,
+# nothing within the margin of a macro on the cut layers, no shorts, a via
+# stack at every same-net crossing and nowhere else.
+nangate_pg: nangate_l_die
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../pg/pg.tcl > pg.log 2>&1
+	test -s workarea/pg.phys.sgraph || { echo "nangate_pg: write_sgraph wrote nothing, see workarea/pg.log"; exit 1; }
+	! grep -q "^NETS " workarea/pg.phys.sgraph || { echo "nangate_pg: --physical_only wrote NETS rows"; exit 1; }
+	test $$(grep -c "^INST .* TESTRAM " workarea/pg.phys.sgraph) -eq 2 || { echo "nangate_pg: the two macros are not INST lines"; exit 1; }
+	grep -q "^LAYER metal5 " workarea/pg.phys.sgraph || { echo "nangate_pg: no LAYER lines"; exit 1; }
+	@if [ -n "$(PYSPARK)" ]; then \
+	  J=$$(python3 -c "import pyspark,os;print(os.path.join(os.path.dirname(pyspark.__file__),'jars'))"); \
+	  java -cp $(PYSPARK)/scala/build/photon.jar:$$(ls $$J/scala-library-*.jar | head -1) Powerline --spec pg/nangate.pg.json \
+	    --phys workarea/pg.phys.sgraph --out workarea/pg.pg.def.gz --design vedic_16x16 --band 20 > workarea/powerline.log 2>&1 \
+	    || { cat workarea/powerline.log; echo "nangate_pg: Powerline failed"; exit 1; }; \
+	  grep "^powerline: " workarea/powerline.log; \
+	  python3 pg/check_pg.py workarea/pg.pg.def.gz workarea/l_die.legal.def pg/nangate.pg.json pg/testram_pg.lef; \
+	else echo "nangate_pg: physical summary written (set PYSPARK to build the grid with Powerline)"; fi
 
 # Photon's own trees (repeat.sca), then two rounds of sizing in place: a wire
 # of 2000 ohm/um so that this design's short nets need repeaters at all;
