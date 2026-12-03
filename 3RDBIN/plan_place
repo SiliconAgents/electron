@@ -16,6 +16,9 @@ Level walk -- plan one level of the hierarchy at a time, top down:
   plan_place start  <plan dir> ... --no_place --graph <synth_opt.sgraph>
   plan_place level  <plan dir> <module> [--tree '<cut tree>'] [--note <text>]
   plan_place save   <plan dir>            # the levels into <kb>/place_plans.tsv
+save is the user's acceptance: the KB holds adopted plans, so run it only
+when the user has accepted the levels.  stop writes the plan files in the
+plan directory and the KB only with --save (stop --save = accept and stop).
 start --no_place loads the library and netlist, elaborates, floorplans and
 stops: nothing is placed.  The Photon server starts from --graph (the
 synth_opt graph: connectivity, buffer trees and sizing, no wires).  level
@@ -1278,8 +1281,18 @@ def cmd_stop(a):
         pq(s, "shutdown", timeout=60)
     except Exception:
         pass
+    #<!-- the KB holds ADOPTED plans: stop used to save every planned level into
+    #     <kb>/place_plans.tsv, so a session the user turned down still landed
+    #     in the KB they share with their synthesis plans.  The levels stay in
+    #     the plan directory (plan.levels.json, levels/); the KB only on
+    #     --save, the user's acceptance, or a later `save`. -->
     if s.get("order"):
-        cmd_save(argparse.Namespace(dir=d, note="plan_place stop"))
+        write_levels(d, s)
+        if getattr(a, "save", False):
+            cmd_save(argparse.Namespace(dir=d, note="plan_place stop --save"))
+        else:
+            log(d, f"levels kept in {d}/plan.levels.json and {d}/levels/; not saved to the KB "
+                   f"(plan_place save {d} when the user accepts them)")
     with open(os.path.join(d, "cmd"), "a") as fh:
         fh.write("exit\n")
     time.sleep(15)
@@ -1353,7 +1366,10 @@ def main():
     x = sp.add_parser("kb_save"); x.add_argument("dir")
     x.set_defaults(f=cmd_kb_save)
     x = sp.add_parser("status"); x.add_argument("dir"); x.set_defaults(f=cmd_status)
-    x = sp.add_parser("stop"); x.add_argument("dir"); x.set_defaults(f=cmd_stop)
+    x = sp.add_parser("stop"); x.add_argument("dir")
+    x.add_argument("--save", action="store_true",
+                   help="also save the planned levels to the KB -- only when the user has accepted them")
+    x.set_defaults(f=cmd_stop)
     a = ap.parse_args()
     return a.f(a) or 0
 
