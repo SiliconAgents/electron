@@ -763,6 +763,10 @@ unless ( defined $cmd ) {
   print "ERROR-PAR-HR_SYN : 023 : no python3 on PATH and no container image to run it in\n";
   return;
 }
+#<!-- The command, kept for a trial: the same synthesis of one module again
+#     with other settings (yosys_bottom_up --only <m> --children <netlists>
+#     --module-opts <file>, later options winning) -- the kit's make trial. -->
+if ( open(my $cf, ">", "$outDir/yosys_bottom_up.cmd") ) { print $cf "$inner\n"; close($cf); }
 print "INFO-PAR-HR_SYN : 024 : synthesising, log in $synthLog\n";
 system($cmd);
 
