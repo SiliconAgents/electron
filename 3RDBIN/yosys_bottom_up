@@ -674,7 +674,12 @@ def job_key(name, src, absorb, children, abc, stubs, args, mode=""):
             h.update(open(f, "rb").read())
     kids = sorted(os.path.basename(p)[:-2] for p in re.findall(r"^read_verilog -lib (\S+)$", children, re.M))
     h.update(("|".join([name, args.liberty, args.adder or "", str(args.booth), str(args.name_registers),
-                        args.clockgate or "", str(args.clockgate_min), mode] + kids)).encode())
+                        args.clockgate or "", str(args.clockgate_min)] +
+                       # the methods only when there are some: the base mode is
+                       # already in the abc options, and a module synthesised
+                       # plainly keeps the key it had before methods existed --
+                       # so a plan that changes two modules reuses the other 22
+                       (["methods=" + mode.split("+", 1)[1]] if "+" in mode else []) + kids)).encode())
     return h.hexdigest()
 
 
