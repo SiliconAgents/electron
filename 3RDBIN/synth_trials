@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Synthesis trials, judged by what place_opt and congestion make of them,
+and the triggers learned from them.
+
+  synth_trials record --kb <dir> --features <synth_features.tsv> --module <m>
+                      --method <mode> --base <a.modscore.tsv> --trial <b.modscore.tsv>
+                      [--control <c.modscore.tsv>] [--tile <name>] [--note <text>]
+  synth_trials list  --kb <dir>
+  synth_trials rules --kb <dir> [--metric tns|dem_own_m|tiles_over1_pct|cells] [--min 3]
+
+A TRIAL is one module synthesised one way (a --module-opts mode such as
+area+pmux+areamap) in a full flow run, against a baseline run without it.
+The outcome is read per hierarchy from Photon's `modscore` on each run's
+place_opt graph, summed over the module's instance paths (synth_features
+lists them): failing TNS and endpoints, the same with no wire, cells on
+failing paths, cells and area, its own wire demand, and the share of the
+tiles it sits on over their track supply.  --control is a second baseline
+run of the unchanged flow: what a metric moves by between two runs of the
+same thing, the noise a trial's change has to beat.
+
+Records go to <kb>/synth_trials.jsonl, one JSON object a line: the module's
+fingerprint and features (synth_features), the method, the outcome before
+and after, the noise, and the tile.  The knowledge base is the user's work
+area, never this repository.
+
+RULES: for each method, every feature is tried as a threshold (a decision
+stump) for "the trial improved <metric> beyond the noise"; the stumps that
+split the trials best are the method's trigger candidates.  A first, crude
+learner meant to be read, not trusted: it says which feature to look at,
+and it gets better only as trials from more tiles come in.
+"""
+import argparse
+import csv
+import datetime
+import json
+import os
+import sys
+
+OUT = ["cells", "area", "endpoints", "failing", "tns", "tns_nowire", "failing_nowire", "crit_cells",
+       "dem_own_m", "dem_cross_m", "tiles", "tiles_over1_pct", "tile_ratio_max"]
+TRIALS = "synth_trials.jsonl"
+
+
+def read_tsv(path):
+    with open(path) as fh:
+        return list(csv.DictReader((l for l in fh if not l.startswith("# ")), delimiter="\t"))
+
+
+def outcome(rows, paths):
+    """modscore rows summed over every block at or under one of the paths"""
+    tot = dict.fromkeys(OUT, 0.0)
+    ratio_w = 0.0
+    hit = 0
+    for r in rows:
+        b = r["block"]
+        if any(b == p or b.startswith(p + "/") for p in paths):
+            hit += 1
+            for k in OUT:
+                v = r.get(k, "")
+                if v == "":
+                    continue
+                v = float(v)
+                if k == "tiles_over1_pct":
+                    ratio_w += v * float(r.get("tiles") or 0)
+                elif k == "tile_ratio_max":
+                    tot[k] = max(tot[k], v)
+                else:
+                    tot[k] += v
+    if tot["tiles"]:
+        tot["tiles_over1_pct"] = ratio_w / tot["tiles"]
+    tot["blocks"] = hit
+    return tot
+
+
+def cmd_record(a):
+    feats = {r["module"]: r for r in read_tsv(a.features)}
+    if a.module not in feats:
+        sys.exit(f"synth_trials: {a.module} is not in {a.features}")
+    f = feats[a.module]
+    paths = [p for p in f["paths"].split(";") if p]
+    if not paths:
+        sys.exit(f"synth_trials: {a.module} has no instance paths in {a.features}")
+    base = outcome(read_tsv(a.base), paths)
+    trial = outcome(read_tsv(a.trial), paths)
+    if not base["blocks"] or not trial["blocks"]:
+        sys.exit(f"synth_trials: no modscore block under {a.module}'s paths (modscore depth too shallow?)")
+    noise = None
+    if a.control:
+        ctl = outcome(read_tsv(a.control), paths)
+        noise = {k: abs(ctl[k] - base[k]) for k in OUT}
+    rec = {"fingerprint": f["fingerprint"], "module": a.module, "method": a.method, "tile": a.tile or "",
+           "date": datetime.date.today().isoformat(), "note": a.note or "",
+           "features": {k: v for k, v in f.items() if k not in ("fingerprint", "module", "paths")},
+           "base": base, "trial": trial, "noise": noise}
+    os.makedirs(a.kb, exist_ok=True)
+    with open(os.path.join(a.kb, TRIALS), "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    print(f"synth_trials: {a.module} {a.method}: " + ", ".join(
+        f"{k} {base[k]:.4g} -> {trial[k]:.4g}" + (f" (noise {noise[k]:.3g})" if noise else "")
+        for k in ("tns", "failing", "cells", "dem_own_m", "tiles_over1_pct")))
+    return 0
+
+
+def records(kb):
+    path = os.path.join(kb, TRIALS)
+    if not os.path.exists(path):
+        return []
+    return [json.loads(l) for l in open(path) if l.strip()]
+
+
+def cmd_list(a):
+    rs = records(a.kb)
+    print(f"{'module':<36} {'method':<22} {'tns':>16} {'cells':>18} {'dem_own_m':>16} {'tiles>1%':>12}  tile")
+    for r in rs:
+        b, t = r["base"], r["trial"]
+        print(f"{r['module'][:36]:<36} {r['method'][:22]:<22} {b['tns']:>7.1f}->{t['tns']:<8.1f} "
+              f"{b['cells']:>8.0f}->{t['cells']:<9.0f} {b['dem_own_m']:>7.3f}->{t['dem_own_m']:<8.3f} "
+              f"{b['tiles_over1_pct']:>5.1f}->{t['tiles_over1_pct']:<6.1f} {r['tile']}")
+    print(f"synth_trials: {len(rs)} trial(s) in {os.path.join(a.kb, TRIALS)}")
+    return 0
+
+
+def improved(r, metric):
+    """the trial beat the baseline on metric by more than the noise (TNS: less negative)"""
+    b, t = r["base"][metric], r["trial"][metric]
+    n = (r.get("noise") or {}).get(metric, 0.0) or 0.0
+    return (t - b > n) if metric == "tns" else (b - t > n)
+
+
+def cmd_rules(a):
+    rs = records(a.kb)
+    by = {}
+    for r in rs:
+        by.setdefault(r["method"], []).append(r)
+    for meth, group in sorted(by.items()):
+        ys = [improved(r, a.metric) for r in group]
+        print(f"== {meth}: {len(group)} trial(s), {sum(ys)} improved {a.metric} beyond the noise")
+        if len(group) < a.min:
+            print(f"   fewer than {a.min} trials: no rule yet")
+            continue
+        stumps = []
+        for k in group[0]["features"]:
+            vals = []
+            for r, y in zip(group, ys):
+                try:
+                    vals.append((float(r["features"][k]), y))
+                except (TypeError, ValueError):
+                    pass
+            if len(vals) < a.min:
+                continue
+            for thr in sorted({v for v, _ in vals}):
+                for above in (True, False):
+                    pred = [(v >= thr) == above for v, _ in vals]
+                    acc = sum(p == y for p, (_, y) in zip(pred, vals)) / len(vals)
+                    stumps.append((acc, k, thr, above))
+        for acc, k, thr, above in sorted(stumps, reverse=True)[:5]:
+            print(f"   {acc:5.0%}  {k} {'>=' if above else '<'} {thr:g}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="synthesis trials and their triggers")
+    sub = ap.add_subparsers(dest="cmd")
+    r = sub.add_parser("record")
+    r.add_argument("--kb", required=True); r.add_argument("--features", required=True)
+    r.add_argument("--module", required=True); r.add_argument("--method", required=True)
+    r.add_argument("--base", required=True); r.add_argument("--trial", required=True)
+    r.add_argument("--control"); r.add_argument("--tile"); r.add_argument("--note")
+    l = sub.add_parser("list"); l.add_argument("--kb", required=True)
+    u = sub.add_parser("rules"); u.add_argument("--kb", required=True)
+    u.add_argument("--metric", default="tns", choices=["tns", "dem_own_m", "tiles_over1_pct", "cells", "failing"])
+    u.add_argument("--min", type=int, default=3)
+    a = ap.parse_args()
+    if a.cmd is None:
+        ap.print_help()
+        return 2
+    return {"record": cmd_record, "list": cmd_list, "rules": cmd_rules}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

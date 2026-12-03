@@ -573,7 +573,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_pg nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_pg nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -722,6 +722,40 @@ nangate_photon_repeat_push: nangate_store $(NG_SIZING)
 # netlist holding an always block must make read_verilog stop with an error
 # that names the line, not drop what follows in silence.  Flops are named after
 # their register (q_reg), not _123_.
+# hier_synthesis -clockgate: a 16-bit register with a write enable gets one
+# clock gate (enable on its E, scan enable tied low) and 16 flops on the gated
+# clock with no hold mux; a 2-bit register is below -clockgate_min 4 and keeps
+# its 2 muxes; a counter with no enable stays on the clock.  A 4-bit latch
+# written `if (g) l <= dl` takes dl straight, no AND of g and dl ahead of it.
+nangate_clockgate:
+	mkdir -p workarea && rm -rf workarea/hs_cg
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../clockgate/synth.tcl > cg.log 2>&1
+	grep -q "HR_SYN : 095 : clock gating" workarea/cg.log || { echo "nangate_clockgate: hier_synthesis did not take -clockgate"; grep ERROR workarea/cg.log | head -3; exit 1; }
+	test $$(zcat workarea/cg.vg.gz | grep -c "^\s*CLKGATETST_X1 ") -eq 1 || { echo "nangate_clockgate: expected exactly 1 clock gate"; exit 1; }
+	zcat workarea/cg.vg.gz | tr -s ' \n' ' ' | grep -q "CLKGATETST_X1 [^ ]* ( .CK(clk), .E(we), .GCK([^)]*), .SE(1'h0) )" || { echo "nangate_clockgate: the clock gate is not clk / we with its scan enable low"; exit 1; }
+	test $$(zcat workarea/cg.vg.gz | grep -c "^\s*MUX2_X1 ") -eq 2 || { echo "nangate_clockgate: expected the 2 hold muxes of the register below the minimum, no more"; exit 1; }
+	test $$(zcat workarea/cg.vg.gz | grep -c "\.CK(clk)") -eq 7 || { echo "nangate_clockgate: expected 7 pins on the ungated clock (the gate, 2 + 4 flops)"; exit 1; }
+	test $$(zcat workarea/cg.vg.gz | tr -s ' \n' ' ' | grep -o "DLH_X1 [^;]*;" | grep -c "\.D(dl\[[0-3]\])") -eq 4 || { echo "nangate_clockgate: the 4 latches do not take dl straight (an AND with the enable ahead of them?)"; exit 1; }
+	grep -q "Instance count : 38" workarea/cg.log || { echo "nangate_clockgate: the netlist did not read back whole"; grep "Instance count" workarea/cg.log; exit 1; }
+	@echo "nangate_clockgate: one clock gate for the 16 enabled flops, no hold muxes on them; 2 muxes below the minimum; latches take their data straight"
+
+# nangate_methods: hier_synthesis -synth_methods pmux,fa against the plain
+# run of one module.  The 64-entry variable index becomes a decoded AND-OR
+# (AOI22s, no mux tree), the eight gate-level full adders become eight
+# full-adder cells, and module_equiv proves the two netlists the same logic
+# -- and, given one gate input tied off, proves them different.
+nangate_methods:
+	mkdir -p workarea && rm -rf workarea/hs_m0 workarea/hs_m1
+	cd workarea && for v in 0 1; do PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../methods/synth$$v.tcl > m$$v.log 2>&1; done
+	grep -q "HR_SYN : 097 : synthesis methods" workarea/m1.log || { echo "nangate_methods: hier_synthesis did not take -synth_methods"; grep ERROR workarea/m1.log | head -3; exit 1; }
+	test $$(grep -c "^\s*FA_X1 " workarea/hs_m1/netlists/m.v) -eq 8 || { echo "nangate_methods: expected 8 full-adder cells with fa"; exit 1; }
+	test $$(grep -c "^\s*FA_X1 " workarea/hs_m0/netlists/m.v) -eq 0 || { echo "nangate_methods: full-adder cells without fa"; exit 1; }
+	test $$(grep -c "^\s*AOI22_X1 " workarea/hs_m1/netlists/m.v) -ge 128 || { echo "nangate_methods: the index is not a decoded AND-OR with pmux"; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH python3 $(ELECTRON)/3RDBIN/module_equiv --gold hs_m0/netlists/m.v --gate hs_m1/netlists/m.v --top m --liberty ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib --log m_equiv.log
+	python3 -c "import re,sys; s=open(sys.argv[1]).read(); open(sys.argv[2],'w').write(re.sub(r'\.A1\([^)]*\)', '.A1(1\'h0)', s, count=1))" workarea/hs_m1/netlists/m.v workarea/m_mut.v
+	cd workarea && ! PATH=/usr/bin:$$PATH python3 $(ELECTRON)/3RDBIN/module_equiv --gold hs_m0/netlists/m.v --gate m_mut.v --top m --liberty ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib --log m_mut_equiv.log > /dev/null || { echo "nangate_methods: module_equiv proved a mutated netlist equivalent"; exit 1; }
+	@echo "nangate_methods: pmux decodes the index into an AND-OR, fa maps 8 full adders, the netlists proven equivalent and a mutant not"
+
 nangate_aldff:
 	mkdir -p workarea
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../aldff/synth.tcl > aldff.log 2>&1

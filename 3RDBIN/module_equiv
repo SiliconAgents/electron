@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Prove two gate netlists of one module are the same logic.
+
+    module_equiv --gold old/m.v --gate new/m.v --top m --liberty lib.lib \
+                 [--children DIR] [--seq N] [--log equiv.log]
+
+For a synthesis trial: a module synthesised again with other settings (a
+yosys_bottom_up --only run with a method from --module-opts) has to compute
+what it computed before before the change can be kept.  yosys_bottom_up's
+--verify proves only that the netlists link.
+
+How: the liberty's cells read with their functions (read_liberty, ff and
+latch groups included), both netlists flattened down to those functions,
+the children they instantiate kept as blackboxes, then yosys's equivalence
+flow -- equiv_make pairs the two by their port and register names,
+equiv_simple proves each output from the registers' inputs, equiv_induct
+proves what is left by induction over --seq cycles, and equiv_status says
+whether anything stayed unproven.  Registers have to keep their names
+between the two (yosys_bottom_up --name-registers names them before abc, so
+a method that changes only the combinational logic keeps them).
+
+Exit status 0 when proven, 1 when not, 2 on an error; the last line says
+which, with the number of unproven points.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+
+def main():
+    ap = argparse.ArgumentParser(description="prove two netlists of a module equivalent")
+    ap.add_argument("--gold", required=True, help="the netlist as it was")
+    ap.add_argument("--gate", required=True, help="the netlist to check")
+    ap.add_argument("--top", required=True, help="the module")
+    ap.add_argument("--liberty", required=True, help="the liberty both were mapped to")
+    ap.add_argument("--children", metavar="DIR",
+                    help="netlists of the modules it instantiates (read as blackboxes)")
+    ap.add_argument("--seq", type=int, default=4, help="cycles of induction (default 4)")
+    ap.add_argument("--yosys", default="yosys")
+    ap.add_argument("--log", help="the yosys log (default: <gate>.equiv.log)")
+    a = ap.parse_args()
+    for f in (a.gold, a.gate, a.liberty):
+        if not os.path.exists(f):
+            print(f"module_equiv: ERROR {f} does not exist")
+            return 2
+    text = open(a.gold).read() + open(a.gate).read()
+    kids = []
+    if a.children:
+        for f in sorted(os.listdir(a.children)):
+            m = f[:-2]
+            if f.endswith(".v") and m != a.top and re.search(r"^\s*" + re.escape(m) + r"\s", text, re.M):
+                kids.append(os.path.join(a.children, f))
+    t = a.top
+    # the two copies of the module get different names before the second is read
+    script = [f"read_liberty -ignore_miss_func -ignore_miss_dir {a.liberty}"]
+    script += [f"read_verilog -lib {k}" for k in kids]
+    script += [f"read_verilog {a.gold}", f"rename {t} gold",
+               f"read_verilog {a.gate}", f"rename {t} gate",
+               "hierarchy -check",
+               # abc's _123_ names, and every cell name, mean nothing between the
+               # two netlists -- the same name is a different gate -- and
+               # flatten would turn a cell's pins into wires named after it,
+               # which equiv_make then pairs.  Hidden, only ports and the
+               # register nets' RTL names are left to pair.
+               "rename -hide gold/c:* gate/c:*", "rename -hide gold/w:_*_ gate/w:_*_",
+               "flatten gold gate", "proc", "opt_clean",
+               "async2sync", "dffunmap",
+               "equiv_make gold gate equiv", "hierarchy -top equiv",
+               "equiv_simple -seq 2", f"equiv_induct -seq {a.seq}", "equiv_status"]
+    log = a.log or a.gate + ".equiv.log"
+    p = subprocess.run([a.yosys, "-p", "\n".join(script)], capture_output=True, text=True)
+    with open(log, "w") as fh:
+        fh.write(p.stdout + p.stderr)
+    if p.returncode != 0:
+        err = [l for l in (p.stdout + p.stderr).splitlines() if l.startswith("ERROR")]
+        print(f"module_equiv: ERROR {err[-1] if err else 'yosys rc=' + str(p.returncode)} (see {log})")
+        return 2
+    m = re.search(r"Found (\d+) \$equiv cells.*?Of those cells (\d+) are proven and (\d+) are unproven",
+                  p.stdout, re.S)
+    if not m:
+        print(f"module_equiv: ERROR no equiv_status result (see {log})")
+        return 2
+    total, proven, unproven = (int(x) for x in m.groups())
+    if unproven:
+        print(f"module_equiv: {t}: NOT PROVEN -- {unproven} of {total} point(s) unproven (see {log})")
+        return 1
+    print(f"module_equiv: {t}: equivalent -- {proven} of {total} point(s) proven")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

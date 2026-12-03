@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""What each synthesised module is made of -- the features a synthesis
+method's trigger is learned from.
+
+    synth_features --hs <work>/hs --liberty lib.lib --out features.tsv [--jobs 8]
+
+Run from the directory hier_synthesis ran in (the per-module yosys logs name
+their inputs relative to it).  One line per module hier_synthesis kept as a
+boundary (one netlist in hs/netlists), with:
+
+  fingerprint   plan_kb's: the same structure on another tile has the same one
+  copies, paths every instance of it, as instance paths in the placed design
+                (top's instance first, '/'-joined, escapes removed) -- what
+                Photon's modscore reports outcomes by
+  rtl_*         its RTL as its synthesis job sees it (itself and the modules it
+                absorbs, flattened, after proc and opt -fast): bits of
+                variable index ($bmux: the data it selects among and the bits
+                it drives; $shiftx), one-hot selects ($pmux), 2:1 muxes,
+                arithmetic, multipliers, comparisons, plain logic, registers,
+                latches, and its port bits in and out
+  map_*         its mapped netlist, cells classed by their liberty function:
+                buffers, inverters, XOR/XNOR, 2:1 muxes, multi-output (adder)
+                cells, sequential, other logic; area; cells per output bit
+                and the buffer share
+
+Nothing here knows a cell or a design by name: classes come from the
+functions in the liberty, structure from yosys.
+"""
+import argparse
+import concurrent.futures as cf
+import gzip
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from importlib.machinery import SourceFileLoader
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_ybu = SourceFileLoader("yosys_bottom_up", os.path.join(HERE, "yosys_bottom_up")).load_module()
+_kb = SourceFileLoader("plan_kb", os.path.join(HERE, "plan_kb")).load_module()
+
+RTL = ["rtl_bmux_n", "rtl_bmux_data_bits", "rtl_bmux_out_bits", "rtl_bmux_sel_max", "rtl_shiftx_bits",
+       "rtl_pmux_bits", "rtl_mux_bits", "rtl_arith_bits", "rtl_mul_bits", "rtl_cmp_bits", "rtl_logic_bits",
+       "rtl_reg_bits", "rtl_latch_bits", "rtl_in_bits", "rtl_out_bits"]
+MAP = ["map_cells", "map_area", "map_buf", "map_inv", "map_xor", "map_mux", "map_multi", "map_seq", "map_logic",
+       "map_cells_per_out_bit", "map_buf_share"]
+MUX_TT = {0xCA, 0xAC, 0xE4, 0xD8, 0xB8, 0xE2}       # a 2:1 mux, any pin order
+
+
+def liberty_classes(path):
+    """cell -> (class, area), class from the cell's function"""
+    op = gzip.open if path.endswith(".gz") else open
+    out = {}
+    cell = None
+    depth, cell_depth, pin = 0, None, None
+    cell_re = re.compile(r'^\s*cell\s*\(\s*"?([^")\s]+)"?\s*\)')
+    pin_re = re.compile(r'^\s*pin\s*\(\s*"?([^")\s]+)"?\s*\)')
+    kv_re = re.compile(r'^\s*(\w+)\s*:\s*"?([^";]*)"?\s*;')
+    seq_re = re.compile(r'^\s*(ff|latch|ff_bank|latch_bank|statetable)\s*\(')
+    with op(path, "rt", errors="replace") as fh:
+        for line in fh:
+            m = cell_re.match(line)
+            if m and cell is None:
+                cell, area, pins, cell_depth, seq = m.group(1), 0.0, {}, depth, False
+            elif cell is not None:
+                if seq_re.match(line):
+                    seq = True
+                m = pin_re.match(line)
+                if m and pin is None:
+                    pin = m.group(1); pins[pin] = {}
+                else:
+                    m = kv_re.match(line)
+                    if m:
+                        k, v = m.group(1), m.group(2).strip()
+                        if pin is not None and k in ("direction", "function"):
+                            pins[pin].setdefault(k, v)
+                        elif pin is None and k == "area":
+                            area = float(v)
+            depth += line.count("{") - line.count("}")
+            if pin is not None and cell is not None and depth <= cell_depth + 1:
+                pin = None
+            if cell is not None and depth <= cell_depth:
+                ins = sorted(n for n, d in pins.items() if d.get("direction") == "input")
+                outs = [n for n, d in pins.items() if d.get("direction") == "output" and d.get("function")]
+                fns = [pins[o]["function"] for o in outs]
+                tts = [_ybu.liberty_fn_tt(f, ins) for f in fns] if len(ins) <= 3 else []
+                if seq:
+                    c = "seq"
+                elif len(outs) >= 2:
+                    c = "multi"
+                elif len(ins) == 1 and tts == [0xAA]:
+                    c = "buf"
+                elif len(ins) == 1 and tts == [0x55]:
+                    c = "inv"
+                elif any("^" in f for f in fns):
+                    c = "xor"
+                elif len(ins) == 3 and tts and tts[0] in MUX_TT:
+                    c = "mux"
+                else:
+                    c = "logic"
+                out[cell] = (c, area)
+                cell = None
+    return out
+
+
+def rtl_features(job):
+    """the module's coarse cells, from its synthesis job's own script up to memory_map"""
+    name, log, yosys = job
+    s = open(log, errors="replace").read()
+    a = s.find("-- Running command `")
+    if a < 0:
+        return name, None
+    s = s[a + len("-- Running command `"):]
+    s = s[:s.index("' --")]
+    s = s[:s.index("memory_map") + len("memory_map")]
+    with tempfile.NamedTemporaryFile("w", suffix=".il", delete=False) as t:
+        dump = t.name
+    p = subprocess.run([yosys, "-q", "-p", s + f"\nwrite_rtlil {dump}"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return name, None
+    f = dict.fromkeys(RTL, 0)
+    typ, par, mod = None, {}, None
+    def flush():
+        if typ is None:
+            return
+        w = par.get("WIDTH", par.get("Y_WIDTH", 1))
+        if typ == "$bmux":
+            f["rtl_bmux_n"] += 1
+            f["rtl_bmux_data_bits"] += w << par.get("S_WIDTH", 0)
+            f["rtl_bmux_out_bits"] += w
+            f["rtl_bmux_sel_max"] = max(f["rtl_bmux_sel_max"], par.get("S_WIDTH", 0))
+        elif typ == "$shiftx":
+            f["rtl_shiftx_bits"] += par.get("A_WIDTH", 0)
+        elif typ == "$pmux":
+            f["rtl_pmux_bits"] += w * par.get("S_WIDTH", 1)
+        elif typ == "$mux":
+            f["rtl_mux_bits"] += w
+        elif typ in ("$add", "$sub", "$alu", "$macc", "$neg", "$fa", "$lcu"):
+            f["rtl_arith_bits"] += w
+        elif typ in ("$mul",):
+            f["rtl_mul_bits"] += w
+        elif typ in ("$lt", "$le", "$gt", "$ge", "$eq", "$ne", "$eqx", "$nex"):
+            f["rtl_cmp_bits"] += par.get("A_WIDTH", 1)
+        elif "dff" in typ or typ in ("$sr", "$aldff", "$aldffe"):
+            f["rtl_reg_bits"] += w
+        elif "dlatch" in typ:
+            f["rtl_latch_bits"] += w
+        elif typ.startswith("$"):
+            f["rtl_logic_bits"] += w
+    with open(dump) as fh:
+        for line in fh:
+            t = line.split()
+            if not t:
+                continue
+            if t[0] == "module":
+                mod = t[1]
+            elif t[0] == "wire" and ("input" in t or "output" in t) and mod == "\\" + name:
+                w = int(t[t.index("width") + 1]) if "width" in t else 1
+                f["rtl_in_bits" if "input" in t else "rtl_out_bits"] += w
+            elif t[0] == "cell":
+                flush(); typ, par = t[1], {}
+            elif t[0] == "parameter" and typ is not None and len(t) >= 3:
+                v = t[-1]
+                if re.fullmatch(r"\d+", v):
+                    par[t[-2].lstrip("\\")] = int(v)
+                elif re.fullmatch(r"\d+'[01xz]+", v):
+                    par[t[-2].lstrip("\\")] = int(v.split("'")[1].replace("x", "0").replace("z", "0"), 2)
+            elif t[0] == "end" and typ is not None and len(t) == 1:
+                flush(); typ, par = None, {}
+    os.unlink(dump)
+    return name, f
+
+
+def map_features(log, classes):
+    tail = open(log, errors="replace").read().split("Printing statistics.")[-1]
+    f = dict.fromkeys(MAP, 0)
+    for n, c in re.findall(r"^\s+(\d+)\s+(\S+)\s*$", tail, re.M):
+        if c in classes:
+            k, a = classes[c]
+            f["map_" + k] += int(n)
+            f["map_cells"] += int(n)
+            f["map_area"] += int(n) * a
+    return f
+
+
+def instance_paths(netdir, mods):
+    """module -> its instance paths from the top, from the netlists"""
+    kids = {}
+    for m in mods:
+        txt = open(os.path.join(netdir, m + ".v"), errors="replace").read()
+        kids[m] = [(t, i.lstrip("\\")) for t, i in
+                   re.findall(r"^\s*(\S+)\s+(\\\S+|[A-Za-z_][\w$\[\]]*)\s*\(", txt, re.M) if t in mods]
+    used = {t for v in kids.values() for t, _ in v}
+    tops = [m for m in mods if m not in used]
+    paths = {m: [] for m in mods}
+    def walk(m, pre):
+        for t, i in kids[m]:
+            p = f"{pre}/{i}" if pre else i
+            paths[t].append(p)
+            walk(t, p)
+    for t in tops:
+        walk(t, "")
+    return paths
+
+
+def main():
+    ap = argparse.ArgumentParser(description="features of each synthesised module")
+    ap.add_argument("--hs", required=True, help="hier_synthesis's work directory (hs/)")
+    ap.add_argument("--liberty", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--yosys", default="yosys")
+    a = ap.parse_args()
+    netdir = os.path.join(a.hs, "netlists")
+    mods = sorted(f[:-2] for f in os.listdir(netdir)
+                  if f.endswith(".v") and os.path.exists(os.path.join(netdir, f[:-2] + ".log")))
+    fps = _kb.fingerprints(os.path.join(a.hs, "lvl"))
+    classes = liberty_classes(a.liberty)
+    paths = instance_paths(netdir, mods)
+    with cf.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+        rtl = dict(ex.map(rtl_features, [(m, os.path.join(netdir, m + ".log"), a.yosys) for m in mods]))
+    with open(a.out, "w") as w:
+        w.write("\t".join(["fingerprint", "module", "copies"] + RTL + MAP + ["paths"]) + "\n")
+        for m in mods:
+            r = rtl.get(m) or dict.fromkeys(RTL, "")
+            f = map_features(os.path.join(netdir, m + ".log"), classes)
+            ob = r.get("rtl_out_bits") or 0
+            f["map_cells_per_out_bit"] = round(f["map_cells"] / ob, 2) if ob else ""
+            f["map_buf_share"] = round(f["map_buf"] / f["map_cells"], 4) if f["map_cells"] else ""
+            f["map_area"] = round(f["map_area"], 3)
+            w.write("\t".join([fps.get(m, ""), m, str(len(paths[m]))] + [str(r[k]) for k in RTL] +
+                              [str(f[k]) for k in MAP] + [";".join(paths[m])]) + "\n")
+    bad = [m for m in mods if rtl.get(m) is None]
+    print(f"synth_features: {len(mods)} module(s) -> {a.out}" +
+          (f"; RTL features missing for {len(bad)}: {' '.join(bad[:8])}" if bad else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

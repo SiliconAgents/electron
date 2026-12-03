@@ -15,7 +15,8 @@ user accepted -- not a record of every run.
 
 SYNTHESIS PLANS (<kb>/synth_plans.tsv) are per module STRUCTURE: abc's target
 and script for a module (yosys_bottom_up --module-opts: a target in ps, and
-area, balance or keep).  A module is its fingerprint, so a plan made on one
+area, balance or keep, with '+'-joined methods after it -- area+pmux+areamap;
+yosys_bottom_up's SYNTHESIS METHODS says what each does).  A module is its fingerprint, so a plan made on one
 tile applies wherever the same structure appears -- a library adder fixed on
 one tile is fixed on every tile that uses it.
 
@@ -47,6 +48,12 @@ PLACE = "place_plans.tsv"
 PHEAD = "# fingerprint\tmodule\tspec_line\ttns_gain_pct\ttile\tsaved\tnote\n"
 HEAD = "# fingerprint\tps\tmode\tmodule\ttile\tsaved\tnote\n"
 MODES = ("area", "balance", "keep")
+METHODS = ("pmux", "nobuf", "areamap", "fa")     # yosys_bottom_up's
+
+
+def mode_ok(m):
+    f = m.split("+")
+    return f[0] in MODES and all(x in METHODS for x in f[1:])
 
 
 def design(levels):
@@ -115,8 +122,8 @@ def cmd_synth_save(a):
             if ln.startswith("#") or not ln.strip():
                 continue
             f = ln.rstrip("\n").split("\t")
-            if len(f) < 3 or f[2] not in MODES:
-                sys.exit(f"plan_kb: {a.opts}: not <module> <ps or -> <area|balance|keep>: {ln.strip()}")
+            if len(f) < 3 or not mode_ok(f[2]):
+                sys.exit(f"plan_kb: {a.opts}: not <module> <ps or -> <area|balance|keep>[+{'|'.join(METHODS)}...]: {ln.strip()}")
             opts.append(f[:3])
     os.makedirs(a.kb, exist_ok=True)
     plans = read_plans(a.kb)

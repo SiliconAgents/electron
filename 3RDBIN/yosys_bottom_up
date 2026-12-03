@@ -104,6 +104,14 @@ import time
 # also converts buffers that drive output ports, which -logic leaves alone, and
 # adds an $assert that no two drive a net at once; deleted for the same reason
 # as $check above.  A module with no 'z is untouched.
+# opt -fast -mux_undef: a latch written `if (en) q <= d` reaches yosys as a
+# latch on en whose data is `en ? d : x` -- the x is a don't-care, the latch
+# holds while en is low -- and plain opt keeps that mux.  setundef -zero at
+# the end then makes the x a 0, and abc maps `en ? d : 0` as an AND: one AND
+# per latch bit, ahead of a latch that only ever looks at d while en is high.
+# -mux_undef drops a mux's x input, so d goes to the latch directly.  A latch
+# array of 4,227 latches carried 4,096 such ANDs, about 131k cells on a
+# 3M-cell tile; the other tool's netlist of the same RTL had none.
 SCRIPT = """
 read_verilog -lib {blackbox}
 {children}
@@ -115,13 +123,13 @@ delete t:$print t:$check
 proc
 tribuf -formal
 delete t:$assert
-opt -fast
+opt -fast -mux_undef
 memory_map
-{booth}{techmap}
+{pmux}{booth}{techmap}
 opt -fast
-{regnames}
+{fa}{regnames}
 techmap -map {aldffmap}
-dfflibmap -liberty {liberty}
+{clockgate}dfflibmap -liberty {liberty}
 {latchmap}
 abc {abc}-liberty {liberty}
 setundef -zero
@@ -129,6 +137,182 @@ clean -purge
 stat -top {top}
 write_verilog -noattr {dest}
 """
+
+
+# SYNTHESIS METHODS -- a module's mode in --module-opts (or --methods for the
+# whole run) takes '+'-joined methods after area|balance|keep, e.g.
+# "area+pmux+areamap".  Each is a choice that helps some structures and costs
+# others, so plan mode tries it per module and keeps it where it wins:
+#
+#   pmux     a variable index (`x[i]`) reaches yosys as $bmux, and the default
+#            techmap builds it as a binary tree of 2:1 muxes for every output
+#            bit.  bmuxmap -pmux makes it a one-hot $pmux instead: the index
+#            decoded once, shared by every bit, and an AND-OR per bit.  A
+#            dest read mux (128 outputs, each one of 64 values) went 45,127 ->
+#            26,547 cells; the other tool's netlist of it, built the AND-OR
+#            way, was 9,966.  Seven other modules of that tile: within 1%.
+#   nobuf    no abc fanout trees in this module (--abc-no-buffer, per module)
+#   areamap  map for area: no sizing, no buffering, and &nf with its delay
+#            relaxed (-R 1000), so it recovers area everywhere instead of
+#            spending it on the module's worst path.  The read mux above,
+#            with pmux: 22,580 cells, 9,543 of them AOI22.
+#   fa       full adders (sum and majority on the same three signals) found
+#            in the gate-level logic (extract_fa -fa) and mapped to the
+#            liberty's full-adder cell, which abc cannot map to: it maps
+#            single-output cells only.  An FMA lane: 15,053 -> 14,428 cells,
+#            area -0.8%.  Half adders are left alone: every AND/XOR pair on
+#            two signals becomes one, and the lane grew 37% in area.
+METHODS = ("pmux", "nobuf", "areamap", "fa")
+BASE_MODES = ("area", "balance", "keep")
+ABC_AREAMAP_NF = "&nf,-R,1000"
+
+
+def parse_mode(spec):
+    """'area+pmux+fa' -> ('area', frozenset({'pmux', 'fa'})); None if malformed"""
+    f = spec.split("+")
+    if f[0] not in BASE_MODES or any(m not in METHODS for m in f[1:]):
+        return None
+    return f[0], frozenset(f[1:])
+
+
+def liberty_fn_tt(fn, ins):
+    """a liberty function over up to 3 inputs as an 8-bit truth table (bit m:
+    the value with input k = bit k of m); None if it cannot be read"""
+    toks = re.findall(r"[A-Za-z_][A-Za-z0-9_\[\]]*|[01]|[!'^+|*&()]", fn)
+    var = {n: v for n, v in zip(ins, (0xAA, 0xCC, 0xF0))}
+    pos = [0]
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else ""
+    def primary():
+        t = peek(); pos[0] += 1
+        if t == "(":
+            v = orx()
+            if peek() != ")":
+                raise ValueError(fn)
+            pos[0] += 1
+            return v
+        if t in ("0", "1"):
+            return 0xFF if t == "1" else 0
+        if t in var:
+            return var[t]
+        raise ValueError(fn)
+    def unary():
+        if peek() == "!":
+            pos[0] += 1
+            return ~unary() & 0xFF
+        v = primary()
+        while peek() == "'":
+            pos[0] += 1; v = ~v & 0xFF
+        return v
+    def andx():
+        v = unary()
+        while peek() in ("*", "&") or peek() == "(" or peek() == "!" or peek() in var or peek() in ("0", "1"):
+            if peek() in ("*", "&"):
+                pos[0] += 1
+            v &= unary()
+        return v
+    def xorx():
+        v = andx()
+        while peek() == "^":
+            pos[0] += 1; v ^= andx()
+        return v
+    def orx():
+        v = xorx()
+        while peek() in ("+", "|"):
+            pos[0] += 1; v |= xorx()
+        return v
+    try:
+        v = orx()
+        return v if pos[0] == len(toks) else None
+    except (ValueError, IndexError):
+        return None
+
+
+def liberty_full_adder(path):
+    """(cell, a, b, ci, sum, carry): the smallest usable cell of the liberty
+    whose two outputs are the XOR and the majority of its three inputs"""
+    op = gzip.open if path.endswith(".gz") else open
+    best = None
+    cell = None
+    depth, cell_depth, pin = 0, None, None
+    cell_re = re.compile(r'^\s*cell\s*\(\s*"?([^")\s]+)"?\s*\)')
+    pin_re = re.compile(r'^\s*pin\s*\(\s*"?([^")\s]+)"?\s*\)')
+    kv_re = re.compile(r'^\s*(\w+)\s*:\s*"?([^";]*)"?\s*;')
+    with op(path, "rt", errors="replace") as fh:
+        for line in fh:
+            m = cell_re.match(line)
+            if m and cell is None:
+                cell, area, pins, cell_depth, dont_use = m.group(1), None, {}, depth, False
+            elif cell is not None:
+                m = pin_re.match(line)
+                if m and pin is None:
+                    pin = m.group(1); pins[pin] = {}
+                else:
+                    m = kv_re.match(line)
+                    if m:
+                        k, v = m.group(1), m.group(2).strip()
+                        if pin is not None and k in ("direction", "function"):
+                            pins[pin].setdefault(k, v)
+                        elif pin is None and k == "area":
+                            area = float(v)
+                        elif pin is None and k == "dont_use" and v == "true":
+                            dont_use = True
+            depth += line.count("{") - line.count("}")
+            if pin is not None and cell is not None and depth <= cell_depth + 1:
+                pin = None
+            if cell is not None and depth <= cell_depth:
+                ins = sorted(n for n, d in pins.items() if d.get("direction") == "input")
+                outs = [n for n, d in pins.items() if d.get("direction") == "output"]
+                if len(ins) == 3 and len(outs) == 2 and area and not dont_use:
+                    tt = {o: liberty_fn_tt(pins[o].get("function", ""), ins) for o in outs}
+                    s = [o for o in outs if tt[o] == 0x96]
+                    c = [o for o in outs if tt[o] == 0xE8]
+                    if s and c and (best is None or area < best[0]):
+                        best = (area, cell, ins, s[0], c[0])
+                cell = None
+    if best is None:
+        return None
+    _, c, ins, s, co = best
+    return c, ins[0], ins[1], ins[2], s, co
+
+
+def fa_techmap(fa):
+    """$fa (extract_fa: Y = A^B^C, X = majority) -> the liberty's full adder"""
+    c, a, b, ci, s, co = fa
+    return f"""(* techmap_celltype = "$fa" *)
+module _electron_fa (A, B, C, X, Y);
+  parameter WIDTH = 1;
+  input  [WIDTH-1:0] A, B, C;
+  output [WIDTH-1:0] X, Y;
+  genvar i;
+  generate for (i = 0; i < WIDTH; i = i + 1) begin : b
+    {c} u (.{a}(A[i]), .{b}(B[i]), .{ci}(C[i]), .{s}(Y[i]), .{co}(X[i]));
+  end endgenerate
+endmodule
+"""
+
+
+# CLOCK GATING -- --clockgate CELL:CE:CLK:GCLK[:TIE_LO], --clockgate-min N.
+# A flop with an enable maps, by default, to a plain flop and a mux that
+# feeds its output back when the enable is low: one mux per bit.  With
+# --clockgate, yosys's clockgate pass takes every set of at least N rising-
+# edge flops that share a clock and an enable, gives the set one integrated
+# clock-gating cell (CELL, its enable, clock and gated-clock pins named; a
+# scan-enable pin TIE_LO tied to 0) and leaves the flops without their
+# enable and without the mux.  The cell is a stub, a blackbox: abc never sees
+# it, so it is neither copied nor sized, and the clock tree finds a real
+# clock gate.  On one 3M-cell tile the other tool's netlist held 14,658 such
+# cells where ours held none.  Runs before dfflibmap, which would otherwise
+# turn the enable into the mux; per module, so a set never spans a boundary.
+# Falling-edge flops keep their mux (a falling-edge gate is another cell).
+def clockgate_cmd(spec, n):
+    if not spec:
+        return ""
+    f = spec.split(":")
+    if len(f) not in (4, 5) or not all(f):
+        raise SystemExit(f"yosys_bottom_up: --clockgate wants CELL:CE:CLK:GCLK[:TIE_LO], not {spec}")
+    tie = f" -tie_lo {f[4]}" if len(f) == 5 else ""
+    return f"clockgate -pos {f[0]} {f[1]}:{f[2]}:{f[3]}{tie} -min_net_size {n}\n"
 
 
 # ASYNC-LOAD FLOPS.  A flop whose asynchronous reset loads a SIGNAL rather than
@@ -477,7 +661,7 @@ def _strip_src(path):
     return h.hexdigest()
 
 
-def job_key(name, src, absorb, children, abc, stubs, args):
+def job_key(name, src, absorb, children, abc, stubs, args, mode=""):
     h = hashlib.sha1()
     for f in [src] + re.findall(r"^read_rtlil (\S+)$", absorb, re.M):
         h.update(_strip_src(f).encode())
@@ -485,11 +669,12 @@ def job_key(name, src, absorb, children, abc, stubs, args):
     if m and os.path.exists(m.group(1)):
         abc = abc.replace(m.group(1), open(m.group(1)).read())
     h.update(abc.encode())
-    for f in (args.latchmap, args.aldffmap, stubs):
+    for f in (args.latchmap, args.aldffmap, stubs, args.famap if "fa" in mode.split("+") else None):
         if f and os.path.exists(f):
             h.update(open(f, "rb").read())
     kids = sorted(os.path.basename(p)[:-2] for p in re.findall(r"^read_verilog -lib (\S+)$", children, re.M))
-    h.update(("|".join([name, args.liberty, args.adder or "", str(args.booth), str(args.name_registers)] + kids)).encode())
+    h.update(("|".join([name, args.liberty, args.adder or "", str(args.booth), str(args.name_registers),
+                        args.clockgate or "", str(args.clockgate_min), mode] + kids)).encode())
     return h.hexdigest()
 
 
@@ -497,7 +682,8 @@ def run_one(job):
     name, copies, src, args, children, absorb, stubs, abc, mode = job
     dest = os.path.join(args.out, name + ".v")
     log = os.path.join(args.out, name + ".log")
-    key = job_key(name, src, absorb, children, abc, stubs, args)
+    key = job_key(name, src, absorb, children, abc, stubs, args, mode)
+    methods = parse_mode(mode)[1]
     if args.reuse:
         old = os.path.join(args.reuse, name)
         if (os.path.exists(old + ".v") and os.path.exists(old + ".log") and os.path.exists(old + ".key")
@@ -526,6 +712,10 @@ def run_one(job):
                              aldffmap=args.aldffmap,
                              techmap=ADDERS[args.adder], abc=abc,
                              booth="booth\n" if args.booth else "",
+                             pmux="bmuxmap -pmux\nopt -fast\n" if "pmux" in methods else "",
+                             fa=(f"extract_fa -fa\ntechmap -map {args.famap}\nopt -fast\n"
+                                 if "fa" in methods else ""),
+                             clockgate=clockgate_cmd(args.clockgate, args.clockgate_min),
                              regnames=REGNAMES if args.name_registers else "")
     t = time.time()
     # --abc-timeout: abc's timing-driven sizing (upsize/dnsize) does not scale
@@ -615,6 +805,12 @@ def main():
                          "LATCH REACHES THE NETLIST UNMAPPED: dfflibmap maps "
                          "flip-flops only, abc is combinational, and nothing "
                          "in between reports the $_DLATCH_ left behind")
+    ap.add_argument("--clockgate", metavar="CELL:CE:CLK:GCLK[:TIE_LO]",
+                    help="an integrated clock-gating cell for every set of at least "
+                         "--clockgate-min rising-edge flops sharing a clock and an "
+                         "enable, instead of a mux per flop (see CLOCK GATING)")
+    ap.add_argument("--clockgate-min", type=int, metavar="N", default=4,
+                    help="the smallest set of flops that gets a clock gate (default 4)")
     ap.add_argument("--abc-fast", action="store_true",
                     help="map with `abc -fast`. DO NOT, unless you are timing "
                          "something: on a large design it cost 44%% of the cell "
@@ -661,6 +857,14 @@ def main():
                     help="per-module abc target and script: lines <module or glob> "
                          "<TAB> <ps, or - for --abc-delay> <TAB> area|balance|keep; "
                          "every other module keeps the run's own")
+    ap.add_argument("--methods", default="", metavar="M[,M]",
+                    help="synthesis methods for every module without its own in "
+                         f"--module-opts: {', '.join(METHODS)} (see SYNTHESIS METHODS)")
+    ap.add_argument("--only", metavar="GLOBS", default="",
+                    help="synthesise only these modules (comma-separated globs), reading "
+                         "every other netlist from --children; a trial of one module's settings")
+    ap.add_argument("--children", metavar="DIR",
+                    help="with --only: the run whose netlists the trial modules instantiate")
     ap.add_argument("--reuse", metavar="DIR",
                     help="an earlier run's --out: a module whose inputs and settings are "
                          "unchanged takes its netlist from there instead of being synthesised")
@@ -690,15 +894,32 @@ def main():
     # the run's.  hier_synthesis writes the table from Photon's per-module
     # delay budgets.
     mode0 = "keep" if args.abc_keep_structure else "balance" if args.abc_balance else "area"
+    run_methods = [m for m in args.methods.split(",") if m]
+    bad = [m for m in run_methods if m not in METHODS]
+    if bad:
+        sys.exit(f"yosys_bottom_up: --methods: {', '.join(bad)} not one of {', '.join(METHODS)}")
+    mode0 = "+".join([mode0] + run_methods)
     mopts = []
     if args.module_opts:
         for ln in open(args.module_opts):
             if not ln.strip() or ln.startswith("#"):
                 continue
             f = ln.rstrip("\n").split("\t")
-            if len(f) < 3 or f[2] not in ("area", "balance", "keep") or not re.fullmatch(r"-|[0-9.]+", f[1]):
-                sys.exit(f"yosys_bottom_up: --module-opts: not <module> <ps or -> <area|balance|keep>: {ln.strip()}")
+            if len(f) < 3 or parse_mode(f[2]) is None or not re.fullmatch(r"-|[0-9.]+", f[1]):
+                sys.exit(f"yosys_bottom_up: --module-opts: not <module> <ps or -> "
+                         f"<area|balance|keep>[+{'|'.join(METHODS)}...]: {ln.strip()}")
             mopts.append((f[0], None if f[1] == "-" else float(f[1]), f[2]))
+    args.famap = None
+    if "fa" in run_methods or any("fa" in parse_mode(m)[1] for _, _, m in mopts):
+        t0 = time.time()
+        fa = liberty_full_adder(args.liberty)
+        if fa is None:
+            sys.exit("yosys_bottom_up: method fa: the liberty has no usable cell whose outputs "
+                     "are the XOR and the majority of its three inputs")
+        args.famap = os.path.abspath(os.path.join(args.out, "fa_map.v"))
+        with open(args.famap, "w") as fh:
+            fh.write(fa_techmap(fa))
+        print(f"yosys_bottom_up: method fa maps full adders to {fa[0]} ({time.time() - t0:.1f}s to find it)")
     constr = None
     if args.abc_delay or any(d for _, d, _ in mopts):
         driver, load = args.abc_driver, args.abc_load
@@ -717,12 +938,16 @@ def main():
         """abc's options for one module: its target (0: none) and script"""
         if args.abc_fast:
             return "-fast "
+        base, methods = parse_mode(mode)
         def front(sc):
-            return sc.replace(ABC_AREA_FRONT, ABC_BALANCE_FRONT, 1) if mode == "balance" else sc
+            return sc.replace(ABC_AREA_FRONT, ABC_BALANCE_FRONT, 1) if base == "balance" else sc
+        if "areamap" in methods:
+            sc = front(ABC_PLAIN_KEEP if base == "keep" else ABC_PLAIN)
+            return f'-script "{sc.replace("&nf,{D}", ABC_AREAMAP_NF)}" '
         if not delay:
-            return f'-script "{front(ABC_PLAIN_KEEP if mode == "keep" else ABC_PLAIN)}" '
-        script = front(ABC_SIZED_KEEP if mode == "keep" else ABC_SIZED)
-        if args.abc_no_buffer:
+            return f'-script "{front(ABC_PLAIN_KEEP if base == "keep" else ABC_PLAIN)}" '
+        script = front(ABC_SIZED_KEEP if base == "keep" else ABC_SIZED)
+        if args.abc_no_buffer or "nobuf" in methods:
             script = script.replace("&put;buffer;", "&put;")
         return f'-script "{script}" -constr {constr} -D {delay:g} '
     args.abc_for = abc_for
@@ -780,6 +1005,15 @@ def main():
               f"{', '.join(m for _, m in big[:4])} ...")
 
     done = []                      # netlists written so far, read as blackboxes
+    # --only: a trial.  The named modules are synthesised again with this
+    # run's settings, into --out, against the netlists of an earlier run for
+    # everything they instantiate; nothing else is touched.
+    only = [g for g in args.only.split(",") if g]
+    if only:
+        if not args.children or not os.path.isdir(args.children):
+            sys.exit("yosys_bottom_up: --only needs --children <the earlier run's --out>")
+        done = [os.path.join(args.children, f) for f in sorted(os.listdir(args.children))
+                if f.endswith(".v") and f not in ("stubs_used.v", "aldff_map.v", "fa_map.v")]
     failed_any = False
     fallbacks = []
     grand = time.time()
@@ -811,7 +1045,11 @@ def main():
             abc, mode, own = module_abc(n)
             if own:
                 per_module.append(f"{n} ({mode}{', -D ' + abc.split('-D ')[1].strip() if '-D ' in abc else ''})")
+            if only and not any(fnmatch.fnmatchcase(n, g) for g in only):
+                continue
             jobs.append((n, c, il[n], args, children, absorb, job_stubs, abc, mode))
+        if only and not jobs:
+            continue
         t = time.time()
         rows = []
         with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
@@ -851,7 +1089,8 @@ def main():
     if mopts:
         print(f"yosys_bottom_up: --module-opts: {len(per_module)} module(s) with their own target or script"
               + (f": {', '.join(per_module)}" if per_module else " -- no line matched a module synthesised here"))
-    print(f"\nyosys_bottom_up: {len(done)} netlist(s) in {args.out}, "
+    written = [p for p in done if os.path.dirname(os.path.abspath(p)) == os.path.abspath(args.out)]
+    print(f"\nyosys_bottom_up: {len(written)} netlist(s) in {args.out}, "
           f"{time.time() - grand:.1f}s total")
     if failed_any:
         return 1
@@ -861,7 +1100,7 @@ def main():
               f"sizing (--abc-timeout {args.abc_timeout}s): {' '.join(fallbacks)}")
     print(f"yosys_bottom_up: top is {top}; the design is the whole directory, "
           f"one file per distinct module.")
-    if args.verify:
+    if args.verify and not only:
         return verify(args, done, top)
     return 0
 
