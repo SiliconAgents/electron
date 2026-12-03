@@ -14,6 +14,8 @@ set_placement_blockage -rect 10 10 20 20
 add_endcap
 add_wellties
 add_wellties
+# the floorplan alone, gzipped: rows, the FIXED boundary and tap cells, no nets
+write_def -output physcells.fp.def.gz --floorplan_only --overwrite
 place_flat_design
 legalize_flat
 write_def -output physcells.legal.def --overwrite

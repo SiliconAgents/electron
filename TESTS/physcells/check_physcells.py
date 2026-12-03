@@ -19,7 +19,7 @@ family's physical-cells recipe from the config.  Checks, all in integer DBU:
     distance-um horizontally and range-y-um vertically (the recipe's two tap
     cells, and the boundary cells that tap: left-tap N-well, right-tap P-well).
 """
-import json, re, sys
+import gzip, json, re, sys
 dfile, cfg, blk = sys.argv[1], sys.argv[2], [float(v) for v in sys.argv[3].split(",")]
 lefs = sys.argv[4:]
 def die(m): print("check_physcells: " + m); sys.exit(1)
@@ -49,7 +49,7 @@ ptap = {T["cells"]["N"], B["right-tap"]["cell"]}     # P-well taps
 ntap = {T["cells"]["FS"], B["left-tap"]["cell"]}     # N-well taps
 
 dbu, rows, comps, sec, buf = 1000, {}, [], None, ""
-for l in open(dfile):
+for l in (gzip.open(dfile, "rt") if dfile.endswith(".gz") else open(dfile)):
     if sec is None:
         if l.startswith("UNITS"): dbu = int(l.split()[3])
         elif l.startswith("ROW "):

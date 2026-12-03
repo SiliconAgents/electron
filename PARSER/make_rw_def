@@ -9,7 +9,7 @@ my $t0 = new Benchmark;
 
 my $noOfArguments = @_;
 
-if( $noOfArguments < 2 || $_[0] eq '-h') { print "Usage : write_def -output <output def file> \n";
+if( $noOfArguments < 2 || $_[0] eq '-h') { print "Usage : write_def -output <output def file>   (.gz: written through gzip)\n";
                            print "                  --flplan \n";
                            print "                  --comp \n";
                            print "                  --nets \n";
@@ -26,6 +26,9 @@ if( $noOfArguments < 2 || $_[0] eq '-h') { print "Usage : write_def -output <out
                            print "                  --regular_net_conn_route\n";
                            print "                  -max_net_degree <net degree> \n";
                            print "                  -debug <DebugNetCount> \n";
+                           print "                  --floorplan_only   only PLACED/FIXED components (macros, boundary and\n";
+                           print "                                     tap cells), no NETS or SPECIALNETS: the floorplan\n";
+                           print "                                     without every unplaced cell of the netlist\n";
                            print "                  note : by defaul all sections are written out\n";
                          }
 else { # if correct no. of inputs
@@ -44,6 +47,7 @@ my $norows = 0;
 my $regular_net_conn_route = 0;
 my $max_net_degree = -1;
 my $DebugNetCount = -1;
+my $floorplanOnly = 0;
 
 for(my $i = 0; $i < $noOfArguments; $i++){
 if($_[$i] eq "-output"){$OUTPUT_DEF = $_[$i+1];}
@@ -61,6 +65,7 @@ if($_[$i] eq "--no_special_net_connectivity"){$no_special_net_connectivity = 1;}
 if($_[$i] eq "--write_unconnected_instances"){$write_unconnected_instances = 1;}
 if($_[$i] eq "--regular_net_conn_route"){$regular_net_conn_route = 1; $no_special_net_connectivity = 1;}
 if($_[$i] eq "--norows"){$norows = 1;}
+if($_[$i] eq "--floorplan_only"){$floorplanOnly = 1;}
 if($_[$i] eq "-max_net_degree"){$max_net_degree = $_[$i+1];}
 if($_[$i] eq "-debug"){$DebugNetCount = $_[$i+1];}
                                          } # for
@@ -75,8 +80,12 @@ return;
                       }# if output def file exists
 #if ( -w $OUTPUT_DEF ){
 #my $TOOL_VERSION = $GLOBAL->dbfGlobalGetVersion;
-open (WRITE, ">$OUTPUT_DEF");#|| die("Cannot open file for writing");
-if ( -w $OUTPUT_DEF ){
+#<!-- a .gz name is written through gzip -1 (read_def reads .gz back): a
+#     DEF of a few million components is gigabytes of text, and the fastest
+#     level is most of the gain for a fraction of the time -->
+my $gzipped = ( $OUTPUT_DEF =~ /\.gz$/i ) ? 1 : 0;
+my $opened = $gzipped ? open(WRITE, "| gzip -1 > \"$OUTPUT_DEF\"") : open(WRITE, ">$OUTPUT_DEF");
+if ( $opened ){
 print WRITE "#DEF written from electron verion-$TOOL_VERSION\n"; 
 print WRITE "\n";
 #<!-- 5.8: the TRACKS below can carry MASK / SAMEMASK, which a 5.7 reader
@@ -212,10 +221,20 @@ my $temp = keys %CADB;
 print WRITE "COMPONENTS $temp \;\n";
 &get_componentDb_with_unconnected_instance;
 print WRITE "END COMPONENTS\n";
+}elsif ( $floorplanOnly ) {
+#<!-- --floorplan_only: what is already where it will stay -- the
+#     instances placed or FIXED (macros, boundary and tap cells); the
+#     netlist's unplaced cells are not part of a floorplan -->
+my @placed = grep { exists $CADB{$_} && ($CADB{$_}->dbCadbGetStatus // "") =~ /^(PLACED|FIXED)$/ } keys %COMP_ALREADY;
+print WRITE "COMPONENTS " . scalar(@placed) . " \;\n";
+&get_componentDb(\@placed);
+print WRITE "END COMPONENTS\n";
+my $left = (keys %COMP_ALREADY) - @placed;
+print "INFO-PAR-DEF : 063 : --floorplan_only: " . scalar(@placed) . " placed or FIXED component(s) written, $left unplaced left out, no NETS or SPECIALNETS\n";
 }else {
 my $temp = keys %COMP_ALREADY;
 print WRITE "COMPONENTS $temp \;\n";
-&get_componentDb;
+&get_componentDb();   # () -- a bare &call would hand it write_def's own arguments
 print WRITE "END COMPONENTS\n";
 }
                         }# if components have to be output
@@ -243,7 +262,7 @@ print WRITE "PINS $temp \;\n";
 print WRITE "END PINS\n";
                         }# if pins have to be output
 #-------------------------------------------------------------------------#
-if ( $OUTPUT_SPNETS == 1 || $DEFAULT == 1 ) {
+if ( ($OUTPUT_SPNETS == 1 || $DEFAULT == 1) && !$floorplanOnly ) {
 my $spnetCnt = 0;
         foreach my $netName ( keys %NETS_ALREADY ) { 
         if ( exists $NADB{$netName} ) { $netType = $NADB{$netName}->dbNadbGetNetType; }
@@ -260,7 +279,7 @@ print WRITE "END SPECIALNETS\n";
                      }
                             }# if special nets have to be output
 #--------------------------------------------------------#
-if ( $OUTPUT_NETLIST == 1 || $DEFAULT == 1 ) {
+if ( ($OUTPUT_NETLIST == 1 || $DEFAULT == 1) && !$floorplanOnly ) {
 my $spnetCnt = 0;
 my $temp = keys %NETS_ALREADY;
 if($max_net_degree != -1){
@@ -293,11 +312,15 @@ print WRITE "END BLOCKAGES\n";
                             }# if blockage have to be output
 
 print WRITE "END DESIGN\n";
-close(WRITE);
+my $closed = close(WRITE);
+if ( $gzipped && !$closed ) {
+print "ERROR-PAR-DEF : 064 : gzip failed writing $OUTPUT_DEF (exit " . ($? >> 8) . ")\n";
+return;
+}
 print "INFO-PAR-DEF : 003 : $OUTPUT_DEF def written out\n";
 
 } else { 
-print "WARN-PAR-DEF : 004 : DO NOT HAVE WRITE PERMISSION\n";
+print "WARN-PAR-DEF : 004 : cannot write $OUTPUT_DEF: $!\n";
 return;
 }
 }
@@ -517,7 +540,10 @@ foreach $pinName ( keys %{$PORTS_ALREADY{$moduleName}} ) {
 }# sub dbgGetPortsDB
 
 sub get_componentDb {
-foreach $instance ( keys %COMP_ALREADY ) {
+#<!-- optional: the instances to write (write_def --floorplan_only) -->
+my ($only) = @_;
+$only = undef unless ( ref($only) eq "ARRAY" );
+foreach $instance ( $only ? @$only : keys %COMP_ALREADY ) {
         if( exists $CADB{$instance} ){
         my $cellref =  $CADB{$instance}->dbCadbGetCellref;
         print WRITE "- $instance $cellref \n";

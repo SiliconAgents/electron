@@ -812,6 +812,11 @@ nangate_physcells:
 	test $$(grep -c "INFO-ALG-AD_WT : 002" workarea/physcells.log) -eq 1 || { echo "nangate_physcells: the second add_wellties did not replace the first"; exit 1; }
 	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/physcells.log || { echo "nangate_physcells: legalize_flat left overlaps"; exit 1; }
 	python3 physcells/check_physcells.py workarea/physcells.legal.def physcells/physcells.config 10,10,20,20 $(NG_LEF) rowstart/tall.lef physcells/phys.lef
+	grep -q "INFO-PAR-DEF : 063 : --floorplan_only" workarea/physcells.log || { echo "nangate_physcells: write_def --floorplan_only said nothing, see workarea/physcells.log"; exit 1; }
+	gzip -t workarea/physcells.fp.def.gz || { echo "nangate_physcells: physcells.fp.def.gz is not a gzip file"; exit 1; }
+	! zcat workarea/physcells.fp.def.gz | grep -q -E "^(NETS|SPECIALNETS) " || { echo "nangate_physcells: the floorplan DEF has nets"; exit 1; }
+	zcat workarea/physcells.fp.def.gz | awk '/^COMPONENTS/{c=1;want=$$2} /^END COMPONENTS/{c=0} c && /^- /{n++} c && /\+ FIXED/{f++} END{if (n != want || f != n || n == 0) {print "nangate_physcells: floorplan DEF has " n " components (header " want "), " f " FIXED"; exit 1}}'
+	python3 physcells/check_physcells.py workarea/physcells.fp.def.gz physcells/physcells.config 10,10,20,20 $(NG_LEF) rowstart/tall.lef physcells/phys.lef
 	@echo "nangate_physcells: $$(grep -o '[0-9]* endcap(s) FIXED' workarea/physcells.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physcells.log | tail -1); the rule holds everywhere"
 
 # The power grid's input and, with PYSPARK, the grid itself.  write_sgraph
@@ -828,14 +833,14 @@ nangate_pg: nangate_l_die
 	! grep -q "^NETS " workarea/pg.phys.sgraph || { echo "nangate_pg: --physical_only wrote NETS rows"; exit 1; }
 	test $$(grep -c "^INST .* TESTRAM " workarea/pg.phys.sgraph) -eq 2 || { echo "nangate_pg: the two macros are not INST lines"; exit 1; }
 	grep -q "^LAYER metal5 " workarea/pg.phys.sgraph || { echo "nangate_pg: no LAYER lines"; exit 1; }
-	@if [ -n "$(PYSPARK)" ]; then \
+	@if [ -n "$(PYSPARK)" ] && jar tf $(PYSPARK)/scala/build/photon.jar 2>/dev/null | grep -q "^Powerline.class$$"; then \
 	  J=$$(python3 -c "import pyspark,os;print(os.path.join(os.path.dirname(pyspark.__file__),'jars'))"); \
 	  java -cp $(PYSPARK)/scala/build/photon.jar:$$(ls $$J/scala-library-*.jar | head -1) Powerline --spec pg/nangate.pg.json \
 	    --phys workarea/pg.phys.sgraph --out workarea/pg.pg.def.gz --design vedic_16x16 --band 20 > workarea/powerline.log 2>&1 \
 	    || { cat workarea/powerline.log; echo "nangate_pg: Powerline failed"; exit 1; }; \
 	  grep "^powerline: " workarea/powerline.log; \
 	  python3 pg/check_pg.py workarea/pg.pg.def.gz workarea/l_die.legal.def pg/nangate.pg.json pg/testram_pg.lef; \
-	else echo "nangate_pg: physical summary written (set PYSPARK to build the grid with Powerline)"; fi
+	else echo "nangate_pg: physical summary written (PYSPARK=$(PYSPARK) has no Powerline: set PYSPARK to a Photon that has it to build the grid)"; fi
 
 # Photon's own trees (repeat.sca), then two rounds of sizing in place: a wire
 # of 2000 ohm/um so that this design's short nets need repeaters at all;
