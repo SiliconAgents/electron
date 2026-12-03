@@ -46,7 +46,8 @@ place of the two constants above.  Exits 1 when the node has none.
 prints one entry of the cell family's "clock-tree": what the library says a
 clock tree is built from -- "clock-pin" (the flops' clock pin), "buffer-pins"
 (the clock buffer's input then output pin), "buffers", "inverters" (clock
-cells, smallest drive first).  A list prints space-separated.  Settings of a
+cells, smallest drive first).  A list prints space-separated.  With no
+--cell-family, a layer with only one family uses that one.  Settings of a
 CTS run -- the slew target, the fanout -- are not the library's and are not
 kept here.  Exits 1 when the family has no such entry.
 """
@@ -103,7 +104,11 @@ def main():
             if a.clock_tree:
                 if str(f.get("layer")) != str(a.layer):
                     continue
-                v = (f.get("cell-families") or {}).get(a.cell_family, {}).get("clock-tree", {}).get(a.clock_tree)
+                fams = f.get("cell-families") or {}
+                # no --cell-family (a target that sets none): the
+                # layer's only family, when it has exactly one
+                fam = a.cell_family or (next(iter(fams)) if len(fams) == 1 else "")
+                v = fams.get(fam, {}).get("clock-tree", {}).get(a.clock_tree)
                 if v is None or v == "" or v == []:
                     return 1
                 print(" ".join(str(x) for x in v) if isinstance(v, list) else v)
