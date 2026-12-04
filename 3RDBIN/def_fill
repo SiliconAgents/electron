@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Fill the empty sites of a placed DEF's rows with filler and decap cells.
+
+    def_fill <in.def[.gz]> <out.def[.gz]> --lef <lef|load_lefs.tcl> [--lef ...]
+             --config <library.config> --family <cell family>
+             [--cells A,B,..] [--decap A,B,..|none] [--vt <vt>] [--site <site>]
+             [--prefix efill_] [--remove REGEX]
+
+WHERE IT GOES IN THE FLOW
+
+Last.  The filled DEF is an output, never electron's working copy: fillers
+have no signal pins and no timing, so Photon and every electron step before
+this one are better off without them -- a filler is a FIXED obstacle, and an
+ECO buffer would find no room.  An ECO after filling is done on the unfilled
+design and filled again; filling takes seconds.  Running it on a DEF that
+already has its fillers refills it: every component named --prefix* is
+dropped first (and every one whose master matches --remove, for another
+tool's fillers).
+
+WHICH CELLS
+
+The cell family's "physical-cells" recipe in the library config, key "fill":
+
+    "fill": { "cells": ["FILL64", "FILL32", ..., "FILL2DOD", "FILL1DOD"],
+              "decap": ["DCAP64XPR", ..., "DCAP4XPR"],
+              "vt-regex": "3P48CPD(ULVTLL|ULVT|LVTLL|LVT|SVT|ELVT)$" }
+
+A name is completed like add_endcap's: base + the recipe's "name-suffix" +
+a Vt, unless it holds "{vt}", which is replaced.  --cells / --decap override
+the recipe ("--decap none" fills with fillers only).
+
+Each gap is filled by a ladder: the decaps in their order, then the fillers
+in theirs, each taking as many copies as fit before the next one is tried.
+That is what the other tool's chip-finishing step does with
+follow-the-order on; the ladder ends in 1-site fillers so nothing is left.
+A gap narrower than the smallest cell stays empty and is reported.
+
+Vt: a gap takes the Vt of the cell on its left (by "vt-regex" on its
+master), else the one on its right, else the family's "vt" (--vt).  A Vt
+the library has no such filler for falls back to that default.  This keeps
+an implant from stopping and restarting around a gap; it is not a check of
+the Vt implant rules -- a sign-off DRC is.
+
+WHAT IS AN OBSTACLE
+
+Every placed component (PLACED / FIXED / COVER) over every row its box
+touches: standard cells, multi-row cells, macros, boundary cells and taps;
+hard placement blockages (BLOCKAGES - PLACEMENT, not + SOFT / + PARTIAL);
+and anything off the rows.  Only rows of the core site are filled (--site,
+else the family's "site", else the site most rows use); the multi-row site
+rows electron writes beside them are not separate places to fill.  A
+component edge between two sites rounds outward, so a filler never overlaps
+it.
+
+OUTPUT
+
+The input, line for line, with the COMPONENTS count updated and the fillers
+added before END COMPONENTS as "- <prefix><n> <cell> + SOURCE DIST + FIXED
+( x y ) <row orient> ;" in row order.  A name ending in .gz is written
+through gzip -1, as write_def does; read_def reads it back.
+
+The summary line to grep:
+
+    def_fill: <n> cell(s) in <g> gap(s) (<d> decap(s), <f> filler(s)), <s> of <t> free site(s) filled (<p>%)
+
+Check it independently, not by this line (TESTS/physcells/check_fill.py:
+zero overlaps in integer sites, every row site covered).
+"""
+import argparse
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+
+def die(msg):
+    print("def_fill: ERROR: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def open_read(path):
+    if path.endswith(".gz"):
+        p = subprocess.Popen(["gzip", "-dc", path], stdout=subprocess.PIPE)
+        return io.TextIOWrapper(p.stdout, encoding="utf-8", errors="replace"), p
+    return open(path, encoding="utf-8", errors="replace"), None
+
+
+def close_read(f, p):
+    f.close()
+    if p is not None and p.wait() != 0:
+        die("gzip -dc failed")
+
+
+# ---------------------------------------------------------------- LEF ----
+
+def lef_paths(args):
+    out = []
+    for a in args:
+        a = os.path.expandvars(a)
+        if a.endswith(".tcl"):
+            with open(a) as f:
+                for m in re.finditer(r"-lef\s+(\S+)", f.read()):
+                    out.append(os.path.expandvars(m.group(1)))
+        else:
+            out.append(a)
+    for p in out:
+        if not os.path.exists(p):
+            die("no LEF " + p)
+    return out
+
+
+def read_lefs(paths):
+    """macros: name -> (w um, h um, class);  sites: name -> (w um, h um)."""
+    macros, sites = {}, {}
+    for path in paths:
+        f, p = open_read(path)
+        macro = site = None
+        for line in f:
+            s = line.lstrip()
+            if not s or s[0] not in "MSCE":
+                continue
+            t = s.split()
+            k = t[0]
+            if k == "MACRO" and len(t) > 1:
+                macro = t[1]
+                macros[macro] = [0.0, 0.0, ""]
+            elif k == "SITE" and len(t) > 1 and macro is None and ";" not in t:
+                site = t[1]
+                sites[site] = [0.0, 0.0]
+            elif k == "SIZE" and len(t) >= 4:
+                if macro is not None:
+                    macros[macro][0], macros[macro][1] = float(t[1]), float(t[3])
+                elif site is not None:
+                    sites[site] = [float(t[1]), float(t[3])]
+            elif k == "CLASS" and macro is not None and not macros[macro][2]:
+                macros[macro][2] = " ".join(x for x in t[1:] if x != ";")
+            elif k == "END" and len(t) > 1:
+                if t[1] == macro:
+                    macro = None
+                elif t[1] == site:
+                    site = None
+        close_read(f, p)
+    return macros, sites
+
+
+# ------------------------------------------------------------- config ----
+
+def find_family(config, name):
+    hits = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k == "cell-families" and isinstance(v, dict) and name in v:
+                    hits.append(v[name])
+                else:
+                    walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(config)
+    if not hits:
+        die("no cell family %s in the config" % name)
+    return hits[0]
+
+
+# ---------------------------------------------------------------- DEF ----
+
+PLACE_RE = re.compile(r"\+\s*(PLACED|FIXED|COVER)\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)\s*(\S+)")
+RECT_RE = re.compile(r"RECT\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)")
+POLY_RE = re.compile(r"POLYGON((?:\s*\(\s*-?\d+\s+-?\d+\s*\))+)")
+PT_RE = re.compile(r"\(\s*(-?\d+)\s+(-?\d+)\s*\)")
+
+
+def parse_def(path, dropped):
+    """One pass: units, rows, placed components, hard placement blockages."""
+    units = None
+    rows = []                       # (site, x, y, orient, nx, sx)
+    cell_ix, cells = {}, []         # interned masters
+    cx, cy, cc, co = [], [], [], []  # placed components
+    ndropped = nunplaced = ncomp = 0
+    blocks = []
+    f, p = open_read(path)
+    sect = None
+    buf = []
+    for line in f:
+        if sect is None:
+            s = line.lstrip()
+            if s.startswith("ROW "):
+                t = s.split()
+                # ROW name site x y orient [DO nx BY ny [STEP sx sy]] ;
+                nx, ny, sx, sy = 1, 1, 0, 0
+                if "DO" in t:
+                    i = t.index("DO")
+                    nx, ny = int(t[i + 1]), int(t[i + 3])
+                    if "STEP" in t:
+                        j = t.index("STEP")
+                        sx, sy = int(t[j + 1]), int(t[j + 2])
+                for r in range(ny):
+                    rows.append((t[2], int(t[3]), int(t[4]) + r * sy, t[5], nx, sx))
+            elif s.startswith("UNITS DISTANCE MICRONS"):
+                units = int(s.split()[3])
+            elif s.startswith("COMPONENTS "):
+                sect = "C"
+            elif s.startswith("BLOCKAGES "):
+                sect = "B"
+            continue
+        s = line.strip()
+        if s.startswith("END COMPONENTS") or s.startswith("END BLOCKAGES"):
+            sect = None
+            buf = []
+            continue
+        if not s:
+            continue
+        buf.append(s)
+        if ";" not in s:
+            continue
+        stmt = " ".join(buf)
+        buf = []
+        if sect == "C":
+            t = stmt.split(None, 3)
+            if len(t) < 3 or t[0] != "-":
+                continue
+            ncomp += 1
+            if dropped(t[1], t[2]):
+                ndropped += 1
+                continue
+            m = PLACE_RE.search(stmt)
+            if m is None:
+                nunplaced += 1
+                continue
+            c = cell_ix.get(t[2])
+            if c is None:
+                c = cell_ix[t[2]] = len(cells)
+                cells.append(t[2])
+            cx.append(int(m.group(2)))
+            cy.append(int(m.group(3)))
+            cc.append(c)
+            co.append(m.group(4))
+        else:
+            if not stmt.startswith("- PLACEMENT"):
+                continue
+            if "+ SOFT" in stmt or "+ PARTIAL" in stmt:
+                continue
+            for m in RECT_RE.finditer(stmt):
+                x0, y0, x1, y1 = map(int, m.groups())
+                blocks.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+            for m in POLY_RE.finditer(stmt):
+                pts = [(int(a), int(b)) for a, b in PT_RE.findall(m.group(1))]
+                xs = [q[0] for q in pts]
+                ys = [q[1] for q in pts]
+                blocks.append((min(xs), min(ys), max(xs), max(ys)))
+    close_read(f, p)
+    if units is None:
+        die("%s has no UNITS DISTANCE MICRONS" % path)
+    return dict(units=units, rows=rows, cells=cells,
+                x=np.array(cx, dtype=np.int64), y=np.array(cy, dtype=np.int64),
+                c=np.array(cc, dtype=np.int64), o=co, blocks=blocks,
+                ncomp=ncomp, ndropped=ndropped, nunplaced=nunplaced)
+
+
+# --------------------------------------------------------------- fill ----
+
+def rows_spanned(ys, H, y0, y1):
+    """Index range of the row lines whose [y, y+H) meets [y0, y1)."""
+    r0 = np.searchsorted(ys + H, y0, side="right")
+    r1 = np.searchsorted(ys, y1, side="left") - 1
+    return r0, r1
+
+
+def expand(r0, r1):
+    """Repeat each item over its rows: (item index, row) per (item, row)."""
+    n = np.maximum(r1 - r0 + 1, 0)
+    item = np.repeat(np.arange(len(n)), n)
+    first = np.cumsum(n) - n
+    row = r0[item] + (np.arange(len(item)) - first[item])
+    return item, row
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split("\n", 2)[2])
+    ap.add_argument("inp")
+    ap.add_argument("out")
+    ap.add_argument("--lef", action="append", default=[],
+                    help="a LEF, or a load_lefs.tcl (its read_lef -lef lines); repeatable")
+    ap.add_argument("--config", help="library config with the family's physical-cells \"fill\"")
+    ap.add_argument("--family", help="cell family in the config")
+    ap.add_argument("--cells", help="filler bases (or full names), comma separated: overrides the recipe")
+    ap.add_argument("--decap", help="decap bases, comma separated, or 'none': overrides the recipe")
+    ap.add_argument("--vt", help="the Vt when a gap's neighbours give none (default: the family's \"vt\")")
+    ap.add_argument("--site", help="the core site whose rows are filled")
+    ap.add_argument("--prefix", default="efill_", help="filler instance names (default efill_); "
+                    "components already named so are dropped first")
+    ap.add_argument("--remove", help="also drop components whose master matches this regex")
+    a = ap.parse_args()
+    t0 = time.time()
+
+    if not a.lef:
+        die("give --lef (LEF files or a load_lefs.tcl)")
+    recipe, suffix, fam_vt, fam_site = {}, "", "", None
+    if a.config:
+        if not a.family:
+            die("--config needs --family")
+        with open(os.path.expandvars(a.config)) as f:
+            fam = find_family(json.load(f), a.family)
+        pc = fam.get("physical-cells") or {}
+        recipe = pc.get("fill") or {}
+        suffix = pc.get("name-suffix") or ""
+        fam_vt = pc.get("vt") or ""
+        fam_site = fam.get("site")
+    vt_default = a.vt if a.vt is not None else fam_vt
+    bases = a.cells.split(",") if a.cells else list(recipe.get("cells") or [])
+    if a.decap:
+        decaps = [] if a.decap == "none" else a.decap.split(",")
+    else:
+        decaps = list(recipe.get("decap") or [])
+    if not bases:
+        die("no filler cells: the family's physical-cells has no \"fill\" recipe; give --cells")
+    vt_re = re.compile(recipe["vt-regex"]) if recipe.get("vt-regex") else None
+
+    macros, sites = read_lefs(lef_paths(a.lef))
+    rm_re = re.compile(a.remove) if a.remove else None
+
+    def dropped(name, cell):
+        return name.startswith(a.prefix) or (rm_re is not None and rm_re.search(cell) is not None)
+
+    d = parse_def(a.inp, dropped)
+    dbu = d["units"]
+
+    # -- the rows of the core site --------------------------------------
+    if not d["rows"]:
+        die("%s has no ROW" % a.inp)
+    site = a.site or fam_site
+    row_sites = [r[0] for r in d["rows"]]
+    if site is None or site not in row_sites:
+        if site is not None:
+            print("def_fill: no row of site %s; using the site most rows use" % site)
+        site = max(set(row_sites), key=row_sites.count)
+    rows = [r for r in d["rows"] if r[0] == site]
+    if site in sites and sites[site][1] > 0:
+        sw = int(round(sites[site][0] * dbu))
+        H = int(round(sites[site][1] * dbu))
+    else:
+        steps = [r[5] for r in rows if r[4] > 1 and r[5] > 0]
+        if not steps:
+            die("site %s is in no LEF and its rows give no step" % site)
+        sw = min(steps)
+        ry = sorted(set(r[2] for r in rows))
+        if len(ry) < 2:
+            die("site %s is in no LEF: no row height" % site)
+        H = int(np.min(np.diff(ry)))
+    x0 = min(r[1] for r in rows)
+    ys = np.array(sorted(set(r[2] for r in rows)), dtype=np.int64)
+    line_of = {int(y): i for i, y in enumerate(ys)}
+    orient = {}
+    segs = []                                      # (line, s0, s1) in sites
+    off_grid = 0
+    for (_, x, y, o, nx, sx) in rows:
+        if (x - x0) % sw:
+            off_grid += 1
+        if nx > 1 and sx not in (0, sw):
+            die("row at y=%d steps %d, not the site width %d" % (y, sx, sw))
+        s0 = -((x0 - x) // sw)                    # first whole site
+        s1 = (x - x0 + nx * sw) // sw
+        segs.append((line_of[y], s0, s1))
+        orient.setdefault(line_of[y], o)
+    if off_grid:
+        print("def_fill: WARN %d row(s) start off the site grid of the leftmost row; "
+              "filled from their first whole site" % off_grid)
+    W = max(s[2] for s in segs)
+
+    # -- component sizes ------------------------------------------------
+    ncell = len(d["cells"])
+    cw = np.zeros(ncell, dtype=np.int64)
+    ch = np.zeros(ncell, dtype=np.int64)
+    unknown = [c for c in d["cells"] if c not in macros]
+    if unknown:
+        die("%d master(s) in the DEF are in no LEF given, e.g. %s" % (len(unknown), ", ".join(unknown[:5])))
+    for i, c in enumerate(d["cells"]):
+        cw[i] = int(round(macros[c][0] * dbu))
+        ch[i] = int(round(macros[c][1] * dbu))
+
+    # Vt of each master
+    vt_names = []
+    vt_ix = {}
+
+    def vt_id(v):
+        if v not in vt_ix:
+            vt_ix[v] = len(vt_names)
+            vt_names.append(v)
+        return vt_ix[v]
+    vdef = vt_id(vt_default)
+    cvt = np.full(ncell, -1, dtype=np.int64)
+    if vt_re is not None:
+        for i, c in enumerate(d["cells"]):
+            m = vt_re.search(c)
+            if m:
+                cvt[i] = vt_id(m.group(1))
+
+    # -- obstacles: (line, start site, end site, vt) --------------------
+    rot = np.array([o in ("E", "W", "FE", "FW") for o in d["o"]], dtype=bool)
+    w = np.where(rot, ch[d["c"]], cw[d["c"]])
+    h = np.where(rot, cw[d["c"]], ch[d["c"]])
+    px, py = d["x"], d["y"]
+    r0, r1 = rows_spanned(ys, H, py, py + h)
+    item, line = expand(r0, r1)
+    L = [line]
+    S = [(px[item] - x0) // sw]
+    E = [-((-(px[item] + w[item] - x0)) // sw)]
+    V = [cvt[d["c"][item]]]
+    if d["blocks"]:
+        b = np.array(d["blocks"], dtype=np.int64)
+        r0, r1 = rows_spanned(ys, H, b[:, 1], b[:, 3])
+        item, line = expand(r0, r1)
+        L.append(line)
+        S.append((b[item, 0] - x0) // sw)
+        E.append(-((-(b[item, 2] - x0)) // sw))
+        V.append(np.full(len(item), -1, dtype=np.int64))
+    # everything off the rows: per line, the complement of its segments
+    bl, bs, be = [], [], []
+    by_line = {}
+    for (ln, s0, s1) in segs:
+        by_line.setdefault(ln, []).append((s0, s1))
+    for ln, ss in by_line.items():
+        ss.sort()
+        prev = -1
+        for (s0, s1) in ss:
+            if s0 > prev:
+                bl.append(ln); bs.append(prev); be.append(s0)
+            prev = max(prev, s1)
+        bl.append(ln); bs.append(prev); be.append(W + 1)
+    L.append(np.array(bl, dtype=np.int64))
+    S.append(np.array(bs, dtype=np.int64))
+    E.append(np.array(be, dtype=np.int64))
+    V.append(np.full(len(bl), -1, dtype=np.int64))
+    L = np.concatenate(L)
+    S = np.clip(np.concatenate(S), -1, W + 1)
+    E = np.clip(np.concatenate(E), -1, W + 1)
+    V = np.concatenate(V)
+
+    span = W + 3
+    gs = L * span + S + 1
+    order = np.lexsort((E, gs))
+    L, S, E, V, gs = L[order], S[order], E[order], V[order], gs[order]
+    ge = np.maximum.accumulate(L * span + E + 1)    # rightmost end so far
+    same = L[1:] == L[:-1]
+    gap = gs[1:] - ge[:-1]
+    overlaps = int(np.count_nonzero(same & (E[:-1] > S[1:]) & (V[:-1] >= 0) & (V[1:] >= 0)))
+    keep = same & (gap > 0)
+    gi = np.nonzero(keep)[0]
+    g_line = L[gi]
+    g_start = ge[gi] - g_line * span - 1
+    g_len = gap[gi]
+    vl, vr = V[gi], V[gi + 1]
+    g_vt = np.where(vl >= 0, vl, np.where(vr >= 0, vr, vdef))
+    free_sites = int(g_len.sum())
+
+    # -- the ladder -----------------------------------------------------
+    def full(base, v):
+        return base.replace("{vt}", v) if "{vt}" in base else base + suffix + v
+
+    ladder = [(b, True) for b in decaps] + [(b, False) for b in bases]
+    steps = []                                  # (width sites, is decap, name per vt)
+    for (b, is_decap) in ladder:
+        names = []
+        for v in vt_names:
+            n = full(b, v)
+            if n not in macros:
+                n = full(b, vt_default)
+            names.append(n if n in macros else None)
+        if names[vdef] is None:
+            print("def_fill: WARN %s (%s) is in no LEF given; left out of the ladder" % (b, full(b, vt_default)))
+            continue
+        names = [n if n is not None else names[vdef] for n in names]
+        mw, mh = macros[names[vdef]][0] * dbu, macros[names[vdef]][1] * dbu
+        ws = mw / sw
+        if abs(ws - round(ws)) > 1e-6 or round(ws) < 1:
+            print("def_fill: WARN %s is %.4f sites wide; left out" % (names[vdef], ws))
+            continue
+        if abs(mh - H) > 0.5:
+            print("def_fill: WARN %s is not one row tall; left out" % names[vdef])
+            continue
+        steps.append((int(round(ws)), is_decap, names))
+    if not steps:
+        die("no usable filler cell")
+
+    name_ix, name_list = {}, []
+    out_x, out_line, out_cell = [], [], []
+    rem = g_len.copy()
+    pos = g_start.copy()
+    ndecap = nfill = 0
+    for (ws, is_decap, names) in steps:
+        k = rem // ws
+        tot = int(k.sum())
+        if tot == 0:
+            continue
+        for n in names:
+            if n not in name_ix:
+                name_ix[n] = len(name_list)
+                name_list.append(n)
+        ids = np.array([name_ix[n] for n in names], dtype=np.int64)
+        g = np.repeat(np.arange(len(k)), k)
+        first = np.cumsum(k) - k
+        within = np.arange(tot) - first[g]
+        out_x.append(pos[g] + within * ws)
+        out_line.append(g_line[g])
+        out_cell.append(ids[g_vt[g]])
+        pos += k * ws
+        rem -= k * ws
+        if is_decap:
+            ndecap += tot
+        else:
+            nfill += tot
+    if out_x:
+        fx = np.concatenate(out_x)
+        fl = np.concatenate(out_line)
+        fc = np.concatenate(out_cell)
+        o = np.lexsort((fx, fl))
+        fx, fl, fc = fx[o], fl[o], fc[o]
+    else:
+        fx = fl = fc = np.zeros(0, dtype=np.int64)
+    left = rem > 0
+    n_left, s_left = int(np.count_nonzero(left)), int(rem[left].sum())
+    nfilled = len(fx)
+
+    # -- write ----------------------------------------------------------
+    ncomp_out = d["ncomp"] - d["ndropped"] + nfilled
+    fin, pin = open_read(a.inp)
+    if a.out.endswith(".gz"):
+        fh = open(a.out, "wb")
+        gz = subprocess.Popen(["gzip", "-1", "-c"], stdin=subprocess.PIPE, stdout=fh)
+        out = io.TextIOWrapper(gz.stdin, encoding="utf-8", write_through=False)
+    else:
+        fh = gz = None
+        out = open(a.out, "w")
+    sect = False
+    skipping = False
+    for line in fin:
+        if not sect:
+            if line.startswith("COMPONENTS "):
+                out.write("COMPONENTS %d ;\n" % ncomp_out)
+                sect = True
+                continue
+            out.write(line)
+            continue
+        s = line.lstrip()
+        if s.startswith("END COMPONENTS"):
+            xs = (x0 + fx * sw).tolist()
+            ysl = ys[fl].tolist()
+            ors = [orient[i] for i in fl.tolist()]
+            cl = fc.tolist()
+            pre = a.prefix
+            chunk = []
+            for i in range(nfilled):
+                chunk.append("- %s%d %s + SOURCE DIST + FIXED ( %d %d ) %s ;\n"
+                             % (pre, i, name_list[cl[i]], xs[i], ysl[i], ors[i]))
+                if len(chunk) >= 100000:
+                    out.write("".join(chunk))
+                    chunk = []
+            out.write("".join(chunk))
+            out.write(line)
+            sect = False
+            continue
+        if s.startswith("- "):
+            t = s.split(None, 3)
+            skipping = len(t) >= 3 and dropped(t[1], t[2])
+        if not skipping:
+            out.write(line)
+        if skipping and ";" in s:
+            skipping = False
+    close_read(fin, pin)
+    out.close()
+    if gz is not None:
+        if gz.wait() != 0:
+            die("gzip -1 failed writing " + a.out)
+        fh.close()
+
+    if d["ndropped"]:
+        print("def_fill: dropped %d earlier filler(s) (named %s*%s)"
+              % (d["ndropped"], a.prefix, ", or master /%s/" % a.remove if a.remove else ""))
+    if d["nunplaced"]:
+        print("def_fill: WARN %d unplaced component(s) are not obstacles" % d["nunplaced"])
+    if overlaps:
+        print("def_fill: WARN %d overlap(s) between placed components: the DEF is not legal" % overlaps)
+    print("def_fill: site %s (%d DBU x %d DBU), %d row line(s), %d hard placement blockage(s)"
+          % (site, sw, H, len(ys), len(d["blocks"])))
+    if n_left:
+        print("def_fill: WARN %d gap(s), %d site(s), narrower than the smallest cell: left empty"
+              % (n_left, s_left))
+    pct = 100.0 * (free_sites - s_left) / free_sites if free_sites else 100.0
+    print("def_fill: %d cell(s) in %d gap(s) (%d decap(s), %d filler(s)), %d of %d free site(s) filled (%.2f%%)"
+          % (nfilled, len(g_len), ndecap, nfill, free_sites - s_left, free_sites, pct))
+    counts = np.bincount(fc, minlength=len(name_list)) if nfilled else []
+    for i in np.argsort(-np.asarray(counts))[:12] if nfilled else []:
+        if counts[i]:
+            print("def_fill:   %9d  %s" % (counts[i], name_list[i]))
+    print("def_fill: wrote %s in %.1fs" % (a.out, time.time() - t0))
+
+
+if __name__ == "__main__":
+    main()

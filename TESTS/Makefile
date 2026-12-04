@@ -573,7 +573,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_pg nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -852,6 +852,22 @@ nangate_physcells:
 	zcat workarea/physcells.fp.def.gz | awk '/^COMPONENTS/{c=1;want=$$2} /^END COMPONENTS/{c=0} c && /^- /{n++} c && /\+ FIXED/{f++} END{if (n != want || f != n || n == 0) {print "nangate_physcells: floorplan DEF has " n " components (header " want "), " f " FIXED"; exit 1}}'
 	python3 physcells/check_physcells.py workarea/physcells.fp.def.gz physcells/physcells.config 10,10,20,20 $(NG_LEF) rowstart/tall.lef physcells/phys.lef
 	@echo "nangate_physcells: $$(grep -o '[0-9]* endcap(s) FIXED' workarea/physcells.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physcells.log | tail -1); the rule holds everywhere"
+
+# 3RDBIN/def_fill on nangate_physcells' legal DEF, from the family's
+# physical-cells "fill" recipe (FILLCELL_X16 standing in for a decap, so the
+# ladder's decap step runs too).  check_fill.py checks it with a site bitmap,
+# not def_fill's intervals: every row site covered exactly once, the fillers
+# FIXED on their rows, the input's components unchanged.  Filled again from
+# its own output it must come out byte for byte the same (a refill drops the
+# earlier efill_* first).
+nangate_fill: nangate_physcells
+	cd workarea && python3 $(ELECTRON)/3RDBIN/def_fill physcells.legal.def physcells.filled.def.gz --lef ../$(NG_LEF) --lef ../rowstart/tall.lef --lef ../physcells/phys.lef --config ../physcells/physcells.config --family ng45 > fill.log
+	grep -q "def_fill: .* decap(s), .* filler(s)), .* (100.00%)" workarea/fill.log || { echo "nangate_fill: not every free site filled, see workarea/fill.log"; exit 1; }
+	gzip -t workarea/physcells.filled.def.gz || { echo "nangate_fill: physcells.filled.def.gz is not a gzip file"; exit 1; }
+	python3 physcells/check_fill.py workarea/physcells.legal.def workarea/physcells.filled.def.gz NCSU_FreePDK_45nm efill_ $(NG_LEF) rowstart/tall.lef physcells/phys.lef
+	cd workarea && python3 $(ELECTRON)/3RDBIN/def_fill physcells.filled.def.gz physcells.refill.def --lef ../$(NG_LEF) --lef ../rowstart/tall.lef --lef ../physcells/phys.lef --config ../physcells/physcells.config --family ng45 > refill.log
+	zcat workarea/physcells.filled.def.gz | cmp -s - workarea/physcells.refill.def || { echo "nangate_fill: a refill came out different"; exit 1; }
+	@echo "nangate_fill: $$(grep -o '[0-9]* cell(s) in [0-9]* gap(s)' workarea/fill.log), every site covered once; a refill is identical"
 
 # The power grid's input and, with PYSPARK, the grid itself.  write_sgraph
 # --physical_only on nangate_l_die's placement (rows, both fixed macros, every
