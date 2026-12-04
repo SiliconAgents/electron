@@ -6,8 +6,9 @@ A site-count bitmap per row (difference arrays and a running sum), not
 def_fill's sorted intervals.  Checks:
   - every filler is on the site grid and a whole number of sites wide
     (another cell, a macro, may not be: every site it touches is its own);
-  - every row site is covered, and no filler overlaps anything (another
-    filler or a cell); sites two input cells share are reported, not failed;
+  - every row site outside the hard placement blockages is covered, and no
+    filler overlaps anything (another filler, a cell, a blockage);
+    sites two input cells share are reported, not failed;
   - every filler is FIXED, one row tall, at a row's y in its orientation;
   - every component of the input is in the output, unchanged, and the
     COMPONENTS count matches the records.
@@ -56,11 +57,21 @@ def read(f):
     b = t.index("\nEND COMPONENTS", a)
     header = int(t[a:a + 40].split()[1])
     recs = REC.findall(t, a, b)
-    return dbu, rows, recs, header
+    # hard placement blockages: the sites they touch must hold no filler
+    blk = []
+    a = t.find("\nBLOCKAGES ")
+    if a >= 0:
+        for s in t[a:t.index("\nEND BLOCKAGES", a)].split(";"):
+            s = s.strip()
+            if s.startswith("- PLACEMENT") and "+ SOFT" not in s and "+ PARTIAL" not in s:
+                for q in re.findall(r"RECT\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)", s):
+                    x1, y1, x2, y2 = map(int, q)
+                    blk.append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+    return dbu, rows, recs, header, blk
 
 
-_, _, rin, _ = read(inp)
-dbu, rows, rout, header = read(outp)
+_, _, rin, _, _ = read(inp)
+dbu, rows, rout, header, blks = read(outp)
 if header != len(rout):
     die("COMPONENTS says %d, %d records" % (header, len(rout)))
 norm = lambda r: hash((r[0], r[1], " ".join(r[2].split())))
@@ -147,21 +158,33 @@ for (l, a, b) in seg:
     inrow[l, a] += 1
     inrow[l, b] -= 1
 inrow = np.cumsum(inrow, axis=1)[:, :W] > 0
-# an error is a filler on anything (another filler or a cell) or an empty
-# site.  Two of the input's own cells sharing a site is not the fill's doing:
-# two macros stacked with their edges off the row grid each touch half of the
-# row between them, abutting, and a whole-site bitmap counts it twice --
-# reported, not failed.
-bad = inrow & (((fcount >= 1) & (count >= 2)) | (count == 0))
+
+# the hard placement blockages, every site they touch
+blocked = np.zeros((NL, W), dtype=bool)
+for (bx0, by0, bx1, by1) in blks:
+    a0, a1 = np.searchsorted(ys + H, by0, side="right"), np.searchsorted(ys, by1, side="left") - 1
+    c0, c1 = max((bx0 - x0) // sw, 0), min(-((x0 - bx1) // sw), W)
+    if a1 >= a0 and c1 > c0:
+        blocked[a0:a1 + 1, c0:c1] = True
+
+# an error is a filler on anything (another filler, a cell, a blockage) or an
+# empty site outside the blockages.  Two of the input's own cells sharing a
+# site is not the fill's doing: two macros stacked with their edges off the
+# row grid each touch half of the row between them, abutting, and a
+# whole-site bitmap counts it twice -- reported, not failed.
+over_m = inrow & (fcount >= 1) & ((count >= 2) | blocked)
+hole_m = inrow & (count == 0) & ~blocked
+bad = over_m | hole_m
 if bad.any():
-    over = int(np.count_nonzero(inrow & (fcount >= 1) & (count >= 2)))
-    hole = int(np.count_nonzero(inrow & (count == 0)))
     l, s = np.nonzero(bad)
-    die("%d site(s) where a filler overlaps something, %d left empty; first at x %d y %d"
-        % (over, hole, x0 + s[0] * sw, ys[l[0]]))
+    die("%d site(s) where a filler overlaps something or a blockage, %d left empty; first at x %d y %d"
+        % (int(over_m.sum()), int(hole_m.sum()), x0 + s[0] * sw, ys[l[0]]))
 shared = int(np.count_nonzero(inrow & (fcount == 0) & (count >= 2)))
+nblk = int(np.count_nonzero(inrow & blocked & (count == 0)))
 print("check_fill: %d filler(s); every one of %d row site(s) covered, no filler overlapping anything; "
-      "the input's %d component(s) unchanged (%.0fs)" % (nfill, int(inrow.sum()), len(h_in), time.time() - t0))
+      "the input's %d component(s) unchanged (%.0fs)" % (nfill, int(inrow.sum()) - nblk, len(h_in), time.time() - t0))
+if blks:
+    print("check_fill: %d placement blockage(s): %d site(s) inside left empty, no filler in one" % (len(blks), nblk))
 if shared:
     print("check_fill: %d site(s) shared by two of the input's own cells (macros abutting off the row grid, "
           "or an overlap already in the input) -- no filler there" % shared)

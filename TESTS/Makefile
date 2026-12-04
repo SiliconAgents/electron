@@ -851,18 +851,23 @@ nangate_physcells:
 	! zcat workarea/physcells.fp.def.gz | grep -q -E "^(NETS|SPECIALNETS) " || { echo "nangate_physcells: the floorplan DEF has nets"; exit 1; }
 	zcat workarea/physcells.fp.def.gz | awk '/^COMPONENTS/{c=1;want=$$2} /^END COMPONENTS/{c=0} c && /^- /{n++} c && /\+ FIXED/{f++} END{if (n != want || f != n || n == 0) {print "nangate_physcells: floorplan DEF has " n " components (header " want "), " f " FIXED"; exit 1}}'
 	python3 physcells/check_physcells.py workarea/physcells.fp.def.gz physcells/physcells.config 10,10,20,20 $(NG_LEF) rowstart/tall.lef physcells/phys.lef
-	@echo "nangate_physcells: $$(grep -o '[0-9]* endcap(s) FIXED' workarea/physcells.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physcells.log | tail -1); the rule holds everywhere"
+	for d in workarea/physcells.legal.def workarea/physcells.fp.def.gz; do \
+	  zcat -f $$d | awk '/^BLOCKAGES/{b=NR} /^PINS/{p=NR} /^(SPECIALNETS|NETS) /&&!s{s=NR} /RECT \( 40000 40000 \) \( 80000 80000 \)/{r=NR} END{exit !(b && r > b && b > p && (!s || b < s))}' \
+	  || { echo "nangate_physcells: $$d has no BLOCKAGES section after PINS holding the blockage"; exit 1; }; done
+	@echo "nangate_physcells:$$(grep -o '[0-9]* endcap(s) FIXED' workarea/physcells.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physcells.log | tail -1); the rule holds everywhere"
 
 # 3RDBIN/def_fill on nangate_physcells' legal DEF, from the family's
 # physical-cells "fill" recipe (FILLCELL_X16 standing in for a decap, so the
 # ladder's decap step runs too).  check_fill.py checks it with a site bitmap,
-# not def_fill's intervals: every row site covered exactly once, the fillers
+# not def_fill's intervals: every row site covered once outside the placement
+# blockage write_def wrote (none inside it), the fillers
 # FIXED on their rows, the input's components unchanged.  Filled again from
 # its own output it must come out byte for byte the same (a refill drops the
 # earlier efill_* first).
 nangate_fill: nangate_physcells
 	cd workarea && python3 $(ELECTRON)/3RDBIN/def_fill physcells.legal.def physcells.filled.def.gz --lef ../$(NG_LEF) --lef ../rowstart/tall.lef --lef ../physcells/phys.lef --config ../physcells/physcells.config --family ng45 > fill.log
 	grep -q "def_fill: .* decap(s), .* filler(s)), .* (100.00%)" workarea/fill.log || { echo "nangate_fill: not every free site filled, see workarea/fill.log"; exit 1; }
+	grep -q "def_fill: .*, 1 hard placement blockage(s)" workarea/fill.log || { echo "nangate_fill: def_fill did not see write_def's placement blockage, see workarea/fill.log"; exit 1; }
 	gzip -t workarea/physcells.filled.def.gz || { echo "nangate_fill: physcells.filled.def.gz is not a gzip file"; exit 1; }
 	python3 physcells/check_fill.py workarea/physcells.legal.def workarea/physcells.filled.def.gz NCSU_FreePDK_45nm efill_ $(NG_LEF) rowstart/tall.lef physcells/phys.lef
 	cd workarea && python3 $(ELECTRON)/3RDBIN/def_fill physcells.filled.def.gz physcells.refill.def --lef ../$(NG_LEF) --lef ../rowstart/tall.lef --lef ../physcells/phys.lef --config ../physcells/physcells.config --family ng45 > refill.log

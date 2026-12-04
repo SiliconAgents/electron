@@ -19,6 +19,8 @@ if( $noOfArguments < 2 || $_[0] eq '-h') { print "Usage : write_def -output <out
                            print "                  --sproutes \n";
                            print "                  --routes \n";
                            print "                  --tracks\n";
+                           print "                  --blkgs            the BLOCKAGES (set_placement_blockage, a\n";
+                           print "                                     rectilinear die's notches), outward to whole DBU\n";
                            print "                  --overwrite\n";
                            print "                  --no_special_net_connectivity\n";
                            print "                  --write_unconnected_instances\n"; 
@@ -39,6 +41,7 @@ my $OUTPUT_COMP = 0;
 my $OUTPUT_PORTS = 0;
 my $OUTPUT_ROWS = 0;
 my $OUTPUT_TRACKS = 0;
+my $OUTPUT_BLKG = 0;
 my $DEFAULT = 1;
 my $OVERWRITE = 0;
 my $no_special_net_connectivity = 0;
@@ -61,6 +64,7 @@ if($_[$i] eq "--flplan"){$OUTPUT_ROWS = 1; $DEFAULT = 0;}
 if($_[$i] eq "--sproutes"){$OUTPUT_SPROUTES = 1; $DEFAULT = 0;}
 if($_[$i] eq "--routes"){$OUTPUT_REGROUTES = 1; $DEFAULT = 0;}
 if($_[$i] eq "--tracks"){$OUTPUT_TRACKS = 1; $DEFAULT = 0;}
+if($_[$i] eq "--blkgs"){$OUTPUT_BLKG = 1; $DEFAULT = 0;}
 if($_[$i] eq "--no_special_net_connectivity"){$no_special_net_connectivity = 1;}
 if($_[$i] eq "--write_unconnected_instances"){$write_unconnected_instances = 1;}
 if($_[$i] eq "--regular_net_conn_route"){$regular_net_conn_route = 1; $no_special_net_connectivity = 1;}
@@ -262,6 +266,26 @@ print WRITE "PINS $temp \;\n";
 print WRITE "END PINS\n";
                         }# if pins have to be output
 #-------------------------------------------------------------------------#
+#<!-- BLOCKAGES, after PINS as DEF orders the sections: the placement
+#     blockages everything here honours (set_placement_blockage, the notches
+#     read_def makes of a rectilinear die), so that whatever reads this DEF
+#     next -- def_fill, another tool -- keeps out of them too; plus the old
+#     per-module store.  Floorplan DEFs carry them as well. -->
+if ( $OUTPUT_BLKG == 1 || $DEFAULT == 1 ) {
+my $nOld = keys %{$PSEUDO_BLKG_ALREADY{$TOP_MODULE}};
+my $nPl = @PLACEMENT_BLOCKAGES;
+if ( $nOld + $nPl > 0 ) {
+print WRITE "BLOCKAGES " . ( $nOld + $nPl ) . " \;\n";
+get_blockage($TOP_MODULE) if ( $nOld );
+foreach my $b ( @PLACEMENT_BLOCKAGES ) {
+  my @r = &dbfDefBlockageDBU($b, $dbu);
+  print WRITE "- PLACEMENT\n  RECT ( $r[0] $r[1] ) ( $r[2] $r[3] ) \;\n";
+}
+print WRITE "END BLOCKAGES\n";
+print "INFO-PAR-DEF : 065 : $nPl placement blockage(s) written\n" if ( $nPl );
+                        }# if any blockage
+                            }# if blockages have to be output
+#-------------------------------------------------------------------------#
 if ( ($OUTPUT_SPNETS == 1 || $DEFAULT == 1) && !$floorplanOnly ) {
 my $spnetCnt = 0;
         foreach my $netName ( keys %NETS_ALREADY ) { 
@@ -301,15 +325,6 @@ if($no_special_net_connectivity == 1){
 }
 print WRITE "END NETS\n";
                             }# if nets have to be output
-#--------------------------------------------------------#
-if ( $OUTPUT_BLKG == 1 || $DEFAULT == 1 ) {
-$temp = keys %{$PSEUDO_BLKG_ALREADY{$TOP_MODULE}};
-if ($temp == 0 ) { } else {
-print WRITE "BLOCKAGES $temp \;\n";
-get_blockage($TOP_MODULE);
-print WRITE "END BLOCKAGES\n";
-                          }# if zero blockages
-                            }# if blockage have to be output
 
 print WRITE "END DESIGN\n";
 my $closed = close(WRITE);
@@ -335,7 +350,6 @@ sub get_blockage {
 my $moduleName = $_[0];
 foreach $blkgName ( keys %{$PSEUDO_BLKG_ALREADY{$moduleName}} ) {
 my @size = $PSEUDO_BLKG_ALREADY{$moduleName}{$blkgName}->dbaTstgenGetPseudoBlkgSize;
-print join ",", @size;
 my $type = $PSEUDO_BLKG_ALREADY{$moduleName}{$blkgName}->dbaTstgenGetPseudoBlkgType;
 #---------------------------------------------------#
            if ( $type eq "P") {
@@ -351,6 +365,17 @@ my $type = $PSEUDO_BLKG_ALREADY{$moduleName}{$blkgName}->dbaTstgenGetPseudoBlkgT
 
 
 }#sub get_blockage
+
+#<!-- a placement blockage (microns, the top's frame) as DEF integers:
+#     outward, so a blockage never ends up smaller than it was set -- a cell
+#     legal against the microns stays legal against the DBU.  The 1e-6
+#     keeps 12.5 um at 4000 DBU from rounding out to the next unit. -->
+sub dbfDefBlockageDBU {
+my ($b, $dbu) = @_;
+my $fl = sub { my $v = $_[0] * $dbu; my $i = int($v); $i-- if ( $i > $v + 1e-6 ); return $i; };
+my $cl = sub { my $v = $_[0] * $dbu; my $i = int($v); $i++ if ( $i < $v - 1e-6 ); return $i; };
+return ( $fl->($b->[0]), $fl->($b->[1]), $cl->($b->[2]), $cl->($b->[3]) );
+}# sub dbfDefBlockageDBU
 
 #<!-- DEF coordinates are integers in database units -- the DBU *is* the
 #     atomic unit, so "22421.2" is not a finer measurement, it is not a
