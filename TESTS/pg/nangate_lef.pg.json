@@ -1,4 +1,4 @@
-// nangate_pg_lef: nangate.pg.json with each macro cut by its own LEF
+// nangate_pg_lef: nangate.pg.json with each macro cut on the layers its LEF holds
 // ("cut": "lef") -- TESTRAM's LEF holds metal1 (OBS), metal2 (pin A) and
 // metal4 (its power pins), so metal3 runs over it and lands on those pins.
 // The power grid for nangate_pg: rails on metal1 along every row edge, short
@@ -23,7 +23,7 @@
     {"layer": "metal5", "dir": "H", "width": 0.56, "kind": "stripe",
      "y": {"period": 2.8, "offset": {"VDD": 0.7, "VSS": 2.1}}}
   ],
-  // on each layer nothing within 1 um of what the macro's LEF holds there; and
+  // on the layers the macro's LEF holds, nothing within 1 um of it; and
   // over a macro every second VDD stripe carries VDDM, 0.09 inside its edges;
   // the macros' power pins on metal4 take metal5's vias
   "macros": {"margin": 1.0, "cut": "lef", "gap": 1.0,
