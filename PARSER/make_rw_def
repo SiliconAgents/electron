@@ -93,7 +93,7 @@ if ( $opened ){
 print WRITE "#DEF written from electron verion-$TOOL_VERSION\n"; 
 print WRITE "\n";
 #<!-- 5.8: the TRACKS below can carry MASK / SAMEMASK, which a 5.7 reader
-#     (Innovus's DEFPARS) refuses -- and then reads nothing after it. -->
+#     (one commercial DEF parser) refuses -- and then reads nothing after it. -->
 print WRITE "VERSION 5.8 \;\n";
 print WRITE "NAMESCASESENSITIVE ON \;\n";
 print WRITE "DIVIDERCHAR \"\/\" \;\n";

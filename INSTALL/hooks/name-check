@@ -21,6 +21,11 @@ control and this file carries only shapes:
     $ELECTRON_NAME_DENYLIST   a file of regexes, one per line, # for comments
     .git/name-denylist        the default -- inside .git, so never committed
 
+Commercial EDA product names go in the denylist too, for the same reason
+(the vendors' names stay allowed: they are also the names of the file formats
+parsed here).  Repository paths are checked as well as contents: a directory
+named after a tool leaks it as surely as a comment does.
+
 Without a denylist the structural rules below still run, and those catch the
 leak that actually happened: PDK cell names pasted into a docstring.
 
@@ -104,7 +109,10 @@ def denylist():
     """Extra regexes, from outside version control."""
     path = os.environ.get("ELECTRON_NAME_DENYLIST")
     if not path:
-        root = subprocess.run(["git", "rev-parse", "--git-dir"],
+        # --git-common-dir, not --git-dir: in a worktree --git-dir is
+        # .git/worktrees/<name>, where no denylist is, and the check then ran
+        # on the structural rules alone without saying so
+        root = subprocess.run(["git", "rev-parse", "--git-common-dir"],
                               capture_output=True, text=True).stdout.strip()
         path = os.path.join(root or ".git", "name-denylist")
     out = []
@@ -189,6 +197,18 @@ def blobs_in_range(rng):
                 yield f"{sha[:8]}:{path}", path, blob.stdout
 
 
+def path_hits(path, rules, seen):
+    """A path's own name against the rules, once per path."""
+    if path in seen:
+        return 0
+    seen.add(path)
+    n = 0
+    for _, what, hit, _ in scan(path, rules, text=path):
+        n += 1
+        print(f"{path}: path name: {what}: {hit}", file=sys.stderr)
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description="no customer or library names in the repo")
     ap.add_argument("files", nargs="*")
@@ -218,8 +238,18 @@ def main():
                 seen.add(key)
                 bad += 1
                 print(f"{label}:{n}: {what}: {hit}\n    {line}", file=sys.stderr)
+            bad += path_hits(path, rules_for(path, rules, design_rules), seen)
     else:
+        seen = set()
         for path in files_from_git(args):
+            if path.startswith(ALLOW_PATHS):
+                continue
+            # a repository path is published too: a directory named after a
+            # tool leaks it as surely as a comment does.  Not a file named
+            # on the command line -- commit-msg hands over the message's own
+            # path inside .git, which is nobody's business
+            if args.staged or args.all:
+                bad += path_hits(path, rules_for(path, rules, design_rules), seen)
             if skip(path):
                 continue
             for n, what, hit, line in scan(path, rules_for(path, rules, design_rules)):

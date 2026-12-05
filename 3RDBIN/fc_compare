@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Photon's reg->reg timing with Fusion Compiler's, the clock set aside.
+"""Compare Photon's reg->reg timing with another tool's report, the clock set aside.
 
     fc_compare --fc setup.rpt.gz --photon design.seg.tsv
                [--scenario S] [--group G] [--out prefix]

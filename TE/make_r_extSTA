@@ -230,7 +230,7 @@ if( $_[$x] =~ /-outfile/ ) {  $OUTPUTREPORTFILE = $_[$x+1]; }
 
 if ( $FILEFORMAT eq "PT" ) {
 &read_prime_time_report($INPUTREPORTFILE);
-print "INFO-TE-RD_STA_RPT : 001 : finsihed loading the primetime timing report\n";
+print "INFO-TE-RD_STA_RPT : 001 : finished loading the timing report\n";
 &highlightP2P_tclProc
                            }
 elsif ( $FILEFORMAT eq "FE" ) {
