@@ -37,6 +37,10 @@ sub write_sgraph {
     print "  MPIN <inst> <pin> <layer> <x0> <y0> <x1> <y1>   --physical_only: each power or ground\n";
     print "                                                  pin rectangle of a macro (CLASS BLOCK),\n";
     print "                                                  placed and oriented\n";
+    print "  MOBS <inst> <layer> <x0> <y0> <x1> <y1>         --physical_only: per layer, the box of\n";
+    print "                                                  everything a macro's LEF holds there (OBS\n";
+    print "                                                  and pins), placed and oriented -- the layers\n";
+    print "                                                  a grid above may not cross it on\n";
  }else {
     my $outFile = $TOP_MODULE.".sgraph";
     for(my $i=0; $i<$noOfArguments; $i++){
@@ -256,6 +260,7 @@ sub write_sgraph {
     }
     print "INFO-SPK-WR_SG : 006 : $nLay routing layer(s) written as LAYER\n" if ( $nLay );
     my %refs = map { $_ => 1 } keys %PLDB;
+    my $nMobs = 0;
     foreach my $o ( keys %COMP_ALREADY ) {
         next if ( exists $onRow{$o} || !exists $CADB{$o} );
         my $st = $CADB{$o}->dbCadbGetStatus;
@@ -266,8 +271,14 @@ sub write_sgraph {
         push(@buf, "INST $o $ref $st $l[0] $l[1]\n");
         #<!-- --physical_only: a macro's power and ground pins, where they
         #     land on the die -- what the power grid's vias go down to -->
-        push(@buf, &sgraphMacroPgPins($o, $ref, $l[0], $l[1], $CADB{$o}->dbCadbGetOrient, $dbu))
-            if ( $physOnly && exists $PLDB{$ref} && ($PLDB{$ref}->dbMdbGetClass // "") =~ /^BLOCK/i );
+        #     and, per layer, the box of what its LEF holds there -- where a
+        #     grid above it may not run
+        if ( $physOnly && exists $PLDB{$ref} && ($PLDB{$ref}->dbMdbGetClass // "") =~ /^BLOCK/i ) {
+            push(@buf, &sgraphMacroPgPins($o, $ref, $l[0], $l[1], $CADB{$o}->dbCadbGetOrient, $dbu));
+            my @ob = &sgraphMacroObs($o, $ref, $l[0], $l[1], $CADB{$o}->dbCadbGetOrient, $dbu);
+            push(@buf, @ob);
+            $nMobs += scalar(@ob);
+        }
         $refs{$ref} = 1;
     }
     my @cells = grep { exists $PLDB{$_} && scalar(my @s = $PLDB{$_}->dbMdbGetSize) >= 2 } sort keys %refs;
@@ -280,12 +291,83 @@ sub write_sgraph {
         printf WRITE ("CELL %s %d %d %s\n", $ref, int($s[0] * $dbu + 0.5), int($s[1] * $dbu + 0.5), $class);
     }
     print WRITE @buf if ( @buf );
+    print "INFO-SPK-WR_SG : 007 : $nMobs macro layer box(es) written as MOBS\n" if ( $physOnly );
     close(WRITE);
     my $t1 = new Benchmark;
     my $td = timediff($t1, $t0);
     print "Command write_sgraph took:",timestr($td),"\n";
  }
 }#write_sgraph 
+
+#<!-- the orientation transform of a cell of size W x H (microns): DEF's,
+#     the cell's box lands with its lower left at the location -->
+sub sgraphOrientXf {
+  my ($W, $H, $orient) = @_;
+  $orient = "N" unless ( defined $orient && $orient ne "" );
+  my %xf = ( N  => sub { ($_[0], $_[1]) },      S  => sub { ($W - $_[0], $H - $_[1]) },
+             FN => sub { ($W - $_[0], $_[1]) }, FS => sub { ($_[0], $H - $_[1]) },
+             W  => sub { ($H - $_[1], $_[0]) }, E  => sub { ($_[1], $W - $_[0]) },
+             FW => sub { ($_[1], $_[0]) },      FE => sub { ($H - $_[1], $W - $_[0]) } );
+  return $xf{$orient} // $xf{N};
+}#sub sgraphOrientXf
+
+#<!-- MOBS lines for one placed macro: per layer, the box of its LEF's OBS
+#     rectangles and polygons and of every pin's rectangles (a pin is metal
+#     the block owns too), moved by orientation and location, in DBU.  A
+#     box, not the shapes: an abstract covers a blocked layer with a few
+#     large rectangles anyway, and a grid above needs only where it may not
+#     run.  Layers are as the LEF names them, cut layers included; the
+#     reader keeps the routing layers. -->
+sub sgraphMacroObs {
+  my ($inst, $ref, $x, $y, $orient, $dbu) = @_;
+  my @sz = $PLDB{$ref}->dbMdbGetSize;
+  return () unless ( @sz >= 2 );
+  my $f = &sgraphOrientXf($sz[0], $sz[1], $orient);
+  my %bb;    # layer -> [x0 y0 x1 y1] in the cell's own microns
+  my $grow = sub {
+    my ($layer, @p) = @_;    # x y x y ...
+    return unless ( defined $layer && $layer ne "" && @p >= 4 );
+    for ( my $i = 0; $i + 1 < @p; $i += 2 ) {
+      my ($px, $py) = ($p[$i], $p[$i + 1]);
+      if ( !exists $bb{$layer} ) { $bb{$layer} = [$px, $py, $px, $py]; next; }
+      my $b = $bb{$layer};
+      $b->[0] = $px if ( $px < $b->[0] ); $b->[1] = $py if ( $py < $b->[1] );
+      $b->[2] = $px if ( $px > $b->[2] ); $b->[3] = $py if ( $py > $b->[3] );
+    }
+  };
+  my $nums = sub { grep { /^-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/ } @_ };
+  foreach my $o ( $PLDB{$ref}->dbMdbGetObs ) {          # "M5 RECT [MASK n] x0 y0 x1 y1 ;"
+    my @t = split(/\s+/, $o);
+    my @n = $nums->(@t[1 .. $#t]);
+    $grow->($t[0], @n[-4 .. -1]) if ( @n >= 4 );
+  }
+  foreach my $o ( $PLDB{$ref}->dbMdbGetObsPolygon ) {   # "M5  POLYGON [MASK n] x y x y ..."
+    (my $s = $o) =~ s/\bMASK\s+\d+//g;
+    my @t = split(/\s+/, $s);
+    my $layer = shift(@t); $layer = shift(@t) while ( defined $layer && $layer eq "" );
+    my @n = $nums->(@t);
+    pop(@n) if ( @n % 2 );
+    $grow->($layer, @n);
+  }
+  foreach my $pin ( $PLDB{$ref}->dbMdbGetPins ) {
+    foreach my $r ( $PLDB{$ref}->dbMdbGetPinRect($pin) ) {
+      my @t = split(/\s+/, $r);
+      my @n = $nums->(@t[1 .. $#t]);
+      $grow->($t[0], @n[-4 .. -1]) if ( @n >= 4 );
+    }
+  }
+  my @out = ();
+  foreach my $layer ( sort keys %bb ) {
+    my $b = $bb{$layer};
+    my ($ax, $ay) = $f->($b->[0], $b->[1]);
+    my ($bx, $by) = $f->($b->[2], $b->[3]);
+    ($ax, $bx) = ($bx, $ax) if ( $ax > $bx );
+    ($ay, $by) = ($by, $ay) if ( $ay > $by );
+    push(@out, sprintf("MOBS %s %s %d %d %d %d\n", $inst, $layer,
+                       $x + int($ax * $dbu + 0.5), $y + int($ay * $dbu + 0.5), $x + int($bx * $dbu + 0.5), $y + int($by * $dbu + 0.5)));
+  }
+  return @out;
+}#sub sgraphMacroObs
 
 #<!-- MPIN lines for one placed macro: each RECT of each POWER or GROUND
 #     pin, moved by the instance's orientation (DEF's: the cell's box lands
@@ -295,13 +377,7 @@ sub sgraphMacroPgPins {
   my @out = ();
   my @sz = $PLDB{$ref}->dbMdbGetSize;
   return () unless ( @sz >= 2 );
-  my ($W, $H) = @sz;
-  $orient = "N" unless ( defined $orient && $orient ne "" );
-  my %xf = ( N  => sub { ($_[0], $_[1]) },      S  => sub { ($W - $_[0], $H - $_[1]) },
-             FN => sub { ($W - $_[0], $_[1]) }, FS => sub { ($_[0], $H - $_[1]) },
-             W  => sub { ($H - $_[1], $_[0]) }, E  => sub { ($_[1], $W - $_[0]) },
-             FW => sub { ($_[1], $_[0]) },      FE => sub { ($H - $_[1], $W - $_[0]) } );
-  my $f = $xf{$orient} // $xf{N};
+  my $f = &sgraphOrientXf($sz[0], $sz[1], $orient);
   foreach my $pin ( sort $PLDB{$ref}->dbMdbGetPins ) {
     next unless ( $PLDB{$ref}->dbMdbGetPinIsPower($pin) || $PLDB{$ref}->dbMdbGetPinIsGround($pin) );
     foreach my $r ( $PLDB{$ref}->dbMdbGetPinRect($pin) ) {

@@ -8,7 +8,10 @@ From the design DEF: the rows and the placed instances whose cell is a macro
 around macros, the via stacks.  Checks:
   - every row edge has a rail, of the net the rows' orientation gives, and no
     rail of the other net;
-  - nothing on a cut layer comes within the margin of a macro;
+  - nothing on a cut layer comes within the margin of a macro; with macros
+    cut "lef", nothing on a layer within the margin of the box of what each
+    macro's LEF holds on that layer (OBS and pins), and something does run
+    over a macro on a layer its LEF leaves free;
   - no two shapes of different nets touch on one layer (a short);
   - every via sits on a shape of its own net on the layers it joins;
   - every crossing of same-net shapes on a via pair's two layers has the
@@ -37,18 +40,27 @@ spec = json.loads("\n".join(l for l in open(specf) if not l.lstrip().startswith(
 # ---- the design: DBU, rows, macros
 size, cls = {}, {}
 pgpins = defaultdict(list)         # macro -> [(pin, layer, x0, y0, x1, y1)] in microns
+lefbox = defaultdict(dict)         # macro -> layer -> [x0, y0, x1, y1]: its OBS and pins there
+def grow_box(m, lay, r):
+    b = lefbox[m].get(lay)
+    lefbox[m][lay] = list(r) if b is None else [min(b[0], r[0]), min(b[1], r[1]), max(b[2], r[2]), max(b[3], r[3])]
 for lf in lefs:
-    m = pin = lay = None; use = ""
+    m = pin = lay = None; use = ""; obs = False
     for l in open(lf):
         t = l.split()
         if len(t) >= 2 and t[0] == "MACRO": m = t[1]
         elif m and t[:1] == ["CLASS"] and pin is None: cls[m] = t[1]
         elif m and t[:1] == ["SIZE"]: size[m] = (float(t[1]), float(t[3]))
         elif m and t[:1] == ["PIN"]: pin, use = t[1], ""
-        elif pin and t[:1] == ["USE"]: use = t[1].upper()
-        elif pin and t[:1] == ["LAYER"]: lay = t[1]
-        elif pin and t[:1] == ["RECT"] and use in ("POWER", "GROUND"):
-            pgpins[m].append((pin, lay, *map(float, t[1:5])))
+        elif m and t[:1] == ["OBS"]: obs = True
+        elif obs and t[:1] == ["END"]: obs = False
+        elif (pin or obs) and t[:1] == ["USE"]: use = t[1].upper()
+        elif (pin or obs) and t[:1] == ["LAYER"]: lay = t[1]
+        elif (pin or obs) and t[:1] == ["RECT"]:
+            r = [float(v) for v in t[1:] if re.match(r"^-?[\d.]+$", v)][-4:]
+            r = (min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3]))
+            grow_box(m, lay, r)
+            if pin and use in ("POWER", "GROUND"): pgpins[m].append((pin, lay, *r))
         elif pin and t[:2] == ["END", pin]: pin = None
 dbu, rows, macros, placed = None, [], [], []
 comps, cur = False, None
@@ -76,7 +88,8 @@ rowH = min(b[0] - a[0] for a, b in zip(sorted(rows), sorted(rows)[1:]) if b[0] >
 
 nets = [n["name"] for n in spec["nets"]]
 mg = D(spec.get("macros", {}).get("margin", 0))
-cutL = set(spec.get("macros", {}).get("cut", []))
+cutLef = spec.get("macros", {}).get("cut") == "lef"
+cutL = set() if cutLef else set(spec.get("macros", {}).get("cut", []))
 grown = [(a - mg, b - mg, c + mg, d + mg) for a, b, c, d in macros]
 
 # the macros' power pins on the die, as shapes of their nets
@@ -91,6 +104,19 @@ for ref, X, Y, o in placed:
         if pin not in pinNet: continue
         (p0, q0), (p1, q1) = xf(a0, b0), xf(a1, b1)
         pinsh[lay].append((pinNet[pin], X + D(min(p0, p1)), Y + D(min(q0, q1)), X + D(max(p0, p1)), Y + D(max(q0, q1)), "PIN"))
+# "lef": per layer, each macro's LEF box there, placed, oriented and grown;
+# a macro whose LEF holds nothing: its whole box on every layer
+layerBox = defaultdict(list)
+for i, (ref, X, Y, o) in enumerate(placed if cutLef else []):
+    W, H = size[ref]
+    xf = {"N": lambda a, b: (a, b), "S": lambda a, b: (W - a, H - b), "FN": lambda a, b: (W - a, b),
+          "FS": lambda a, b: (a, H - b), "W": lambda a, b: (H - b, a), "E": lambda a, b: (b, W - a),
+          "FW": lambda a, b: (b, a), "FE": lambda a, b: (H - b, W - a)}[o]
+    if not lefbox.get(ref):
+        layerBox["*"].append(grown[i]); continue
+    for lay, (a0, b0, a1, b1) in lefbox[ref].items():
+        (p0, q0), (p1, q1) = xf(a0, b0), xf(a1, b1)
+        layerBox[lay].append((X + D(min(p0, p1)) - mg, Y + D(min(q0, q1)) - mg, X + D(max(p0, p1)) + mg, Y + D(max(q0, q1)) + mg))
 gapum = spec.get("macros", {}).get("gap", 0)
 region = list(macros)
 for i, a in enumerate(macros):
@@ -144,7 +170,8 @@ for y, n in want.items():
     if have.get(y) != {n}:
         # a rail the macros cut away entirely is right to be missing
         x0s = [r for r in rows if r[0] == y or r[0] + rowH == y]
-        covered = all(any(g[1] < y < g[3] and g[0] <= a[1] and a[2] <= g[2] for g in grown) for a in x0s)
+        cover = (layerBox.get(RL, []) + layerBox.get("*", [])) if cutLef else grown
+        covered = all(any(g[1] < y < g[3] and g[0] <= a[1] and a[2] <= g[2] for g in cover) for a in x0s)
         if not (have.get(y) is None and covered):
             die(f"rail at y={y}: nets {sorted(have.get(y, []))}, the rows want {n}")
 
@@ -154,6 +181,19 @@ for lay in cutL:
         for g in grown:
             if x0 < g[2] and g[0] < x1 and y0 < g[3] and g[1] < y1:
                 die(f"{n} {lay} [{x0},{y0} {x1},{y1}] is within the margin of the macro at {g}")
+
+# ---- "lef": nothing within the margin of a macro's own box on each layer;
+#      and the mode shows -- something runs over a macro on a free layer
+over = 0
+if cutLef:
+    for lay, ws in wires.items():
+        bs = layerBox.get(lay, []) + layerBox.get("*", [])
+        for n, x0, y0, x1, y1, shp in ws:
+            for g in bs:
+                if x0 < g[2] and g[0] < x1 and y0 < g[3] and g[1] < y1:
+                    die(f"{n} {lay} [{x0},{y0} {x1},{y1}] is within the margin of a macro's {lay} box {g}")
+            if any(x0 < m[2] and m[0] < x1 and y0 < m[3] and m[1] < y1 for m in macros): over += 1
+    if over == 0: die("macros cut \"lef\", yet nothing runs over a macro on a layer its LEF leaves free")
 
 # ---- shorts: different nets touching on one layer
 for lay, ws in wires.items():
@@ -207,6 +247,8 @@ for (lay, nm), pts in vias.items():
     if extra: die(f"{len(extra)} {nm} via(s) on {lay} where no same-net shapes cross, e.g. {sorted(extra)[:3]}")
 
 print(f"check_pg: {nw} wire(s), {nv} via(s) on {len(nets)} net(s); every row edge has its rail, "
-      f"nothing within {spec.get('macros', {}).get('margin', 0)} um of the {len(macros)} macro(s) on {', '.join(sorted(cutL))}, "
-      f"no shorts, every via on its own net's shapes; {sum(len(v) for v in pinsh.values())} macro power pin(s) connected"
+      + (f"nothing within {spec.get('macros', {}).get('margin', 0)} um of what the {len(macros)} macro(s)' LEF holds on each layer "
+         f"({over} shape(s) over them on layers left free), " if cutLef else
+         f"nothing within {spec.get('macros', {}).get('margin', 0)} um of the {len(macros)} macro(s) on {', '.join(sorted(cutL))}, ")
+      + f"no shorts, every via on its own net's shapes; {sum(len(v) for v in pinsh.values())} macro power pin(s) connected"
       + (f"; {nswap} swapped shape(s), all over macros" if nswap else ""))

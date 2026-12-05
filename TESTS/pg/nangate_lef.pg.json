@@ -1,0 +1,37 @@
+// nangate_pg_lef: nangate.pg.json with each macro cut by its own LEF
+// ("cut": "lef") -- TESTRAM's LEF holds metal1 (OBS), metal2 (pin A) and
+// metal4 (its power pins), so metal3 runs over it and lands on those pins.
+// The power grid for nangate_pg: rails on metal1 along every row edge, short
+// metal2 stubs on them, metal3 stubs between the rows, metal4 and metal5
+// stripes, and vias where same-net shapes cross -- every kind of shape and a
+// three-via stack, on a die with two fixed macros whose power pins (pg/
+// testram_pg.lef) the grid connects, VDDM over them.  Microns.
+{
+  "nets": [ {"name": "VDD", "use": "POWER",  "pins": ["VDD"]},
+            {"name": "VSS", "use": "GROUND", "pins": ["VSS"]},
+            {"name": "VDDM", "use": "POWER", "pins": ["VDDM"]} ],
+  "rails":  {"layer": "metal1", "width": 0.17, "N-bottom": "VSS", "N-top": "VDD", "inset": 0.0},
+  "shapes": [
+    {"layer": "metal2", "dir": "V", "width": 0.14, "kind": "stub", "length": 0.4,
+     "x": {"period": 10.0, "offset": {"VDD": 1.0, "VSS": 6.0}, "snap": {"pitch": 0.19, "offset": 0.095}},
+     "y": "rails"},
+    {"layer": "metal3", "dir": "H", "width": 0.14, "kind": "stub", "length": 1.0,
+     "x": {"period": 10.0, "offset": {"VDD": 2.0, "VSS": 7.0}},
+     "y": {"period": 2.8, "offset": 1.4, "snap": {"pitch": 0.14, "offset": 0.07}}},
+    {"layer": "metal4", "dir": "V", "width": 0.56, "kind": "stripe",
+     "x": {"period": 10.0, "offset": {"VDD": 2.0, "VSS": 7.0}}},
+    {"layer": "metal5", "dir": "H", "width": 0.56, "kind": "stripe",
+     "y": {"period": 2.8, "offset": {"VDD": 0.7, "VSS": 2.1}}}
+  ],
+  // on each layer nothing within 1 um of what the macro's LEF holds there; and
+  // over a macro every second VDD stripe carries VDDM, 0.09 inside its edges;
+  // the macros' power pins on metal4 take metal5's vias
+  "macros": {"margin": 1.0, "cut": "lef", "gap": 1.0,
+             "swap": [{"layers": ["metal5"], "from": "VDD", "to": "VDDM", "every": 2, "phase": 0, "space": 0.09}]},
+  "vias": [
+    {"lower": "metal1", "upper": "metal2", "vias": ["via1_4"]},
+    {"lower": "metal1", "upper": "metal4", "vias": ["via1_4", "via2_8", "via3_2"]},
+    {"lower": "metal3", "upper": "metal4", "vias": ["via3_2"]},
+    {"lower": "metal4", "upper": "metal5", "vias": ["via4_0"]}
+  ]
+}

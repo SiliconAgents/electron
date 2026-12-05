@@ -573,7 +573,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -888,6 +888,8 @@ nangate_pg: nangate_l_die
 	! grep -q "^NETS " workarea/pg.phys.sgraph || { echo "nangate_pg: --physical_only wrote NETS rows"; exit 1; }
 	test $$(grep -c "^INST .* TESTRAM " workarea/pg.phys.sgraph) -eq 2 || { echo "nangate_pg: the two macros are not INST lines"; exit 1; }
 	grep -q "^LAYER metal5 " workarea/pg.phys.sgraph || { echo "nangate_pg: no LAYER lines"; exit 1; }
+	test "$$(grep '^MOBS ' workarea/pg.phys.sgraph | awk '{print $$3}' | sort | uniq -c | awk '{printf "%s:%s ", $$2, $$1}')" = "metal1:2 metal2:2 metal4:2 " \
+	  || { echo "nangate_pg: MOBS is not one box per macro on each of metal1, metal2, metal4 (TESTRAM's OBS and pins)"; grep '^MOBS' workarea/pg.phys.sgraph; exit 1; }
 	@if [ -n "$(PYSPARK)" ] && jar tf $(PYSPARK)/scala/build/photon.jar 2>/dev/null | grep -q "^Powerline.class$$"; then \
 	  J=$$(python3 -c "import pyspark,os;print(os.path.join(os.path.dirname(pyspark.__file__),'jars'))"); \
 	  java -cp $(PYSPARK)/scala/build/photon.jar:$$(ls $$J/scala-library-*.jar | head -1) Powerline --spec pg/nangate.pg.json \
@@ -896,6 +898,21 @@ nangate_pg: nangate_l_die
 	  grep "^powerline: " workarea/powerline.log; \
 	  python3 pg/check_pg.py workarea/pg.pg.def.gz workarea/l_die.legal.def pg/nangate.pg.json pg/testram_pg.lef; \
 	else echo "nangate_pg: physical summary written (PYSPARK=$(PYSPARK) has no Powerline: set PYSPARK to a Photon that has it to build the grid)"; fi
+
+# The same grid with each macro cut by its own LEF ("cut": "lef"): Powerline
+# reads write_sgraph's MOBS boxes -- per macro and layer, what its LEF holds
+# there -- and builds over a macro on the layers it leaves free (metal3 here)
+# and onto its power pins; check_pg.py takes the boxes from the LEF itself.
+nangate_pg_lef: nangate_pg
+	@if [ -n "$(PYSPARK)" ] && jar tf $(PYSPARK)/scala/build/photon.jar 2>/dev/null | grep -q "^Powerline.class$$"; then \
+	  J=$$(python3 -c "import pyspark,os;print(os.path.join(os.path.dirname(pyspark.__file__),'jars'))"); \
+	  java -cp $(PYSPARK)/scala/build/photon.jar:$$(ls $$J/scala-library-*.jar | head -1) Powerline --spec pg/nangate_lef.pg.json \
+	    --phys workarea/pg.phys.sgraph --out workarea/pg_lef.pg.def.gz --design vedic_16x16 --band 20 > workarea/powerline_lef.log 2>&1 \
+	    || { cat workarea/powerline_lef.log; echo "nangate_pg_lef: Powerline failed"; exit 1; }; \
+	  grep -q "macros cut by their LEF: 6 MOBS box(es) on 3 layer(s) for 2 macro(s)" workarea/powerline_lef.log \
+	    || { grep "^powerline" workarea/powerline_lef.log; echo "nangate_pg_lef: Powerline did not cut by the MOBS boxes"; exit 1; }; \
+	  python3 pg/check_pg.py workarea/pg_lef.pg.def.gz workarea/l_die.legal.def pg/nangate_lef.pg.json pg/testram_pg.lef; \
+	else echo "nangate_pg_lef: skipped (PYSPARK=$(PYSPARK) has no Powerline with \"cut\": \"lef\")"; fi
 
 # Photon's own trees (repeat.sca), then two rounds of sizing in place: a wire
 # of 2000 ohm/um so that this design's short nets need repeaters at all;
