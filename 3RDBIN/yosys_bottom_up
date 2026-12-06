@@ -925,6 +925,9 @@ def main():
     ap.add_argument("--size-by", choices=("cells", "bits"), default="cells",
                     help="what --flatten-below measures: word-level RTLIL cells (default) "
                          "or bits, each cell weighted by its width")
+    ap.add_argument("--keep-replicated", metavar="N:BITS", default="",
+                    help="keep as a boundary a child its parent instantiates N or more times "
+                         "whose copies come to BITS or more together, e.g. 4:200000")
     ap.add_argument("--keep-modules", metavar="GLOBS", default="",
                     help="comma-separated globs of modules kept as boundaries whatever their size")
     ap.add_argument("--flatten-modules", metavar="GLOBS", default="",
@@ -1136,6 +1139,30 @@ def main():
                   f"widths, {sum(v[2] for v in sized.values()):,} own bit(s) against "
                   f"{sum(v[2] for v in design.values()):,} word-level cell(s); {time.time() - t0:.1f}s")
         boundaries, memo = choose_boundaries(sized, args.flatten_below, top_name, flat_globs, keep_globs)
+        #<!-- --keep-replicated N:BITS: a child its parent instantiates N or more
+        #     times, the copies BITS or more between them, stays a boundary
+        #     however small one copy is.  Absorbed, every copy is synthesised
+        #     again inside one job: a crossbar holding 64 copies of one arbiter
+        #     was 1.6M gates, 600 s of abc sizing that timed out and 381 s of
+        #     plain mapping; with the arbiter kept it is that arbiter once
+        #     (28k cells, 7 s) and the crossbar's own logic (3k cells, 3 s).
+        #     Sized in bits (--size-by), because a copy's cost is its gates. -->
+        if args.keep_replicated:
+            try:
+                nmin, bmin = (int(x) for x in args.keep_replicated.split(":"))
+            except ValueError:
+                sys.exit("yosys_bottom_up: --keep-replicated wants N:BITS, e.g. 4:200000")
+            byb = sized if args.size_by == "bits" else design_by_bits(design, il)
+            bmemo = {}
+            extra = set()
+            for p, (_, _, _, kids) in design.items():
+                for k, n in kids.items():
+                    if n >= nmin and n * subtree_cells(byb, k, bmemo) >= bmin and k not in boundaries:
+                        extra.add(k)
+            extra = {k for k in extra if not any(fnmatch.fnmatchcase(k, g) for g in flat_globs)}
+            boundaries |= extra
+            print(f"yosys_bottom_up: --keep-replicated {nmin}:{bmin:,}: {len(extra)} replicated module(s) kept "
+                  f"as boundaries, synthesised once each: {' '.join(sorted(extra)[:6])}{' ...' if len(extra) > 6 else ''}")
         # Named by their own cell count, NOT their subtree size: the top's
         # subtree is the whole design, and reporting that as the size of a
         # boundary suggests a run that is not about to happen.

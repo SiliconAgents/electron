@@ -159,6 +159,9 @@ if ( $noOfArguments == 0 || $_[0] eq '-h' ) {
   print "                        whatever their size; their parents absorb them.\n";
   print "                        Matched against the distinct-module names, so\n";
   print "                        'ffs*' takes every parameterisation of ffs.\n";
+  print "        -keep_replicated <n>:<bits>  a child its parent instantiates n or more\n";
+  print "                        times, the copies <bits> or more together, stays a\n";
+  print "                        boundary and is synthesised once, e.g. 4:200000\n";
   print "        --no_latchmap   do not map latches to library cells.  They will reach\n";
   print "                        the netlist as \$_DLATCH_ and nothing will say so.\n";
   print "        --no_verify     skip reloading the netlists to check they compose\n";
@@ -182,6 +185,7 @@ my $latchmap;
 my $jobs = 8;
 my $flattenBelow = 2000;
 my $flattenModules = "";
+my $keepReplicated = "";
 my $abcDelay = "";
 my $abcTimeout = "";
 my $adder = "";
@@ -225,6 +229,7 @@ for(my $i = 0; $i < $noOfArguments; $i++){
   if($_[$i] eq "-jobs"){$jobs = $_[$i+1];}
   if($_[$i] eq "-flatten_below"){$flattenBelow = $_[$i+1];}
   if($_[$i] eq "-flatten"){$flattenModules = $_[$i+1];}
+  if($_[$i] eq "-keep_replicated"){$keepReplicated = $_[$i+1];}
   if($_[$i] eq "-abc_delay"){$abcDelay = $_[$i+1];}
   if($_[$i] eq "-abc_timeout"){$abcTimeout = $_[$i+1];}
   if($_[$i] eq "-adder"){$adder = $_[$i+1];}
@@ -671,6 +676,7 @@ my $inner = "python3 -u $beehome/3RDBIN/yosys_bottom_up" .
             " --out $netDir --jobs $jobs --flatten-below $flattenBelow" .
             " $latchArg $verifyArg";
 $inner .= " --flatten-modules '$flattenModules'" if ( $flattenModules ne "" );
+$inner .= " --keep-replicated $keepReplicated" if ( $keepReplicated ne "" );
 $inner .= " --adder $adder" if ( $adder ne "" );
 $inner .= " --abc-keep-structure" if ( $abcKeep );
 $inner .= " --abc-balance" if ( $abcBalance );
