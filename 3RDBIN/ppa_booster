@@ -1,0 +1,989 @@
+#!/usr/bin/env python3
+"""ppa_booster: beam-search the synthesis / floorplan / placement space and
+   iterate on failing paths to improve PPA for a hierarchical block.
+
+  ppa_booster init   <workdir>
+                     --rtl FILE [FILE ...]   RTL sources (Verilog / SystemVerilog)
+                     --top MODULE            top module name
+                     --config PATH           library.config path
+                     --foundry NAME          foundry key in library.config
+                     --technode NODE         e.g. 7nm, 130nm
+                     --layer N               routing layer count
+                     [--objective "80/15/5"] freq / power / area weights (must sum to 100)
+                     [--strategies FILE]     Python strategies file; default CONFIG/ppa_strategies.py
+                     [--beam K]              beam width per stage (default 4)
+                     [--jobs N]              parallel container runs (default 4)
+                     [--sif PATH]            apptainer image; default auto-detect
+
+  ppa_booster run    <workdir>
+                     [--stage synth|fp|place|sta|all]  resume at a stage (default all)
+                     [--max-iter N]          feedback-loop iterations (default 5)
+
+  ppa_booster status <workdir>              show beam, Pareto front, best PPA so far
+
+  ppa_booster teach  <workdir>
+                     --note TEXT             record an observation (what you noticed, what you tried)
+                     [--strategy NAME]       which strategy this observation applies to
+
+  ppa_booster rules  <workdir>
+                     [--metric timing|power|area]  rank strategies by this outcome (default timing)
+
+HOW BEAM SEARCH WORKS
+
+  Stage 1 — Synthesis: K variants (flatten_below × method) run in parallel.
+  Scored by estimated timing from synthesis log and cell count.  Top K/2 survive.
+
+  Stage 2 — Floorplan + PG: each surviving synth × (aspect_ratio × utilization)
+  combinations from active floorplan strategies.  Scored by pin density estimate.
+  Top 2 per surviving synth survive.
+
+  Stage 3 — Hierarchical arrangement: hier_place_sweep over anchor/seed axes.
+  Scored by overlap and HPWL.  Top 2 survive.
+
+  Stage 4 — Flat placement + STA: place_flat_design → legalize_flat → Photon STA.
+  Scored by the objective function (default 80% freq, 15% power, 5% area).
+  Results recorded in ppa_trials.jsonl.
+
+  Stage 5 — Feedback loop: Photon path analysis → identify congested timing-critical
+  regions → apply timing_path and timing_and_congestion strategies → re-place and
+  re-run STA.  Iterate up to --max-iter rounds or until WNS ≥ 0.
+
+HOW STRATEGIES WORK
+
+  Strategies live in a Python file (CONFIG/ppa_strategies.py by default, or the
+  file you pass to --strategies).  Edit it to add new tricks.  Each strategy is a
+  dict:
+
+    {
+      "name":        str,       unique key
+      "description": str,       what it does and why
+      "stage":       str,       synth | fp | hier | place | feedback
+      "trigger":     callable,  f(state) -> bool  -- when to apply it
+      "action":      dict,      what parameters to add to the run config
+      "objective":   str,       timing | power | area
+    }
+
+  The trigger receives the current analysis state dict and returns True when the
+  strategy applies.  State keys vary by stage; see STAGE ANALYSIS KEYS below.
+
+  When a strategy fires and a run using it completes, the outcome is recorded in
+  ppa_trials.jsonl alongside which strategies were active.  `ppa_booster rules`
+  reads those records and shows which strategies correlated with PPA improvement.
+
+STAGE ANALYSIS KEYS
+
+  synth:    rtl_arith_bits, rtl_pmux_bits, rtl_reg_bits, rtl_mux_bits,
+            rtl_in_bits, rtl_out_bits, map_cells, map_area, module_name
+  fp:       cell_funcs (list of {name, function, category}), macro_count,
+            block_connectivity (dict of block pairs -> net count)
+  hier:     block_names, hpwl, overlap_pct
+  place:    max_pin_density_tile, max_demand_supply, wirelength_um
+  feedback: wns_ns, tns_ns, failing_endpoints, power_mw, area_um2,
+            critical_modules (list of {module, tns, cells, dem_own})
+
+WORKDIR LAYOUT
+
+  config.json          init configuration
+  strategies.py        copy of the strategies file at init time
+  ppa_trials.jsonl     completed run outcomes (one JSON per line)
+  user_notes.jsonl     teach records
+  runs/
+    run_0001/
+      config.json      what this run tried (synth params, fp shape, etc.)
+      state.json       pending | running | done | failed
+      result.json      PPA outcomes
+      run.tcl          electron Tcl script
+      stdout.log
+      stderr.log
+
+WHAT IS NOT HERE YET
+
+  Photon STA integration: the sta_stage() stub generates the Photon call but
+  does not parse `modscore` or `analyze` output yet.  Plug in the same TSV
+  parsing from synth_trials once a Photon server session is wired up.
+
+  LSF submission: run_one() calls apptainer exec directly.  Replace with bsub
+  for cluster parallelism; the state.json / poll loop already handles async.
+
+  Power analysis: score() uses cell count as a proxy.  Replace with Photon's
+  power report once the arc store is in place.
+"""
+
+import argparse
+import concurrent.futures as cf
+import datetime
+import hashlib
+import itertools
+import json
+import os
+import shutil
+import subprocess
+import sys
+from importlib.machinery import SourceFileLoader
+
+HERE      = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+
+# ---------------------------------------------------------------------------
+# State helpers
+# ---------------------------------------------------------------------------
+
+CFG_FILE    = "config.json"
+TRIALS_FILE = "ppa_trials.jsonl"
+NOTES_FILE  = "user_notes.jsonl"
+RUNS_DIR    = "runs"
+
+
+def cfg_path(wd):  return os.path.join(wd, CFG_FILE)
+def trials_path(wd): return os.path.join(wd, TRIALS_FILE)
+def notes_path(wd):  return os.path.join(wd, NOTES_FILE)
+def runs_dir(wd):    return os.path.join(wd, RUNS_DIR)
+
+
+def load_cfg(wd):
+    p = cfg_path(wd)
+    if not os.path.isfile(p):
+        sys.exit(f"ppa_booster: {wd}: not an initialised workdir (no {CFG_FILE})")
+    return json.load(open(p))
+
+
+def save_cfg(wd, cfg):
+    json.dump(cfg, open(cfg_path(wd), "w"), indent=2)
+
+
+def load_trials(wd):
+    p = trials_path(wd)
+    if not os.path.isfile(p):
+        return []
+    return [json.loads(l) for l in open(p) if l.strip()]
+
+
+def append_trial(wd, rec):
+    with open(trials_path(wd), "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def run_dir(wd, run_id):
+    return os.path.join(runs_dir(wd), run_id)
+
+
+def run_state(wd, run_id):
+    p = os.path.join(run_dir(wd, run_id), "state.json")
+    if not os.path.isfile(p):
+        return "missing"
+    return json.load(open(p)).get("state", "unknown")
+
+
+def set_run_state(wd, run_id, state, **extra):
+    d = run_dir(wd, run_id)
+    os.makedirs(d, exist_ok=True)
+    s = {"state": state, "updated": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    s.update(extra)
+    json.dump(s, open(os.path.join(d, "state.json"), "w"), indent=2)
+
+
+def next_run_id(wd):
+    rd = runs_dir(wd)
+    os.makedirs(rd, exist_ok=True)
+    existing = [d for d in os.listdir(rd) if d.startswith("run_")]
+    return "run_{:04d}".format(len(existing) + 1)
+
+
+def config_hash(cfg_dict):
+    s = json.dumps(cfg_dict, sort_keys=True)
+    return hashlib.md5(s.encode()).hexdigest()[:8]
+
+
+# ---------------------------------------------------------------------------
+# Strategy loading
+# ---------------------------------------------------------------------------
+
+def load_strategies(path):
+    """Load strategies from a Python file; return list of strategy dicts."""
+    if not os.path.isfile(path):
+        print(f"ppa_booster: warning: strategies file not found: {path}", file=sys.stderr)
+        return []
+    mod = SourceFileLoader("ppa_strategies", path).load_module()
+    strats = getattr(mod, "STRATEGIES", [])
+    for s in strats:
+        for key in ("name", "description", "stage", "trigger", "action"):
+            if key not in s:
+                sys.exit(f"ppa_booster: strategy {s.get('name','?')} missing key '{key}'")
+    return strats
+
+
+def active_strategies(strategies, stage, state):
+    """Return strategies that fire for this stage and state."""
+    out = []
+    for s in strategies:
+        if s["stage"] != stage:
+            continue
+        try:
+            if s["trigger"](state):
+                out.append(s)
+        except Exception as e:
+            print(f"ppa_booster: strategy '{s['name']}' trigger error: {e}", file=sys.stderr)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Objective function
+# ---------------------------------------------------------------------------
+
+def score(result, objective_weights):
+    """Scalar PPA score (higher is better).  result keys: wns_ns, power_mw, area_um2."""
+    w_freq, w_power, w_area = objective_weights
+    # timing: map WNS to [0,1]; 0 = very failing, 1 = fully met
+    wns   = result.get("wns_ns", -1.0)
+    timing_score = 1.0 / (1.0 + max(0.0, -wns))
+
+    # power and area: use cell count as proxy when real values are absent
+    power = result.get("power_mw",  result.get("cells", 1e6))
+    area  = result.get("area_um2",  result.get("cells", 1e6))
+    # normalise against reference (first run in workdir)
+    ref_power = result.get("ref_power", power) or power
+    ref_area  = result.get("ref_area",  area)  or area
+    power_score = ref_power / max(power, 1e-9)
+    area_score  = ref_area  / max(area,  1e-9)
+
+    return (w_freq * timing_score + w_power * power_score + w_area * area_score) / 100.0
+
+
+# ---------------------------------------------------------------------------
+# Tcl run-file generation
+# ---------------------------------------------------------------------------
+
+TCL_HEADER = """\
+# ppa_booster generated run — do not edit by hand
+# config hash: {hash}
+set ::ELECTRON_RUN_DIR {rundir}
+"""
+
+def synth_tcl(run_cfg, run_d, top_cfg):
+    """Generate a hier_synthesis Tcl fragment."""
+    flatten_below = run_cfg.get("flatten_below", 2000)
+    method        = run_cfg.get("synth_method", "default")
+    rtl_files     = " ".join(top_cfg["rtl"])
+    top           = top_cfg["top"]
+    out_dir       = os.path.join(run_d, "synth_out")
+    lib_flags     = ""
+    if top_cfg.get("liberty"):
+        lib_flags = "-liberty " + top_cfg["liberty"]
+
+    method_flag = ""
+    if method and method != "default":
+        method_flag = f"-module_opts {{{top} {method}}}"
+
+    lines = [
+        TCL_HEADER.format(hash=config_hash(run_cfg), rundir=run_d),
+        f"hier_synthesis -rtl {rtl_files} -top {top} {lib_flags}",
+        f"    -config {top_cfg['config']} -foundry {top_cfg['foundry']}",
+        f"    -technode {top_cfg['technode']} -layer {top_cfg['layer']}",
+        f"    -flatten_below {flatten_below} -out {out_dir}",
+        f"    -jobs {top_cfg.get('jobs', 4)} {method_flag}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def fp_tcl(run_cfg, run_d, top_cfg, synth_run_d):
+    """Generate a floorplan + PG Tcl fragment."""
+    aspect   = run_cfg.get("aspect_ratio", 1.0)
+    util     = run_cfg.get("utilization",  0.70)
+    netlist  = os.path.join(synth_run_d, "synth_out", top_cfg["top"] + ".v")
+    def_out  = os.path.join(run_d, "fp.def")
+
+    lines = [
+        TCL_HEADER.format(hash=config_hash(run_cfg), rundir=run_d),
+        f"read_config_file -config {top_cfg['config']}",
+        f"    -foundry {top_cfg['foundry']} -technode {top_cfg['technode']} -layer {top_cfg['layer']}",
+        f"read_verilog {netlist}",
+        f"set_top_module {top_cfg['top']}",
+        f"set_floorplan -utilization {util} -aspect_ratio {aspect}",
+        "add_power_grid",
+        f"write_def -out {def_out}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def place_tcl(run_cfg, run_d, top_cfg, fp_run_d):
+    """Generate a full flat placement Tcl fragment."""
+    fp_def    = os.path.join(fp_run_d, "fp.def")
+    place_def = os.path.join(run_d,    "placed.def")
+    flags = ""
+    if run_cfg.get("pin_spread"):
+        flags += " --pin_spread"
+
+    lines = [
+        TCL_HEADER.format(hash=config_hash(run_cfg), rundir=run_d),
+        f"read_config_file -config {top_cfg['config']}",
+        f"    -foundry {top_cfg['foundry']} -technode {top_cfg['technode']} -layer {top_cfg['layer']}",
+        f"read_def {fp_def}",
+        f"place_flat_design",
+        f"legalize_flat{flags}",
+        "improve_congestion",
+        f"write_def -out {place_def}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def sta_tcl(run_cfg, run_d, top_cfg, place_run_d):
+    """Generate a Photon STA Tcl fragment (stub — wire up Photon session here)."""
+    place_def = os.path.join(place_run_d, "placed.def")
+    sta_out   = os.path.join(run_d, "sta_out")
+
+    lines = [
+        TCL_HEADER.format(hash=config_hash(run_cfg), rundir=run_d),
+        "# Photon STA: load timing graph, run place_opt, write modscore",
+        f"# read_def {place_def}",
+        f"# photon_sta -config {top_cfg['config']} -foundry {top_cfg['foundry']}",
+        f"#     -technode {top_cfg['technode']} -out {sta_out}",
+        "# (stub: wire up Photon server session and modscore parsing)",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Run execution
+# ---------------------------------------------------------------------------
+
+def find_sif(top_cfg):
+    """Return the apptainer image path."""
+    if top_cfg.get("sif"):
+        return top_cfg["sif"]
+    default = os.path.join(REPO_ROOT, "INSTALL", "podman", "pysparkpp.sif")
+    if os.path.isfile(default):
+        return default
+    sys.exit("ppa_booster: cannot find pysparkpp.sif; pass --sif PATH")
+
+
+def run_one(wd, run_id, top_cfg):
+    """Launch one run synchronously; update state.json; return 'done' or 'failed'."""
+    d   = run_dir(wd, run_id)
+    tcl = os.path.join(d, "run.tcl")
+    sif = find_sif(top_cfg)
+    electron = os.path.join(REPO_ROOT, "electron")
+
+    set_run_state(wd, run_id, "running")
+    cmd = (
+        f"apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd "
+        f"--bind /home/{os.environ.get('USER', 'user')}:/home/{os.environ.get('USER', 'user')} "
+        f"{sif} bash -c 'cd {d} && PATH=/usr/bin:$PATH {electron} --nogui --cleanlog --nolog -f {tcl}'"
+    )
+    with open(os.path.join(d, "stdout.log"), "w") as out_fh, \
+         open(os.path.join(d, "stderr.log"), "w") as err_fh:
+        ret = subprocess.call(cmd, shell=True, stdout=out_fh, stderr=err_fh)
+
+    state = "done" if ret == 0 else "failed"
+    set_run_state(wd, run_id, state, returncode=ret)
+    return state
+
+
+def run_parallel(wd, run_ids, top_cfg, jobs):
+    """Run multiple configurations in parallel; return dict run_id -> state."""
+    results = {}
+    with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(run_one, wd, rid, top_cfg): rid for rid in run_ids}
+        for fut in cf.as_completed(futures):
+            rid = futures[fut]
+            try:
+                results[rid] = fut.result()
+            except Exception as e:
+                results[rid] = "failed"
+                print(f"ppa_booster: {rid} raised: {e}", file=sys.stderr)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Synthesis
+# ---------------------------------------------------------------------------
+
+def stage_synth(wd, cfg, strategies, beam):
+    """Generate and run K synthesis variants; return sorted list of (run_id, cfg_dict)."""
+    state  = {}   # no analysis state yet — synth is the first stage
+    active = active_strategies(strategies, "synth", state)
+
+    # Build parameter axes from active strategies
+    flatten_values = [2000]
+    methods        = ["default"]
+    for s in active:
+        a = s["action"]
+        if a.get("type") == "synth_param" and "flatten_below" in a:
+            flatten_values = a["flatten_below"]
+        if a.get("type") == "synth_method":
+            methods.append(a["method"])
+
+    # Prune to beam width
+    combos = list(itertools.product(flatten_values, methods))[:beam]
+    print(f"ppa_booster: synth stage — {len(combos)} variant(s), "
+          f"active strategies: {[s['name'] for s in active] or ['(none)']}")
+
+    run_ids = []
+    for flatten, method in combos:
+        run_cfg = {
+            "stage":         "synth",
+            "flatten_below": flatten,
+            "synth_method":  method,
+            "strategies":    [s["name"] for s in active],
+        }
+        rid = next_run_id(wd)
+        d   = run_dir(wd, rid)
+        os.makedirs(d, exist_ok=True)
+        json.dump(run_cfg, open(os.path.join(d, "config.json"), "w"), indent=2)
+        with open(os.path.join(d, "run.tcl"), "w") as fh:
+            fh.write(synth_tcl(run_cfg, d, cfg))
+        set_run_state(wd, rid, "pending")
+        run_ids.append((rid, run_cfg))
+
+    states = run_parallel(wd, [r for r, _ in run_ids], cfg, cfg.get("jobs", 4))
+    done   = [(rid, rc) for rid, rc in run_ids if states.get(rid) == "done"]
+    if not done:
+        sys.exit("ppa_booster: all synth runs failed — check runs/*/stderr.log")
+
+    # Score: prefer lower cell count as proxy for better synthesis
+    scored = []
+    for rid, rc in done:
+        result = collect_synth_result(run_dir(wd, rid), cfg["top"])
+        s = score(result, cfg["objective_weights"])
+        scored.append((s, rid, rc, result))
+    scored.sort(reverse=True)
+
+    top = scored[:max(1, len(scored) // 2)]
+    print(f"ppa_booster: synth stage done — keeping {len(top)}/{len(done)} runs")
+    for s, rid, rc, res in top:
+        print(f"  {rid}  score={s:.4f}  cells={res.get('cells', '?')}"
+              f"  flatten={rc['flatten_below']}  method={rc['synth_method']}")
+    return [(rid, rc) for _, rid, rc, _ in top]
+
+
+def collect_synth_result(run_d, top):
+    """Parse synthesis log for cell count; return result dict."""
+    # Look for yosys stat output in stdout.log
+    log = os.path.join(run_d, "stdout.log")
+    cells = None
+    area  = None
+    if os.path.isfile(log):
+        for line in open(log, errors="replace"):
+            # yosys stat: "   Number of cells:               1234"
+            if "Number of cells:" in line:
+                try:
+                    cells = int(line.split(":")[-1].strip().replace(",", ""))
+                except ValueError:
+                    pass
+            # "   Chip area for module ...: 12345.6"
+            if "Chip area" in line and ":" in line:
+                try:
+                    area = float(line.split(":")[-1].strip())
+                except ValueError:
+                    pass
+    return {"cells": cells or 0, "area_um2": area or 0.0, "wns_ns": -1.0}
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Floorplan + PG
+# ---------------------------------------------------------------------------
+
+def stage_fp(wd, cfg, strategies, synth_beam, beam):
+    """For each surviving synth, try floorplan variants; return beam."""
+    # Collect cell_funcs from first synth result for trigger evaluation
+    state = {}  # TODO: parse cell_func_map from synth netlist for richer triggers
+
+    active = active_strategies(strategies, "fp", state)
+    aspect_ratios = [1.0]
+    utilizations  = [0.70]
+    for s in active:
+        a = s["action"]
+        if a.get("type") == "floorplan_shape":
+            if "aspect_ratios" in a and a["aspect_ratios"] != ["same"]:
+                aspect_ratios = a["aspect_ratios"]
+            if "utilizations" in a:
+                utilizations = a["utilizations"]
+
+    combos = list(itertools.product(aspect_ratios, utilizations))[:max(2, beam // len(synth_beam))]
+    print(f"ppa_booster: fp stage — {len(synth_beam)} synth(s) × {len(combos)} fp variant(s), "
+          f"active strategies: {[s['name'] for s in active] or ['(none)']}")
+
+    all_runs = []
+    for synth_rid, synth_rc in synth_beam:
+        for asp, util in combos:
+            run_cfg = {
+                "stage":         "fp",
+                "aspect_ratio":  asp,
+                "utilization":   util,
+                "synth_run":     synth_rid,
+                "strategies":    [s["name"] for s in active],
+            }
+            rid = next_run_id(wd)
+            d   = run_dir(wd, rid)
+            os.makedirs(d, exist_ok=True)
+            json.dump(run_cfg, open(os.path.join(d, "config.json"), "w"), indent=2)
+            synth_d = run_dir(wd, synth_rid)
+            with open(os.path.join(d, "run.tcl"), "w") as fh:
+                fh.write(fp_tcl(run_cfg, d, cfg, synth_d))
+            set_run_state(wd, rid, "pending")
+            all_runs.append((rid, run_cfg))
+
+    states = run_parallel(wd, [r for r, _ in all_runs], cfg, cfg.get("jobs", 4))
+    done   = [(rid, rc) for rid, rc in all_runs if states.get(rid) == "done"]
+    if not done:
+        sys.exit("ppa_booster: all fp runs failed — check runs/*/stderr.log")
+
+    # Score: use pin density placeholder (lower is better → invert)
+    scored = []
+    for rid, rc in done:
+        result = {"wns_ns": -0.5, "cells": 0}  # TODO: parse fp log
+        s = score(result, cfg["objective_weights"])
+        scored.append((s, rid, rc))
+    scored.sort(reverse=True)
+
+    top = scored[:beam]
+    print(f"ppa_booster: fp stage done — keeping {len(top)}/{len(done)} runs")
+    return [(rid, rc) for _, rid, rc in top]
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Hierarchical arrangement
+# ---------------------------------------------------------------------------
+
+def stage_hier(wd, cfg, strategies, fp_beam, beam):
+    """Run hier_place_sweep over seed axis per surviving fp config; return beam."""
+    state  = {}
+    active = active_strategies(strategies, "hier", state)
+    seeds  = [1, 2, 3, 4][:beam]
+
+    print(f"ppa_booster: hier stage — {len(fp_beam)} fp(s) × {len(seeds)} seed(s), "
+          f"active strategies: {[s['name'] for s in active] or ['(none)']}")
+
+    all_runs = []
+    for fp_rid, fp_rc in fp_beam:
+        for seed in seeds:
+            run_cfg = {
+                "stage":      "hier",
+                "seed":       seed,
+                "fp_run":     fp_rid,
+                "strategies": [s["name"] for s in active],
+            }
+            rid = next_run_id(wd)
+            d   = run_dir(wd, rid)
+            os.makedirs(d, exist_ok=True)
+            json.dump(run_cfg, open(os.path.join(d, "config.json"), "w"), indent=2)
+            # hier_place_sweep generates its own runs internally; stub a launcher here
+            with open(os.path.join(d, "run.tcl"), "w") as fh:
+                fh.write(f"# hier_place_sweep stub for seed {seed}\n"
+                         f"# fp_run: {fp_rid}\n")
+            set_run_state(wd, rid, "pending")
+            all_runs.append((rid, run_cfg))
+
+    # Hier runs are fast and deterministic — run sequentially for now
+    states = run_parallel(wd, [r for r, _ in all_runs], cfg, cfg.get("jobs", 4))
+    done   = [(rid, rc) for rid, rc in all_runs if states.get(rid) == "done"]
+    if not done:
+        # hier stage is a stub — treat all as done for the skeleton
+        done = all_runs
+
+    scored = [(1.0 - i * 0.01, rid, rc) for i, (rid, rc) in enumerate(done)]
+    top    = scored[:beam]
+    print(f"ppa_booster: hier stage done — keeping {len(top)}/{len(done)} runs")
+    return [(rid, rc) for _, rid, rc in top]
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: Flat placement + STA
+# ---------------------------------------------------------------------------
+
+def stage_place_sta(wd, cfg, strategies, hier_beam, beam):
+    """Full placement and STA for surviving configs; record to ppa_trials.jsonl."""
+    state  = {}
+    active = active_strategies(strategies, "place", state)
+    pin_spread_variants = [False]
+    for s in active:
+        if s["action"].get("flag") == "--pin_spread":
+            pin_spread_variants = [False, True]
+
+    print(f"ppa_booster: place+STA stage — {len(hier_beam)} config(s) × "
+          f"{len(pin_spread_variants)} placement variant(s), "
+          f"active strategies: {[s['name'] for s in active] or ['(none)']}")
+
+    all_runs = []
+    for hier_rid, hier_rc in hier_beam:
+        fp_rid  = hier_rc.get("fp_run", hier_rid)
+        for ps in pin_spread_variants:
+            run_cfg = {
+                "stage":      "place",
+                "pin_spread": ps,
+                "hier_run":   hier_rid,
+                "fp_run":     fp_rid,
+                "strategies": [s["name"] for s in active],
+            }
+            rid = next_run_id(wd)
+            d   = run_dir(wd, rid)
+            os.makedirs(d, exist_ok=True)
+            json.dump(run_cfg, open(os.path.join(d, "config.json"), "w"), indent=2)
+            fp_d = run_dir(wd, fp_rid)
+            with open(os.path.join(d, "run.tcl"), "w") as fh:
+                fh.write(place_tcl(run_cfg, d, cfg, fp_d))
+                fh.write(sta_tcl(run_cfg, d, cfg, d))
+            set_run_state(wd, rid, "pending")
+            all_runs.append((rid, run_cfg))
+
+    states = run_parallel(wd, [r for r, _ in all_runs], cfg, cfg.get("jobs", 4))
+
+    best_score = None
+    best_rid   = None
+    for rid, rc in all_runs:
+        result = collect_place_result(run_dir(wd, rid))
+        result["ref_power"] = result.get("power_mw", 1.0)
+        result["ref_area"]  = result.get("area_um2", 1.0)
+        s = score(result, cfg["objective_weights"])
+        rec = {
+            "run_id":      rid,
+            "date":        datetime.date.today().isoformat(),
+            "config":      rc,
+            "result":      result,
+            "score":       s,
+            "strategies":  rc.get("strategies", []),
+            "state":       states.get(rid, "unknown"),
+        }
+        append_trial(wd, rec)
+        if best_score is None or s > best_score:
+            best_score = s
+            best_rid   = rid
+
+    print(f"ppa_booster: place+STA done — best run {best_rid} score={best_score:.4f}")
+    return best_rid, best_score
+
+
+def collect_place_result(run_d):
+    """Parse placement stdout for key metrics; return result dict."""
+    result = {"wns_ns": -1.0, "tns_ns": 0.0, "cells": 0, "power_mw": 0.0, "area_um2": 0.0}
+    log = os.path.join(run_d, "stdout.log")
+    if not os.path.isfile(log):
+        return result
+    for line in open(log, errors="replace"):
+        if "WNS:" in line:
+            try: result["wns_ns"] = float(line.split("WNS:")[-1].split()[0])
+            except (ValueError, IndexError): pass
+        if "TNS:" in line:
+            try: result["tns_ns"] = float(line.split("TNS:")[-1].split()[0])
+            except (ValueError, IndexError): pass
+        if "Number of cells:" in line:
+            try: result["cells"] = int(line.split(":")[-1].strip().replace(",", ""))
+            except ValueError: pass
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: Feedback loop
+# ---------------------------------------------------------------------------
+
+def stage_feedback(wd, cfg, strategies, best_rid, max_iter):
+    """Analyse failing paths and iterate until WNS >= 0 or max_iter exhausted."""
+    state_fb   = {}  # TODO: populate from Photon modscore
+    active     = active_strategies(strategies, "feedback", state_fb)
+
+    print(f"ppa_booster: feedback loop — up to {max_iter} iteration(s), "
+          f"active strategies: {[s['name'] for s in active] or ['(none — add timing_path strategies)']}")
+
+    for iteration in range(max_iter):
+        # Stub: in a real run, parse Photon STA modscore here,
+        # identify failing modules, match against timing_path strategies,
+        # run the suggested action (plan_place try / block_growth / etc.)
+        trials = load_trials(wd)
+        if trials:
+            last = trials[-1]
+            wns  = last.get("result", {}).get("wns_ns", -1.0)
+            if wns is not None and wns >= 0.0:
+                print(f"ppa_booster: WNS={wns:.3f}ns >= 0, timing met, stopping feedback loop")
+                return
+        print(f"ppa_booster: feedback iter {iteration + 1}/{max_iter} — "
+              f"(Photon STA path analysis stub; wire up modscore parsing to unlock this stage)")
+        break  # remove this once Photon session is integrated
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_init(a):
+    wd = a.workdir
+    if os.path.exists(cfg_path(wd)):
+        sys.exit(f"ppa_booster: {wd} already initialised (remove config.json to reset)")
+    os.makedirs(wd, exist_ok=True)
+
+    # Parse objective weights
+    parts = [float(x) for x in a.objective.split("/")]
+    if len(parts) != 3 or abs(sum(parts) - 100) > 0.01:
+        sys.exit("ppa_booster: --objective must be three numbers summing to 100, e.g. '80/15/5'")
+
+    # Find strategies file
+    strat_src = a.strategies or os.path.join(REPO_ROOT, "CONFIG", "ppa_strategies.py")
+    if not os.path.isfile(strat_src):
+        strat_src = None
+
+    cfg = {
+        "rtl":              a.rtl,
+        "top":              a.top,
+        "config":           a.config,
+        "foundry":          a.foundry,
+        "technode":         a.technode,
+        "layer":            a.layer,
+        "objective_weights": parts,
+        "beam":             a.beam,
+        "jobs":             a.jobs,
+        "sif":              a.sif or "",
+        "strategies_src":   strat_src or "",
+        "created":          datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    save_cfg(wd, cfg)
+    os.makedirs(runs_dir(wd), exist_ok=True)
+
+    # Copy strategies file into workdir so it is self-contained
+    dst = os.path.join(wd, "strategies.py")
+    if strat_src and os.path.isfile(strat_src):
+        shutil.copy2(strat_src, dst)
+        print(f"ppa_booster: copied strategies from {strat_src}")
+    else:
+        with open(dst, "w") as fh:
+            fh.write("# ppa_booster strategies — add your tricks here\n"
+                     "# See CONFIG/ppa_strategies.py for the full format.\n"
+                     "STRATEGIES = []\n")
+        print(f"ppa_booster: warning: no strategies file found; created empty {dst}")
+
+    print(f"ppa_booster: initialised {wd}")
+    print(f"  top={cfg['top']}  foundry={cfg['foundry']}  technode={cfg['technode']}")
+    print(f"  objective={a.objective}  beam={cfg['beam']}  jobs={cfg['jobs']}")
+    print(f"  RTL: {len(cfg['rtl'])} file(s)")
+    print(f"  Edit {dst} to add or tune strategies.")
+    return 0
+
+
+def cmd_run(a):
+    wd  = a.workdir
+    cfg = load_cfg(wd)
+    strat_file = os.path.join(wd, "strategies.py")
+    strategies = load_strategies(strat_file)
+    beam       = cfg["beam"]
+    stage      = getattr(a, "stage", "all")
+    max_iter   = getattr(a, "max_iter", 5)
+
+    print(f"ppa_booster: run  workdir={wd}  stage={stage}  beam={beam}  "
+          f"strategies={len(strategies)}")
+
+    if stage in ("synth", "all"):
+        synth_beam = stage_synth(wd, cfg, strategies, beam)
+    else:
+        # resume: pick the best synth runs from trials
+        trials    = load_trials(wd)
+        synth_runs = [(t["run_id"], t["config"]) for t in trials
+                      if t.get("config", {}).get("stage") == "synth"]
+        synth_beam = synth_runs[:beam] if synth_runs else []
+        if not synth_beam:
+            sys.exit("ppa_booster: no synth runs in workdir; run with --stage all or synth first")
+
+    if stage in ("fp", "all"):
+        fp_beam = stage_fp(wd, cfg, strategies, synth_beam, beam)
+    else:
+        trials  = load_trials(wd)
+        fp_runs = [(t["run_id"], t["config"]) for t in trials
+                   if t.get("config", {}).get("stage") == "fp"]
+        fp_beam = fp_runs[:beam] if fp_runs else synth_beam
+
+    if stage in ("place", "sta", "all"):
+        hier_beam            = stage_hier(wd, cfg, strategies, fp_beam, beam)
+        best_rid, best_score = stage_place_sta(wd, cfg, strategies, hier_beam, beam)
+
+        if stage == "all":
+            stage_feedback(wd, cfg, strategies, best_rid, max_iter)
+
+    print(f"ppa_booster: run complete — see `ppa_booster status {wd}`")
+    return 0
+
+
+def cmd_status(a):
+    wd     = a.workdir
+    cfg    = load_cfg(wd)
+    trials = load_trials(wd)
+    if not trials:
+        print(f"ppa_booster: {wd}: no completed runs yet")
+        return 0
+
+    print(f"ppa_booster: {wd}  objective={cfg['objective_weights']}  "
+          f"{len(trials)} trial(s)")
+    print(f"\n{'run_id':<12} {'stage':<8} {'score':>7}  {'wns_ns':>8}  "
+          f"{'cells':>8}  {'strategies'}")
+    print("-" * 72)
+
+    done = [t for t in trials if t.get("state") == "done"]
+    done.sort(key=lambda t: t.get("score", 0.0), reverse=True)
+    for t in done[:20]:
+        rc  = t.get("config", {})
+        res = t.get("result", {})
+        print(f"{t['run_id']:<12} {rc.get('stage','?'):<8} "
+              f"{t.get('score', 0.0):>7.4f}  "
+              f"{res.get('wns_ns', float('nan')):>8.3f}  "
+              f"{res.get('cells', 0):>8}  "
+              f"{', '.join(t.get('strategies', [])) or '—'}")
+
+    # Pareto front (timing vs area)
+    pareto = []
+    for t in done:
+        res = t.get("result", {})
+        wns   = res.get("wns_ns",  -999.0)
+        cells = res.get("cells",    999999)
+        dominated = any(
+            other.get("result", {}).get("wns_ns",  -999.0) >= wns and
+            other.get("result", {}).get("cells",    999999) <= cells
+            for other in done if other["run_id"] != t["run_id"]
+        )
+        if not dominated:
+            pareto.append(t)
+
+    if len(pareto) > 1:
+        print(f"\nPareto front ({len(pareto)} config(s)):")
+        for t in sorted(pareto, key=lambda t: t.get("result", {}).get("wns_ns", -999), reverse=True):
+            res = t.get("result", {})
+            print(f"  {t['run_id']}  wns={res.get('wns_ns', float('nan')):.3f}ns  "
+                  f"cells={res.get('cells', 0)}")
+    return 0
+
+
+def cmd_teach(a):
+    wd  = a.workdir
+    _   = load_cfg(wd)   # validate workdir
+    rec = {
+        "date":     datetime.date.today().isoformat(),
+        "note":     a.note,
+        "strategy": getattr(a, "strategy", None) or "",
+    }
+    with open(notes_path(wd), "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    print(f"ppa_booster: recorded observation in {notes_path(wd)}")
+    strat_py = os.path.join(wd, "strategies.py")
+    print(f"  To act on this: edit {strat_py} and add or tune a strategy.")
+    print(f"  Then re-run: ppa_booster run {wd} --stage <stage>")
+    return 0
+
+
+def cmd_rules(a):
+    wd      = a.workdir
+    metric  = getattr(a, "metric", "timing")
+    _       = load_cfg(wd)
+    trials  = load_trials(wd)
+    notes   = []
+    if os.path.isfile(notes_path(wd)):
+        notes = [json.loads(l) for l in open(notes_path(wd)) if l.strip()]
+
+    if not trials:
+        print(f"ppa_booster: no trials yet — run first")
+        return 0
+
+    # Group done trials by strategy combination
+    from collections import defaultdict
+    by_strat = defaultdict(list)
+    for t in trials:
+        if t.get("state") != "done":
+            continue
+        key = tuple(sorted(t.get("strategies", [])))
+        res = t.get("result", {})
+        if metric == "timing":
+            val = res.get("wns_ns", -999.0)
+        elif metric == "power":
+            val = -res.get("power_mw", 999.0)   # negate: lower power is better
+        else:
+            val = -res.get("area_um2", 999.0)
+        by_strat[key].append(val)
+
+    if not by_strat:
+        print("ppa_booster: no completed runs to report")
+        return 0
+
+    rows = []
+    for strats, vals in by_strat.items():
+        rows.append((sum(vals) / len(vals), len(vals), strats))
+    rows.sort(reverse=True)
+
+    print(f"ppa_booster: strategy combinations ranked by {metric}  "
+          f"({len(trials)} trial(s) total)")
+    print(f"\n{'mean':>8}  {'runs':>5}  strategies")
+    print("-" * 60)
+    for mean, n, strats in rows:
+        print(f"{mean:>8.3f}  {n:>5}  {', '.join(strats) or '(no strategies)'}")
+
+    if notes:
+        print(f"\nUser observations ({len(notes)}):")
+        for note in notes[-5:]:
+            s = note.get("strategy", "")
+            print(f"  {note['date']}  [{s or 'general'}]  {note['note'][:80]}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="ppa_booster",
+        description="beam-search PPA for a hierarchical block",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="cmd")
+
+    # init
+    p = sub.add_parser("init")
+    p.add_argument("workdir")
+    p.add_argument("--rtl",       nargs="+", required=True)
+    p.add_argument("--top",       required=True)
+    p.add_argument("--config",    required=True)
+    p.add_argument("--foundry",   required=True)
+    p.add_argument("--technode",  required=True)
+    p.add_argument("--layer",     required=True)
+    p.add_argument("--objective", default="80/15/5")
+    p.add_argument("--strategies")
+    p.add_argument("--beam",  type=int, default=4)
+    p.add_argument("--jobs",  type=int, default=4)
+    p.add_argument("--sif")
+
+    # run
+    p = sub.add_parser("run")
+    p.add_argument("workdir")
+    p.add_argument("--stage",    default="all",
+                   choices=["all", "synth", "fp", "place", "sta"])
+    p.add_argument("--max-iter", dest="max_iter", type=int, default=5)
+
+    # status
+    p = sub.add_parser("status")
+    p.add_argument("workdir")
+
+    # teach
+    p = sub.add_parser("teach")
+    p.add_argument("workdir")
+    p.add_argument("--note",     required=True)
+    p.add_argument("--strategy")
+
+    # rules
+    p = sub.add_parser("rules")
+    p.add_argument("workdir")
+    p.add_argument("--metric", default="timing",
+                   choices=["timing", "power", "area"])
+
+    a = ap.parse_args()
+    if not a.cmd:
+        ap.print_help()
+        return 1
+
+    dispatch = {
+        "init":   cmd_init,
+        "run":    cmd_run,
+        "status": cmd_status,
+        "teach":  cmd_teach,
+        "rules":  cmd_rules,
+    }
+    return dispatch[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
