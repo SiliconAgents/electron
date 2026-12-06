@@ -55,6 +55,10 @@ DROP = (
     r"ocv_\w+",                       # the LVF sigma tables
     r"normalized_driver_waveform",
     r"lu_table_template_ocv",
+    r"output_current\w*",            # CCS driver model (output_current_rise/fall):
+                                      # signoff only; yosys/abc time from cell_rise/fall
+    r"internal_power",                # switching power: nothing reading a synth liberty
+                                      # uses it (leakage_power is kept for sizing)
 )
 _DROP_RE = re.compile(r"^\s*(?:" + "|".join(DROP) + r")\s*\(")
 
