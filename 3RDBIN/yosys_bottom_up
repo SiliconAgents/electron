@@ -521,7 +521,76 @@ def subtree_cells(design, name, memo=None, stack=frozenset()):
     return v
 
 
-def choose_boundaries(design, threshold, top, flatten=()):
+#<!-- BIT-LEVEL SIZE.  DESIGN.tsv counts word-level RTLIL cells, so a 548-bit
+#     register is 1 and a module of wide FIFOs and pipes looks tiny: one
+#     12M-cell design's widest block (176 own RTLIL cells) absorbed 174 module
+#     types, 921 instances, into one 2.64M-gate job -- no dedupe across its
+#     copies, no parallelism, 19 rounds of opt_clean at 271 s each.  Sized by
+#     bits each cell counts roughly the gates it becomes: a flop, latch, mux
+#     or bitwise cell its width, an adder or comparator its operand width, a
+#     multiplier or divider width x width, a shift width x shift bits, a pmux
+#     width x selects, a memory width x depth, a buffer or a print nothing.
+#     A child instance counts 0 here -- its own subtree adds in, as before. -->
+_FREE = {"$buf", "$pos", "$scopeinfo", "$print", "$check", "$assert", "$assume",
+         "$cover", "$live", "$fair", "$initstate", "$anyconst", "$anyseq",
+         "$anyinit", "$allconst", "$allseq", "$equiv", "$specify2", "$specify3", "$specrule"}
+
+
+def _cell_bits(typ, p):
+    w = lambda k: p.get(k, 0)
+    if typ in _FREE:
+        return 0
+    if typ in ("$mul", "$div", "$mod", "$divfloor", "$modfloor", "$pow"):
+        return max(1, w("A_WIDTH")) * max(1, w("B_WIDTH"))
+    if typ in ("$shl", "$shr", "$sshl", "$sshr", "$shift", "$shiftx"):
+        return max(1, w("Y_WIDTH")) * max(1, w("B_WIDTH"))
+    if typ == "$pmux":
+        return max(1, w("WIDTH")) * max(1, w("S_WIDTH"))
+    if typ in ("$bmux", "$demux"):
+        return max(1, w("WIDTH")) * min(1 << min(w("S_WIDTH"), 20), 4096)
+    if typ in ("$mem", "$mem_v2"):
+        return max(1, w("WIDTH")) * max(1, w("SIZE"))
+    if typ in ("$lt", "$le", "$gt", "$ge", "$eq", "$ne", "$eqx", "$nex"):
+        return max(1, w("A_WIDTH"), w("B_WIDTH"))
+    return max(1, w("Y_WIDTH"), w("WIDTH"), w("A_WIDTH"))
+
+
+def own_bits(il_path, modules):
+    """bit-level size of one module's own cells (child instances count 0)"""
+    total, typ, par = 0, None, {}
+    with open(il_path, errors="replace") as fh:
+        for line in fh:
+            t = line.split()
+            if not t:
+                continue
+            if t[0] == "cell" and len(t) >= 3:
+                typ, par = t[1], {}
+            elif t[0] == "parameter" and typ is not None and len(t) >= 3:
+                v = t[2]
+                if re.fullmatch(r"-?\d+", v):
+                    par[t[1].lstrip("\\")] = int(v)
+                elif re.fullmatch(r"\d+'[01xz]+", v):
+                    bits = v.split("'", 1)[1]
+                    par[t[1].lstrip("\\")] = int(bits, 2) if set(bits) <= {"0", "1"} else 0
+            elif t[0] == "end" and typ is not None:
+                if typ.startswith("$"):
+                    total += _cell_bits(typ, par)
+                elif typ.lstrip("\\") not in modules:
+                    total += 1                       # a library cell the RTL names
+                typ = None
+    return total
+
+
+def design_by_bits(design, il):
+    """DESIGN.tsv with each module's own size in bits, not word-level cells"""
+    names = set(design)
+    out = {}
+    for m, (lvl, copies, cells, kids) in design.items():
+        out[m] = (lvl, copies, own_bits(il[m], names) if m in il else cells, kids)
+    return out
+
+
+def choose_boundaries(design, threshold, top, flatten=(), keep_globs=()):
     """The modules that stay hierarchy boundaries; the rest get flattened in.
 
     Size is the criterion because it is also the placement criterion: a block
@@ -541,6 +610,9 @@ def choose_boundaries(design, threshold, top, flatten=()):
     # helper -- a priority tree, a mux -- can pass the threshold and still be no
     # block a floorplanner wants, only a wall around logic abc should see whole.
     keep = {m for m in keep if not any(fnmatch.fnmatchcase(m, g) for g in flatten)}
+    # --keep-modules: a boundary whatever its size (a plan's "keep": it keeps
+    # its copies deduplicated and its job parallel)
+    keep |= {m for m in design if any(fnmatch.fnmatchcase(m, g) for g in keep_globs)}
     keep.add(top)
     return keep, memo
 
@@ -850,6 +922,11 @@ def main():
                          "rest into their parents. Fewer, better-optimised "
                          "modules and a netlist whose boundaries are the ones "
                          "a floorplanner can use (try 2000)")
+    ap.add_argument("--size-by", choices=("cells", "bits"), default="cells",
+                    help="what --flatten-below measures: word-level RTLIL cells (default) "
+                         "or bits, each cell weighted by its width")
+    ap.add_argument("--keep-modules", metavar="GLOBS", default="",
+                    help="comma-separated globs of modules kept as boundaries whatever their size")
     ap.add_argument("--flatten-modules", metavar="GLOBS", default="",
                     help="with --flatten-below: modules matching these globs "
                          "(comma separated, against the distinct-module names, "
@@ -1050,7 +1127,15 @@ def main():
     if args.flatten_below:
         top_name = max(design, key=lambda m: design[m][0])
         flat_globs = [g.strip() for g in args.flatten_modules.split(",") if g.strip()]
-        boundaries, memo = choose_boundaries(design, args.flatten_below, top_name, flat_globs)
+        keep_globs = [g.strip() for g in args.keep_modules.split(",") if g.strip()]
+        sized = design
+        if args.size_by == "bits":
+            t0 = time.time()
+            sized = design_by_bits(design, il)
+            print(f"yosys_bottom_up: --size-by bits: {len(sized)} module(s) sized by their cells' "
+                  f"widths, {sum(v[2] for v in sized.values()):,} own bit(s) against "
+                  f"{sum(v[2] for v in design.values()):,} word-level cell(s); {time.time() - t0:.1f}s")
+        boundaries, memo = choose_boundaries(sized, args.flatten_below, top_name, flat_globs, keep_globs)
         # Named by their own cell count, NOT their subtree size: the top's
         # subtree is the whole design, and reporting that as the size of a
         # boundary suggests a run that is not about to happen.
@@ -1074,7 +1159,114 @@ def main():
     failed_any = False
     fallbacks = []
     grand = time.time()
-    for L, d in levels:
+
+    def report(r):
+        if r.get("fallback"):
+            fallbacks.append(r["name"])
+            print(f"  {r['name']}: buffering and sizing passed --abc-timeout "
+                  f"{args.abc_timeout}s; mapped without them")
+        if r.get("retried"):
+            print(f"  {r['name']}: abc failed once; "
+                  f"{'retry mapped it' if r['rc'] == 0 else 'retry failed too'}")
+        if r["rc"] != 0:
+            print(f"  FAILED {r['name']}: {r['err']}")
+            print(f"         see {r['log']}")
+
+    def level_line(L, rows, secs):
+        bad = [r for r in rows if r["rc"] != 0]
+        cells = sum(r["cells"] for r in rows)
+        weighted = sum(r["cells"] * r["copies"] for r in rows)
+        reused = sum(1 for r in rows if r.get("reused"))
+        print(f"level {L:>2}: {len(rows):>3} module(s), {len(bad)} failed, "
+              + (f"{reused} reused, " if args.reuse else "") +
+              f"{cells:>9,} cells ({weighted:>12,} x pre-synth copies), "
+              f"{secs:>6.1f}s")
+
+    #<!-- DEPENDENCY ORDER.  Level by level, a level waited for its slowest
+    #     module: on a 12M-cell design one module ran for 58 minutes across
+    #     three levels while 7 of 8 workers sat idle, though the level-4
+    #     module did not instantiate either slow one below it.  Now a module
+    #     starts as soon as the boundary children IT instantiates are written.
+    #     Each job is built exactly as before -- same RTLIL, same children,
+    #     same key -- so every netlist is the same; only when it runs changes.
+    #     A level's line is printed when its last module ends, its time from
+    #     its first start.  --only and a run with no DESIGN.tsv (who
+    #     instantiates whom unknown) keep the level loop below. -->
+    if (boundaries is not None or design is not None) and not only:
+        spec = {}                                   # name -> (level, order, copies, kids, absorb, abc, mode)
+        order = []
+        for L, d in levels:
+            for n, c in modules_of(d, args.manifest):
+                if boundaries is not None and n not in boundaries:
+                    continue
+                if boundaries is not None:
+                    take, kids = plan_flatten(design, boundaries, n)
+                    absorb = "\n".join(f"read_rtlil {il[m]}" for m in sorted(take) if m in il)
+                else:
+                    kids, absorb = set(design[n][3]), ""
+                abc, mode, own = module_abc(n)
+                if own:
+                    per_module.append(f"{n} ({mode}{', -D ' + abc.split('-D ')[1].strip() if '-D ' in abc else ''})")
+                spec[n] = (L, len(order), c, set(kids), absorb, abc, mode)
+                order.append(n)
+        deps = {n: {k for k in spec[n][3] if k in spec} for n in spec}
+        written = {}                                # name -> netlist
+        lvl_rows, lvl_t0 = {}, {}
+        lvl_left = {}
+        for n in order:
+            lvl_left[spec[n][0]] = lvl_left.get(spec[n][0], 0) + 1
+        waiting = list(order)
+        running = {}
+        stop = False
+        bad_names = set()
+        with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+            while waiting or running:
+                if not stop:
+                    for n in list(waiting):
+                        if any(k in bad_names for k in deps[n]):
+                            waiting.remove(n)        # a child failed (--keep-going): cannot be built
+                            bad_names.add(n)
+                            continue
+                        if all(k in written for k in deps[n]):
+                            L, _, c, kids, absorb, abc, mode = spec[n]
+                            paths = [written[k] for k in sorted(kids) if k in written]
+                            children = "\n".join(f"read_verilog -lib {child_read(p)}" for p in paths)
+                            lvl_t0.setdefault(L, time.time())
+                            running[ex.submit(run_one, (n, c, il[n], args, children, absorb, job_stubs, abc, mode))] = n
+                            waiting.remove(n)
+                if not running:
+                    break
+                fin, _ = cf.wait(list(running), return_when=cf.FIRST_COMPLETED)
+                for f in fin:
+                    n = running.pop(f)
+                    r = f.result()
+                    report(r)
+                    L = spec[n][0]
+                    lvl_rows.setdefault(L, []).append(r)
+                    if r["rc"] == 0:
+                        written[n] = r["dest"]
+                    else:
+                        failed_any = True
+                        bad_names.add(n)
+                        if not args.keep_going:
+                            stop = True
+                    lvl_left[L] -= 1
+                    if lvl_left[L] == 0:
+                        level_line(L, lvl_rows[L], time.time() - lvl_t0[L])
+        if stop:
+            print("\nyosys_bottom_up: stopping -- modules above a failed one read it "
+                  "as a blackbox and would fail on every one.")
+            return 1
+        stuck = [n for n in waiting if n not in bad_names]
+        if stuck:
+            print(f"yosys_bottom_up: FAILED -- {len(stuck)} module(s) never became ready "
+                  f"(their children were never written): {' '.join(stuck[:8])}")
+            return 1
+        done = [written[n] for n in order if n in written]
+        levels_to_run = []
+    else:
+        levels_to_run = levels
+    for L, d in levels_to_run:
         mods = modules_of(d, args.manifest)
         if boundaries is not None:
             mods = [(n, c) for n, c in mods if n in boundaries]
