@@ -470,6 +470,26 @@ nangate_blackbox:
 	cd workarea/bb && yosys -q -p "$(BB_YOSYS); read_verilog -noautowire bb_top.hier.v; hierarchy -check -top bb_top" > yosys_hier.log 2>&1 || { echo "nangate_blackbox: --hier output does not parse, see workarea/bb/yosys_hier.log"; exit 1; }
 	@echo "nangate_blackbox: all expected results"
 
+# Hard macros placed by hier_place_all: a 12-macro wrapper module (memwrap,
+# twelve TESTRAMs on one net) inside the vedic design.  Without the macro
+# work (--no_macro_legalize, the control) the block pass leaves them
+# overlapping and legalize_flat now says so (063).  With it the wrapper is
+# shaped by how its macros pack and they are placed by that packing, in
+# rows along its bottom edge (107): no macro overlaps (064) and every cell
+# legal (058).
+ML_RUN = cd workarea/ml && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../macro_legal_$(1).tcl > run_$(1).log 2>&1
+nangate_macro_legal:
+	mkdir -p workarea/ml
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  memwrap mw0 (.A(a[0]), .B(b[1]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/ml/vedic_macros.vg
+	{ printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; for k in 0 1 2 3 4 5 6 7 8 9 10 11; do printf '  TESTRAM ram%d (.A(A));\n' $$k; done; printf 'endmodule\n'; } >> workarea/ml/vedic_macros.vg
+	$(call ML_RUN,off)
+	$(call ML_RUN,on)
+	grep -q "WARN-ALG-LEGAL : 063 : .* pair(s) of the 12 hard macros overlap" workarea/ml/run_off.log || { echo "nangate_macro_legal: the control should leave macros overlapping"; exit 1; }
+	grep -q "INFO-TST-HR_PL_ALL : 107 : memwrap: 12 macro(s) placed" workarea/ml/run_on.log || { echo "nangate_macro_legal: memwrap's macros were not placed by their packing"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 064 : no overlaps among 12 hard macro(s)" workarea/ml/run_on.log || { echo "nangate_macro_legal: macros still overlap"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/ml/run_on.log || { echo "nangate_macro_legal: cells not legal"; exit 1; }
+	@echo "nangate_macro_legal: all expected results"
+
 # Escaped names, end to end.  Synthesis writes every net a flatten builds from
 # a generate scope or an absorbed child as an escaped name, "\\g_lane[3].u.n ";
 # no other test has one, and three commands mishandled them before it existed.
@@ -602,7 +622,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_macro_legal nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

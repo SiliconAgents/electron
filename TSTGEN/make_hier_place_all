@@ -230,6 +230,123 @@ return $packMixed;
 #     trees and upsizing will add there, so the room is in the box before
 #     they ask for it.  Only g relative to the rest matters: u is solved for
 #     the whole tree, so a uniform g changes nothing. -->
+#<!-- The box a module's own hard macros need, packed: [w, h, area] in microns,
+#     [0, 0, 0] when it has none.  Memoized per module (%HIER_MACRO_PACK,
+#     cleared with %HIER_OWN_AREA).
+#
+#     The budget counted macros by area alone, x (1 + halo): a memory wrapper
+#     came out with its 91 macros filling 85% of a box their shapes could not
+#     be packed into, and the macro legalizer, given no room, left 350
+#     overlapping pairs where the block pass had left 242.  So the macros are
+#     shelf packed -- tallest first, rows filled left to right, footprints on
+#     the site and row grid -- at a range of strip widths, and the smallest
+#     bounding box within 1:3 is the area and the shape the module must have
+#     room for.  Deterministic, and cheap: a few hundred macros, forty widths. -->
+%HIER_MACRO_PACK = ();
+@HIER_PACK_GRID = (0, 0);                       #<!-- site width, row height, um: set by hier_place_all -->
+sub dbfTstgenHierMacroPack {
+
+my ($module) = @_;
+return $HIER_MACRO_PACK{$module} if ( exists $HIER_MACRO_PACK{$module} );
+my ($site, $rowH) = @HIER_PACK_GRID;
+my @m = ();
+foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
+  my $ref = $MODULE_ALREADY{$module}->dbVNOMGetLeafInstCell($inst);
+  next unless ( defined $ref && exists $PLDB{$ref} );
+  my $class = $PLDB{$ref}->dbMdbGetClass;
+  next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
+  my @sz = $PLDB{$ref}->dbMdbGetSize;
+  next unless ( @sz >= 2 && $sz[0] > 0 && $sz[1] > 0 );
+  my ($w, $h) = @sz[0, 1];
+  $w = POSIX::ceil( $w / $site - 1e-9 ) * $site if ( $site > 0 );
+  $h = POSIX::ceil( $h / $rowH - 1e-9 ) * $rowH if ( $rowH > 0 );
+  push(@m, [ $w, $h ]);
+}
+unless ( @m ) { $HIER_MACRO_PACK{$module} = [ 0, 0, 0 ]; return $HIER_MACRO_PACK{$module}; }
+@m = sort { $b->[1] <=> $a->[1] || $b->[0] <=> $a->[0] } @m;
+my ($maxW, $sumW) = (0, 0);
+foreach my $x ( @m ) { $maxW = $x->[0] if ( $x->[0] > $maxW ); $sumW += $x->[0]; }
+my ($best, $bestAny) = (undef, undef);
+my $steps = 40;
+for my $k ( 0 .. $steps ) {
+  my $W = $maxW * ( $sumW / $maxW ) ** ( $k / $steps );        #<!-- geometric, from one column to one row -->
+  my ($rowW, $rowHt, $usedW, $H) = (0, 0, 0, 0);
+  foreach my $x ( @m ) {
+    if ( $rowW > 0 && $rowW + $x->[0] > $W + 1e-9 ) { $H += $rowHt; $usedW = $rowW if ( $rowW > $usedW ); ($rowW, $rowHt) = (0, 0); }
+    $rowW += $x->[0]; $rowHt = $x->[1] if ( $x->[1] > $rowHt );
+  }
+  $H += $rowHt; $usedW = $rowW if ( $rowW > $usedW );
+  my $a = $usedW * $H;
+  my $asp = ( $usedW > $H ) ? $usedW / $H : $H / $usedW;
+  $bestAny = [ $usedW, $H, $a ] if ( ! defined $bestAny || $a < $bestAny->[2] );
+  $best    = [ $usedW, $H, $a ] if ( $asp <= 3 + 1e-9 && ( ! defined $best || $a < $best->[2] ) );
+}
+$HIER_MACRO_PACK{$module} = $best // $bestAny;
+return $HIER_MACRO_PACK{$module};
+
+}# sub dbfTstgenHierMacroPack
+
+#<!-- A module shaped by its macro packing gets its macros placed BY that
+#     packing: shelf rows from the bottom edge up, tallest row first, each row
+#     filled left to right in the order the block pass left its macros (so
+#     the connectivity it found is kept along the row), on the site and row
+#     grid, held FIXED.  The field is then an obstacle the child blocks and
+#     cells go around: legal by construction.  Legalizing the block pass's
+#     scatter afterwards could not do it: on one memory wrapper, 91 macros
+#     and three pinned child blocks in a box 85% macros, it left 136 pairs.
+#     Returns { macros, height (um, the field), rows } or { macros => 0 }. -->
+sub dbfTstgenHierPackPlaceMacros {
+
+my ($module, $W, $H, $site, $rowH) = @_;
+my @m = ();
+foreach my $inst ( sort keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
+  next if ( $inst eq "PIN" );
+  my $V = $PSEUDO_VINST_ALREADY{$module}{$inst};
+  my $ref = $V->dbPimDBGetInstCellref;
+  next unless ( defined $ref && exists $PLDB{$ref} );
+  my $class = $PLDB{$ref}->dbMdbGetClass;
+  next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
+  my $st = $V->dbPimDBGetInstStatus;
+  next if ( defined $st && $st eq "FIXED" );
+  my @b = &dbfTstgenBboxFromCoords($V->dbPimDBGetInstRelBbox);
+  next unless ( @b >= 4 && defined $b[3] && $b[2] > $b[0] && $b[3] > $b[1] );
+  my ($w, $h) = ( $b[2] - $b[0], $b[3] - $b[1] );
+  my $sw = ( $site > 0 ) ? POSIX::ceil( $w / $site - 1e-9 ) * $site : $w;
+  my $sh = ( $rowH > 0 ) ? POSIX::ceil( $h / $rowH - 1e-9 ) * $rowH : $h;
+  push(@m, { inst => $inst, w => $w, h => $h, sw => $sw, sh => $sh, cx => ( $b[0] + $b[2] ) / 2 });
+}
+return { macros => 0 } unless ( @m );
+my @rows = ();
+my ($rowW, $cur) = (0, []);
+foreach my $x ( sort { $b->{sh} <=> $a->{sh} || $b->{sw} <=> $a->{sw} || $a->{inst} cmp $b->{inst} } @m ) {
+  return { macros => 0, error => "macro $x->{inst} is wider than its module" } if ( $x->{sw} > $W + 1e-9 );
+  if ( @$cur && $rowW + $x->{sw} > $W + 1e-9 ) { push(@rows, $cur); ($rowW, $cur) = (0, []); }
+  push(@$cur, $x); $rowW += $x->{sw};
+}
+push(@rows, $cur) if ( @$cur );
+my $y = 0;
+my @place = ();
+foreach my $r ( @rows ) {
+  my $rh = 0; $rh = ( $_->{sh} > $rh ? $_->{sh} : $rh ) foreach ( @$r );
+  my $x = 0;
+  foreach my $c ( sort { $a->{cx} <=> $b->{cx} || $a->{inst} cmp $b->{inst} } @$r ) {
+    push(@place, [ $c, $x, $y ]);
+    $x += $c->{sw};
+  }
+  $y += $rh;
+}
+return { macros => 0, error => sprintf("the packed field is %.1f um tall, the module %.1f", $y, $H) } if ( $y > $H + 1e-9 );
+foreach my $pl ( @place ) {
+  my ($c, $x, $yy) = @$pl;
+  my $V = $PSEUDO_VINST_ALREADY{$module}{$c->{inst}};
+  $V->dbPimDBSetInstRelBbox($x, $yy, $x + $c->{w}, $yy + $c->{h});
+  $V->dbPimDBSetInstStatus("FIXED");
+}
+my $fh = ( $rowH > 0 ) ? POSIX::ceil( $y / (2 * $rowH) - 1e-9 ) * 2 * $rowH : $y;
+return { macros => scalar(@m), height => $fh, rows => scalar(@rows) };
+
+}# sub dbfTstgenHierPackPlaceMacros
+
 sub dbfTstgenHierBudgetArea {
 
 my ($module, $u, $packMixed, $halo, $memo, $gIn) = @_;
@@ -257,7 +374,10 @@ foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetHierInst ) {
   next unless ( defined $ref && exists $MODULE_ALREADY{$ref} );
   $kids += &dbfTstgenHierBudgetArea($ref, $u, $packMixed, $halo, $memo, $g);
 }
-$memo->{$key} = $mac * (1 + $halo) + $g * $std / $u + $kids / $pk;
+#<!-- the macros as they pack, when that is more than area x (1 + halo) -->
+my $macBox = $mac * (1 + $halo);
+if ( $mac > 0 && $HIER_PACK_ON ) { my $pa = &dbfTstgenHierMacroPack($module)->[2]; $macBox = $pa if ( $pa > $macBox ); }
+$memo->{$key} = $macBox + $g * $std / $u + $kids / $pk;
 return $memo->{$key};
 
 }# sub dbfTstgenHierBudgetArea
@@ -1017,6 +1137,119 @@ $r{too_much} = ( ( $r{overlap_pct} // 0 ) > 3 || ( $r{outside} // 0 ) > $pitchY 
 return \%r;
 
 }# sub dbfTstgenHierLegalizeBlocks
+
+#<!-- A module's hard macros (LEF CLASS BLOCK leaf cells: memories, IP) laid
+#     out without overlap, after its block pass and before its cell pass.
+#
+#     The block pass places them with the child blocks, force directed, and
+#     leaves them overlapping; slicing and --legalize_blocks take only child
+#     MODULES, and the cell pass and legalize_flat hold macros where they are
+#     (as obstacles), so the overlap went to the DEF unreported: 234 pairs of
+#     91 macros on one tile, 64 of 176 on another.  Here they go to the nearest
+#     arrangement with none, by 3RDBIN/block_legalize, shapes held: each
+#     macro's footprint (plus $space, microns, around it) rounded up to the
+#     site and row-pair grid so the solver keeps it, and the macro put at its
+#     slot's lower left on the grid.  The module's child blocks and its FIXED
+#     macro fields and blockages are pinned obstacles.  Nothing is done when
+#     no macro overlaps another or an obstacle and all lie in the box -- a
+#     placement already legal is not moved.  The cell pass then runs once,
+#     around the legal macros: no second pass, and no flat-to-hierarchy sync,
+#     because this acts on the module itself, shared by all its instances.
+#     Returns a summary. -->
+sub dbfTstgenHierLegalizeMacros {
+
+my ($module, $W, $H, $siteUm, $rowHum, $space) = @_;
+#<!-- one row, not the row pair blocks keep: a macro only has to sit on the
+#     row grid, and rounding a 7 um macro up to row pairs made it 8.4 -->
+my $pitchY = $rowHum;
+$space = 0 unless ( defined $space && $space > 0 );
+my (%bb, %refOf) = ();
+my @obs = ();
+foreach my $inst ( sort keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
+  next if ( $inst eq "PIN" );
+  my $V = $PSEUDO_VINST_ALREADY{$module}{$inst};
+  my $ref = $V->dbPimDBGetInstCellref;
+  next unless ( defined $ref && $ref ne "" );
+  my @b = &dbfTstgenBboxFromCoords($V->dbPimDBGetInstRelBbox);
+  next unless ( @b >= 4 && defined $b[3] && $b[2] > $b[0] && $b[3] > $b[1] );
+  if ( exists $PSEUDO_MODULE_ALREADY{$ref} || exists $MODULE_ALREADY{$ref} ) { push(@obs, [ @b[0..3] ]); next; }   # a child block
+  next unless ( exists $PLDB{$ref} );
+  my $class = $PLDB{$ref}->dbMdbGetClass;
+  next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
+  my $st = $V->dbPimDBGetInstStatus;
+  next if ( defined $st && $st eq "FIXED" );                  # a released floorplan's: an obstacle, below
+  $bb{$inst} = [ @b[0..3] ]; $refOf{$inst} = $ref;
+}
+return { macros => 0 } unless ( %bb );
+push(@obs, &dbfTstgenHierLegalizeObstacles($module, $W, $H));
+my @m = sort keys %bb;
+my $e = 1e-6;
+my $hit = sub { my ($a, $b) = @_; $a->[0] < $b->[2] - $e && $b->[0] < $a->[2] - $e && $a->[1] < $b->[3] - $e && $b->[1] < $a->[3] - $e };
+my ($before, $outside) = (0, 0);
+for my $i ( 0 .. $#m ) {
+  my $a = $bb{$m[$i]};
+  $outside++ if ( $a->[0] < -$e || $a->[1] < -$e || $a->[2] > $W + $e || $a->[3] > $H + $e );
+  for my $j ( $i + 1 .. $#m ) { $before++ if ( $hit->($a, $bb{$m[$j]}) ); }
+  foreach my $o ( @obs ) { $before++ if ( $hit->($a, $o) ); }
+}
+return { macros => scalar(@m), moved => 0, before => 0 } if ( $before == 0 && $outside == 0 );
+my $up = sub { my ($v, $g) = @_; return $v if ( $g <= 0 ); my $n = int($v / $g - 1e-9); $n++ if ( $n * $g < $v - 1e-9 ); return $n * $g; };
+my $in = "$module.macros.tsv"; my $out = "$module.macros.placed.tsv";
+$in =~ s/[\/\\\[\]]/_/g; $out =~ s/[\/\\\[\]]/_/g;
+my $fh;
+unless ( open($fh, ">", $in) ) { return { macros => scalar(@m), error => "cannot write $in: $!" }; }
+printf $fh "BOX\t%.6f\t%.6f\t%.6f\t%.6f\n", $W, $H, $siteUm, $pitchY;
+my %slot = ();
+foreach my $inst ( @m ) {
+  my ($x0, $y0, $x1, $y1) = @{$bb{$inst}};
+  my ($sw, $sh) = ( $up->($x1 - $x0 + $space, $siteUm), $up->($y1 - $y0 + $space, $pitchY) );
+  $slot{$inst} = [ $sw, $sh ];
+  printf $fh "BLOCK\t%s\t%.6f\t%.6f\t%.6f\t%.6f\t1\t1\t%s\n", $inst, $sw, $sh, ($x0 + $x1) / 2, ($y0 + $y1) / 2, $refOf{$inst};
+}
+for my $k ( 0 .. $#obs ) {
+  my ($x0, $y0, $x1, $y1) = @{$obs[$k]};
+  printf $fh "BLOCK\t__obs_%d\t%.6f\t%.6f\t%.6f\t%.6f\t1\t2\t__obs_%d\n", $k, $x1 - $x0, $y1 - $y0, ($x0 + $x1) / 2, ($y0 + $y1) / 2, $k;
+}
+close($fh);
+my $tool = $GLOBAL->dbfGlobalGetElectronHome . "/3RDBIN/block_legalize";
+unlink($out);
+my $log = "$in.log";
+my $limit = $ENV{ELECTRON_MACRO_LEGALIZE_SECONDS} // 120;
+system("python3 $tool $in $out --max_seconds $limit > $log 2>&1");
+my $msg = "";
+if ( open(my $lf, "<", $log) ) { local $/; $msg = <$lf>; close($lf); }
+$msg = ( $msg =~ m/^(block_legalize: \d+ block.*)$/m ) ? $1 : $msg;
+unless ( -s $out && $msg =~ m/^block_legalize: \d+ block/ ) { chomp($msg); return { macros => scalar(@m), error => "block_legalize failed: $msg" }; }
+my ($moved, $dsum, $dmax) = (0, 0, 0);
+open($fh, "<", $out) or return { macros => scalar(@m), error => "cannot read $out: $!" };
+while ( my $l = <$fh> ) {
+  chomp($l);
+  my ($k, $inst, $x, $y) = split(/\t/, $l);
+  next unless ( defined $y && $k eq "BLOCK" && exists $bb{$inst} );
+  my ($x0, $y0, $x1, $y1) = @{$bb{$inst}};
+  my ($w, $h) = ( $x1 - $x0, $y1 - $y0 );
+  #<!-- the macro inside its slot, the spare split either side, on the grid -->
+  my $ox = ( $siteUm > 0 ) ? int( ( $slot{$inst}[0] - $w ) / 2 / $siteUm + 1e-9 ) * $siteUm : 0;
+  my $oy = ( $rowHum > 0 ) ? int( ( $slot{$inst}[1] - $h ) / 2 / $rowHum + 1e-9 ) * $rowHum : 0;
+  my ($nx, $ny) = ( $x + $ox, $y + $oy );
+  next if ( abs($nx - $x0) < $e && abs($ny - $y0) < $e );
+  $PSEUDO_VINST_ALREADY{$module}{$inst}->dbPimDBSetInstRelBbox($nx, $ny, $nx + $w, $ny + $h);
+  my $d = sqrt( ($nx - $x0) ** 2 + ($ny - $y0) ** 2 );
+  $moved++; $dsum += $d; $dmax = $d if ( $d > $dmax );
+}
+close($fh);
+#<!-- what is left, measured on the macros themselves (not the slots) -->
+my $after = 0;
+my %nb = ();
+foreach my $inst ( @m ) { $nb{$inst} = [ &dbfTstgenBboxFromCoords($PSEUDO_VINST_ALREADY{$module}{$inst}->dbPimDBGetInstRelBbox) ]; }
+for my $i ( 0 .. $#m ) {
+  for my $j ( $i + 1 .. $#m ) { $after++ if ( $hit->($nb{$m[$i]}, $nb{$m[$j]}) ); }
+  foreach my $o ( @obs ) { $after++ if ( $hit->($nb{$m[$i]}, $o) ); }
+}
+return { macros => scalar(@m), moved => $moved, before => $before, after => $after, outside => $outside,
+         mean_um => ( $moved ? $dsum / $moved : 0 ), worst_um => $dmax, summary => $msg };
+
+}# sub dbfTstgenHierLegalizeMacros
 
 
 #<!-- --unshare: one module per parent module.
@@ -1804,6 +2037,8 @@ my $whitespace = 0;
 my $sizing = "";
 my $mixedWs = 10;
 my $macroHalo = 15;
+my $legalizeMacros = 1;                               # --no_macro_legalize turns it off
+my $macroSpace = 0;                                   # -macro_space <um>: kept around each legalized macro
 my $metricsFile = "hier_place_all.metrics.jsonl";
 my $sliceBlocks = 0;
 my $legalizeBlocks = 0;
@@ -1890,6 +2125,10 @@ if ( $noOfArguments > 0 && ($_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP'
   print "                                               children are mixed\n";
   print "                       -mixed_whitespace <pct> for -sizing budget, default 10\n";
   print "                       -macro_halo <pct>       for -sizing budget, default 15\n";
+  print "                       --no_macro_legalize     leave a module's hard macros where its block\n";
+  print "                                               pass put them (default: overlapping ones are\n";
+  print "                                               moved apart before its cell pass)\n";
+  print "                       -macro_space <um>       kept around each macro that is moved, default 0\n";
   print "                       --slice_blocks          after each block pass, lay the child\n";
   print "                                               blocks out without overlap by slicing\n";
   print "                                               the box (identical siblings as a grid)\n";
@@ -1991,6 +2230,8 @@ for (my $i = 0; $i < $noOfArguments; $i++) {
   elsif ($_[$i] eq "-sizing")        { $sizing = $_[$i+1]; }
   elsif ($_[$i] eq "-mixed_whitespace") { $mixedWs = $_[$i+1]; }
   elsif ($_[$i] eq "-macro_halo")    { $macroHalo = $_[$i+1]; }
+  elsif ($_[$i] eq "--no_macro_legalize") { $legalizeMacros = 0; }
+  elsif ($_[$i] eq "-macro_space")   { $macroSpace = $_[$i+1]; }
   elsif ($_[$i] eq "-metrics")       { $metricsFile = $_[$i+1]; }
   elsif ($_[$i] eq "--no_metrics")   { $metricsFile = ""; }
   elsif ($_[$i] eq "--slice_blocks") { $sliceBlocks = 1; }
@@ -2367,6 +2608,23 @@ if ( $sizing ne "" && ! $budget ) {
   print "WARN-TST-HR_PL_ALL : 029 : -sizing $sizing is not known; budget is the one there is\n";
 }
 my ($bU, $bPack, $bHalo) = (0, 1 - $mixedWs / 100, $macroHalo / 100);
+%HIER_MACRO_PACK = ();
+$HIER_PACK_ON = $legalizeMacros;
+my %packedShapes = ();      #<!-- modules shaped by their macro packing -->
+{
+  my $rowHum = $GLOBAL->dbGlobalGetRowHeight;
+  my $siteUm = 0;
+  my $tfp = $FLOORPLAN_LOOKUP{"$top/_self_"};
+  if ( defined $tfp && exists $FLOORPLAN_ALREADY{$tfp} ) {
+    my $tdbu = $FLOORPLAN_ALREADY{$tfp}->dbFlplanGetDBUnit;
+    $tdbu = $GLOBAL->dbfGlobalGetDBU unless ( defined $tdbu && $tdbu > 0 );
+    foreach my $tag ( $FLOORPLAN_ALREADY{$tfp}->dbFlplanGetRows ) {
+      my @f = split(/\s+/, $tag);
+      if ( @f >= 8 && $f[7] > 0 ) { $siteUm = $f[7] / $tdbu; last; }
+    }
+  }
+  @HIER_PACK_GRID = ( $siteUm, ( defined $rowHum && $rowHum > 0 ) ? $rowHum : 0 );
+}
 if ( $whitespace > 0 || $budget || $sliceBlocks ) {
   my $tfp = $FLOORPLAN_LOOKUP{"$top/_self_"};
   if ( defined $tfp && exists $FLOORPLAN_ALREADY{$tfp} ) {
@@ -2554,6 +2812,25 @@ my $placeOne = sub {
       my $bh = ( $rowHum > 0 ) ? POSIX::ceil( $side / (2 * $rowHum) - 1e-9 ) * 2 * $rowHum : $side;
       #<!-- --keep_shapes: an already placed child keeps the box it was placed in -->
       ($bw, $bh) = @{$sliceShape{$ref}} if ( $keepShapes && exists $sliceShape{$ref} );
+      #<!-- a child that is mostly hard macros: the shape its macros pack in,
+      #     not a square.  At least as wide as its packed rows, as tall as its
+      #     area then needs (never less than the rows), within 1:3; and FIXED,
+      #     so slicing and --legalize_blocks place it as it is and its macro
+      #     legalization has the room the packing found.  A square of the
+      #     right area could still be too narrow for its widest row. -->
+      if ( $budget && $HIER_PACK_ON && ! ( $keepShapes && exists $sliceShape{$ref} ) ) {
+        my ($pw, $ph, $pa) = @{ &dbfTstgenHierMacroPack($ref) };
+        my $A = &dbfTstgenHierBudgetArea($ref, $bU, $bPack, $bHalo, \%wsMemo);
+        if ( $pa > 0 && $A > 0 && $pa >= 0.4 * $A ) {
+          my ($W, $H) = ( $pw, $A / $pw );
+          $H = $ph if ( $H < $ph );
+          if ( $H > 3 * $W ) { $W = sqrt( $A / 3 ); $H = $A / $W; }
+          $bw = ( $siteUm > 0 ) ? POSIX::ceil( $W / $siteUm - 1e-9 ) * $siteUm : $W;
+          $bh = ( $rowHum > 0 ) ? POSIX::ceil( $H / (2 * $rowHum) - 1e-9 ) * 2 * $rowHum : $H;
+          $sliceShape{$ref} = [ $bw, $bh ];
+          $packedShapes{$ref} = 1;
+        }
+      }
       $sumBox += $bw * $bh;
       #<!-- the instance box too, not just the module: the block pass takes a
       #     block's size from its instance box, which edit_module filled in
@@ -2702,6 +2979,19 @@ my $placeOne = sub {
     $mrec{blocks_after_block_pass} = &dbfTstgenHierBlockFit($mod, $w, $h);
     #<!-- held only for the block pass: PLACED again, like any other block -->
     $PSEUDO_VINST_ALREADY{$mod}{$_}->dbPimDBSetInstStatus("PLACED") foreach ( @specHeld );
+    #<!-- a module shaped by its macros: the macros placed by the packing, a
+    #     field along its bottom edge the child blocks are laid out above -->
+    my $macroField = 0;
+    if ( $packedShapes{$mod} && $legalizeMacros && ! @specHeld ) {
+      my $pp = &dbfTstgenHierPackPlaceMacros($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight);
+      if ( exists $pp->{error} ) { print "WARN-TST-HR_PL_ALL : 108 : $mod: macros not placed by their packing: $pp->{error}\n"; }
+      elsif ( $pp->{macros} > 0 ) {
+        $macroField = $pp->{height};
+        $mrec{pack_place} = $pp;
+        printf("INFO-TST-HR_PL_ALL : 107 : %s: %d macro(s) placed in %d packed row(s), a %.1f um field along its bottom edge\n",
+               $mod, $pp->{macros}, $pp->{rows}, $macroField);
+      }
+    }
     if ( $legalizeBlocks && ! @specHeld ) {
       my $sum = &dbfTstgenHierLegalizeBlocks($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
                                              \%sliceShape, \%wsSize, undef, $blockAspect);
@@ -2717,8 +3007,19 @@ my $placeOne = sub {
       }
     }
     if ( $sliceBlocks && ! @specHeld ) {
-      my $sum = &dbfTstgenHierSliceBlocks($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
+      #<!-- above a packed macro field: the box less the field, then moved up by it -->
+      my $sum = &dbfTstgenHierSliceBlocks($mod, $w, $h - $macroField, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
                                           \%sliceShape, \%wsSize);
+      if ( $macroField > 0 && $sum->{blocks} > 0 ) {
+        foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$mod}} ) {
+          next if ( $inst eq "PIN" );
+          my $ref = $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstCellref;
+          next unless ( defined $ref && ( exists $PSEUDO_MODULE_ALREADY{$ref} || exists $MODULE_ALREADY{$ref} ) );
+          my @bb = &dbfTstgenBboxFromCoords($PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstRelBbox);
+          next unless ( @bb >= 4 && defined $bb[3] );
+          $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBSetInstRelBbox($bb[0], $bb[1] + $macroField, $bb[2], $bb[3] + $macroField);
+        }
+      }
       if ( $sum->{blocks} > 0 ) {
         $mrec{slice} = $sum;
         $mrec{blocks_after_slice} = &dbfTstgenHierBlockFit($mod, $w, $h);
@@ -2728,6 +3029,20 @@ my $placeOne = sub {
                $sum->{worst_aspect},
                $sum->{hard_misses} ? ", $sum->{hard_misses} fixed shape(s) did not fit" : "",
                $sum->{too_small} ? ", $sum->{too_small} slice(s) too small, block given one row pair" : "");
+      }
+    }
+    #<!-- the module's hard macros, which neither of the above moves: legal
+    #     before the cell pass places its cells around them (dbfTstgenHierLegalizeMacros) -->
+    if ( $legalizeMacros ) {
+      my $sum = &dbfTstgenHierLegalizeMacros($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight, $macroSpace);
+      if ( exists $sum->{error} ) {
+        print "WARN-TST-HR_PL_ALL : 103 : macros of $mod not legalized: $sum->{error}\n";
+      }
+      elsif ( $sum->{macros} > 0 && $sum->{moved} > 0 ) {
+        $mrec{legalize_macros} = { map { $_ => $sum->{$_} } qw(macros moved before after mean_um worst_um) };
+        printf("INFO-TST-HR_PL_ALL : 104 : %d of %d macro(s) of %s moved to remove %d overlap(s): %d left, mean %.1f um, worst %.1f um\n",
+               $sum->{moved}, $sum->{macros}, $mod, $sum->{before}, $sum->{after}, $sum->{mean_um}, $sum->{worst_um});
+        print "WARN-TST-HR_PL_ALL : 105 : $mod: $sum->{after} macro overlap(s) remain -- no room in the box ($sum->{summary})\n" if ( $sum->{after} > 0 );
       }
     }
     $mrec{seq_left_to_cell_pass} = ( grep { $_ eq "--block_anchors" } @placeArgs ) ? 1 : 0;
@@ -2891,6 +3206,7 @@ if ( defined $metricsFh ) {
   close($metricsFh);
   print "INFO-TST-HR_PL_ALL : 034 : $metricsCnt module record(s) appended to $metricsFile, run $runId\n";
 }
+print "INFO-TST-HR_PL_ALL : 106 : ".scalar(keys %packedShapes)." module(s) shaped by how their hard macros pack: ".join(" ", (sort keys %packedShapes)[0..( keys %packedShapes > 8 ? 7 : $#{[keys %packedShapes]} )])."\n" if ( %packedShapes );
 print "INFO-TST-HR_PL_ALL : 016 : $doneCnt module(s) placed";
 print ", $keptCnt kept as found" if ( $keptCnt > 0 );
 print ", $failCnt skipped" if ( $failCnt > 0 );
