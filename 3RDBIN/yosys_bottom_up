@@ -661,6 +661,54 @@ def _strip_src(path):
     return h.hexdigest()
 
 
+# A parent reads a child with read_verilog -lib, which keeps the interface --
+# but still PARSES the whole netlist to find it: one top read a 726 MB child
+# for 258 of its 272 seconds, and a parent with one cell spent 84 of 88.  So
+# beside each netlist goes <module>.ports, the module line and its port
+# declarations and nothing else, and parents read that.  Not ".v": the join
+# takes every .v in the directory.  yosys writes declarations before the first
+# cell, so the scan stops there.
+_DECL = re.compile(r"^\s*(input|output|inout)\b")
+_BODY = re.compile(r"^\s*(assign\b|[\\\w$][^\s(]*\s+[\\\w$][^\s(]*\s*\(|[\\\w$][^\s(]*\s*#\s*\()")
+
+
+def ports_of(netlist):
+    return netlist[:-2] + ".ports" if netlist.endswith(".v") else netlist + ".ports"
+
+
+def write_ports(netlist):
+    head, decls, inhead = [], [], False
+    with open(netlist, errors="replace") as fh:
+        for line in fh:
+            if not head and re.match(r"^\s*module\b", line):
+                inhead = True
+            if inhead:
+                head.append(line.rstrip("\n"))
+                if ";" in line:
+                    inhead = False
+                continue
+            if not head:
+                continue
+            if re.match(r"^\s*endmodule\b", line) or _BODY.match(line):
+                break
+            if _DECL.match(line):
+                decls.append(line.rstrip("\n"))
+    if not head:
+        return None
+    dest = ports_of(netlist)
+    with open(dest + ".tmp", "w") as fh:
+        fh.write("// ports of " + os.path.basename(netlist) + " for read_verilog -lib (yosys_bottom_up)\n")
+        fh.write("\n".join(head + decls + ["endmodule", ""]))
+    os.replace(dest + ".tmp", dest)
+    return dest
+
+
+def child_read(netlist):
+    """what a parent reads for a child: its .ports when written, else the netlist"""
+    pf = ports_of(netlist)
+    return pf if os.path.exists(pf) else netlist
+
+
 def job_key(name, src, absorb, children, abc, stubs, args, mode=""):
     h = hashlib.sha1()
     for f in [src] + re.findall(r"^read_rtlil (\S+)$", absorb, re.M):
@@ -672,7 +720,7 @@ def job_key(name, src, absorb, children, abc, stubs, args, mode=""):
     for f in (args.latchmap, args.aldffmap, stubs, args.famap if "fa" in mode.split("+") else None):
         if f and os.path.exists(f):
             h.update(open(f, "rb").read())
-    kids = sorted(os.path.basename(p)[:-2] for p in re.findall(r"^read_verilog -lib (\S+)$", children, re.M))
+    kids = sorted(re.sub(r"\.(ports|v)$", "", os.path.basename(p)) for p in re.findall(r"^read_verilog -lib (\S+)$", children, re.M))
     h.update(("|".join([name, args.liberty, args.adder or "", str(args.booth), str(args.name_registers),
                         args.clockgate or "", str(args.clockgate_min)] +
                        # the methods only when there are some: the base mode is
@@ -698,6 +746,7 @@ def run_one(job):
             shutil.copyfile(old + ".log", log)
             with open(os.path.join(args.out, name + ".key"), "w") as fh:
                 fh.write(key + "\n")
+            write_ports(dest)
             tail = open(log, errors="replace").read().split("Printing statistics.")[-1]
             m = _CELLS.search(tail)
             return {"name": name, "copies": copies, "cells": int(m.group(1)) if m else 0, "rc": 0,
@@ -779,6 +828,7 @@ def run_one(job):
     if rc == 0:
         with open(os.path.join(args.out, name + ".key"), "w") as fh:
             fh.write(key + "\n")
+        write_ports(dest)
     return {"name": name, "copies": copies, "cells": cells, "rc": rc,
             "err": err, "secs": time.time() - t, "log": log, "dest": dest,
             "fallback": fallback, "retried": retried, "reused": False}
@@ -873,6 +923,8 @@ def main():
     ap.add_argument("--reuse", metavar="DIR",
                     help="an earlier run's --out: a module whose inputs and settings are "
                          "unchanged takes its netlist from there instead of being synthesised")
+    ap.add_argument("--verify-yosys", action="store_true",
+                    help="with --verify: the old check, every netlist read into one yosys")
     ap.add_argument("--verify", action="store_true",
                     help="reload every netlist afterwards and let yosys walk "
                          "the hierarchy for the real cell count")
@@ -1046,7 +1098,7 @@ def main():
                 kids = set(design[n][3])
             paths = done if kids is None else \
                 [done_by_name[k] for k in sorted(kids) if k in done_by_name]
-            children = "\n".join(f"read_verilog -lib {p}" for p in paths)
+            children = "\n".join(f"read_verilog -lib {child_read(p)}" for p in paths)
             abc, mode, own = module_abc(n)
             if own:
                 per_module.append(f"{n} ({mode}{', -D ' + abc.split('-D ')[1].strip() if '-D ' in abc else ''})")
@@ -1110,7 +1162,223 @@ def main():
     return 0
 
 
+_INST = re.compile(r"^\s*([\\\w$][^\s(]*)\s+(#\s*\(|[\\\w$][^\s(]*\s*\()")
+_PIN = re.compile(r"\.([\\\w$][^\s(]*)\s*\(")
+
+
+def _decl_names(rest):
+    """the names a declaration's text declares: an escaped name taken whole to
+    its whitespace (\\a[0].b keeps its brackets), widths dropped from the rest"""
+    esc = re.findall(r"\\\S+", rest)
+    plain = re.sub(r"\[[^\]]*\]", " ", re.sub(r"\\\S+", " ", rest))
+    return esc + [n for n in re.findall(r"[A-Za-z_$][\w$]*", plain)
+                  if n not in ("wire", "reg", "logic", "signed", "unsigned", "input", "output", "inout")]
+
+
+def scan_netlist(path):
+    """One written netlist, read once: (module, its ports, does it drive an
+    output, {cell type: count}, {cell type: pins used}).  Line by line: a
+    netlist can be most of a gigabyte."""
+    import collections
+    mod, ports, has_out = None, set(), False
+    cnt = collections.Counter()
+    pins = collections.defaultdict(set)
+    cur, in_params = None, False
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            if mod is None:
+                m = re.match(r"^\s*module\s+(\S+?)\s*\(", line)
+                if m:
+                    mod = m.group(1)
+                continue
+            d = _DECL.match(line)
+            if d:
+                ports.update(_decl_names(line.split(d.group(1), 1)[1]))
+                if d.group(1) == "output":
+                    has_out = True
+                continue
+            if cur is None:
+                m = _INST.match(line)
+                if m and m.group(1) not in ("module", "input", "output", "inout", "wire", "reg", "assign", "endmodule"):
+                    cur = m.group(1)
+                    cnt[cur] += 1
+                    if m.group(2).startswith("#"):           # cell #( .W(4) ) inst ( ...: parameters first
+                        in_params = True
+                        continue
+                    pins[cur].update(_PIN.findall(line.split("(", 1)[1]))
+                    if re.search(r"\)\s*;\s*$", line):
+                        cur = None
+                    continue
+            elif in_params:
+                m = re.match(r"^\s*\)\s*[\\\w$][^\s(]*\s*\((.*)$", line)
+                if m:                                         # ") inst (" ends them
+                    in_params = False
+                    pins[cur].update(_PIN.findall(m.group(1)))
+                    if re.search(r"\)\s*;\s*$", line):
+                        cur = None
+                continue
+            else:
+                pins[cur].update(_PIN.findall(line))
+                if re.search(r"\)\s*;\s*$", line):
+                    cur = None
+    return mod, ports, has_out, dict(cnt), {k: v for k, v in pins.items()}
+
+
+def _balanced(txt, i):
+    """index just past the parenthesis group that opens at txt[i]"""
+    depth = 0
+    while i < len(txt):
+        c = txt[i]
+        if c == "\\":                                  # an escaped name runs to whitespace
+            while i < len(txt) and not txt[i].isspace():
+                i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(txt)
+
+
+def _split_top(txt):
+    """txt split at the commas outside any (), [] or {}"""
+    out, depth, cur = [], 0, []
+    for c in txt:
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        if c == "," and depth == 0:
+            out.append("".join(cur)); cur = []
+        else:
+            cur.append(c)
+    out.append("".join(cur))
+    return out
+
+
+def stub_ports(stub_file):
+    """{cell: set of port names} from the stub file: each module's port list,
+    a plain list of names (lef_blackbox's) or ANSI declarations after an
+    optional #( parameters ) -- the last name of each comma-separated item"""
+    out = {}
+    txt = re.sub(r"//[^\n]*|/\*.*?\*/|\(\*.*?\*\)", " ", open(stub_file, errors="replace").read(), flags=re.S)
+    for m in re.finditer(r"\bmodule\s+([\\\w$][^\s(#;]*)\s*", txt):
+        i = m.end()
+        if txt.startswith("#", i):
+            j = txt.index("(", i)
+            i = _balanced(txt, j)
+            while i < len(txt) and txt[i].isspace():
+                i += 1
+        ports = set()
+        if i < len(txt) and txt[i] == "(":
+            k = _balanced(txt, i)
+            for item in _split_top(txt[i + 1:k - 1]):
+                names = _decl_names(item)
+                if names:
+                    ports.add(names[-1])
+        out[m.group(1)] = ports
+    return out
+
+
 def verify(args, netlists, top):
+    """Prove the written netlists compose, count what they are -- every
+    netlist read once, in parallel, nothing held whole.
+
+    What the one-process yosys check proved, checked here directly: every
+    instance's type is one of these netlists or a library cell, and every pin
+    it connects is a port of that type (hierarchy -check); every netlist is
+    reached from the top; and the leaf-cell totals, over the hierarchy,
+    memoised.  That check read every full netlist into one yosys and took
+    880 s on a 12M-cell design for a job the docstring expected to take 90.
+    --verify-yosys runs it instead.
+    """
+    if getattr(args, "verify_yosys", False):
+        return verify_yosys(args, netlists, top)
+    import collections
+    t = time.time()
+    with cf.ProcessPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        scans = list(ex.map(scan_netlist, netlists))
+    info = {}
+    file_of = {}
+    for path, sc in zip(netlists, scans):
+        if sc[0] is None:
+            print(f"yosys_bottom_up: VERIFY FAILED -- no module in {path}")
+            return 1
+        info[sc[0]] = sc
+        file_of[sc[0]] = path
+    lib = stub_ports(args.blackbox)
+    errs = []
+    for m, (_, _, _, cnt, pins) in info.items():
+        for c in cnt:
+            known = info[c][1] if c in info else lib.get(c)
+            if known is None:
+                errs.append(f"{m} instantiates {c}, which is neither a netlist here nor a library cell")
+                continue
+            bad = sorted(p for p in pins.get(c, ()) if p not in known)
+            if bad:
+                errs.append(f"{m}: {c} has no port(s) {' '.join(bad[:6])}")
+    log = os.path.join(args.out, "verify.log")
+    with open(log, "w") as fh:
+        fh.write("\n".join(errs) + ("\n" if errs else ""))
+    if errs:
+        print(f"yosys_bottom_up: VERIFY FAILED -- {len(errs)} problem(s), e.g. {errs[0]}")
+        print(f"yosys_bottom_up: see {log}")
+        return 1
+    if top not in info:
+        print(f"yosys_bottom_up: VERIFY FAILED -- no netlist for the top {top}")
+        return 1
+    seen, stack = set(), [top]
+    while stack:
+        m = stack.pop()
+        if m in seen:
+            continue
+        seen.add(m)
+        stack.extend(c for c in info[m][3] if c in info)
+    unused = sorted(m for m in info if m not in seen)
+    # a module with no output port is dropped by its parent's clean -purge, as
+    # it should be; its netlist is renamed out of the way of the join
+    dead = [m for m in unused if not info[m][2]]
+    for m in dead:
+        os.replace(file_of[m], file_of[m] + ".dropped")
+    if dead:
+        print(f"yosys_bottom_up: {len(dead)} netlist(s) with no output port, dropped by "
+              f"their parents and left out: {' '.join(dead[:12])}"
+              f"{' ...' if len(dead) > 12 else ''}")
+    unused = [m for m in unused if m not in dead]
+    if unused:
+        print(f"yosys_bottom_up: VERIFY FAILED -- {len(unused)} netlist(s) not "
+              f"reached from {top}: {' '.join(unused[:12])}"
+              f"{' ...' if len(unused) > 12 else ''}")
+        return 1
+    memo = {}
+    def leaves(m):
+        if m in memo:
+            return memo[m]
+        out = collections.Counter()
+        for c, n in info[m][3].items():
+            if c in info:
+                for k, v in leaves(c).items():
+                    out[k] += n * v
+            else:
+                out[c] += n
+        memo[m] = out
+        return out
+    cells = leaves(top)
+    total = sum(cells.values())
+    print(f"\nyosys_bottom_up: verified in {time.time() - t:.1f}s -- "
+          f"{top} is {total:,} standard cell(s) of {len(cells)} type(s)")
+    seq = {k: v for k, v in cells.items() if k in sequential_cells(args.liberty)}
+    if seq:
+        top4 = sorted(seq.items(), key=lambda kv: -kv[1])[:4]
+        named = ", ".join("{:,} {}".format(v, k.split("_N_")[0]) for k, v in top4)
+        print(f"yosys_bottom_up: {sum(seq.values()):,} sequential ({named})")
+    return 0
+
+
+def verify_yosys(args, netlists, top):
     """Read every netlist back and let yosys count the hierarchy.
 
     Worth the ninety seconds: the per-level totals above are arithmetic over
