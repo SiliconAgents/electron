@@ -441,6 +441,35 @@ nangate_dead_logic:
 	cd workarea/dl_hier && yosys -q -p "read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -noautowire htop.hier.v; hierarchy -check -top htop" > yosys.log 2>&1 || { echo "nangate_dead_logic hier: write_verilog --hier output does not parse, see workarea/dl_hier/yosys.log"; exit 1; }
 	@echo "nangate_dead_logic: all expected results"
 
+# Black boxes in a gate netlist: cells instantiated, never defined, with no
+# library cell -- an encrypted IP's stub, a PHY frame.  rtls/blackbox has two
+# parameterised ones ("cell #( .W(4) ) inst (...)", one with an escaped name)
+# and one fed by a concatenation, plus 8 gates that drive nothing but their
+# pins.  The reader took "#" for the instance name of every parameterised
+# instance, so they overwrote each other; a black box's bus pins reached the
+# flat database as a name no bit net matched; and --hier wrote each box as
+# "module X () ;".  On one design that swept 755k cells feeding 416 boxes as
+# dead.  Checked: all 3 boxes are cells, nothing is dead, both writers put the
+# parameters back and the bus pins out whole, no box is written as a module,
+# the --hier netlist reads back to the same 11 instances, and yosys parses
+# both netlists against the boxes' stubs.
+BB_YOSYS = read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -sv ../../rtls/blackbox/bbox_stubs.v
+nangate_blackbox:
+	mkdir -p workarea/bb
+	cd workarea/bb && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../blackbox/flat.tcl > run.log 2>&1
+	cd workarea/bb && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../blackbox/readback.tcl > readback.log 2>&1
+	grep -q "Instance count : 11" workarea/bb/run.log || { echo "nangate_blackbox: expected 11 instances (8 gates + 3 black boxes)"; exit 1; }
+	grep -q "3 cell(s) with no library data" workarea/bb/run.log || { echo "nangate_blackbox: expected all 3 black boxes in the flat database"; exit 1; }
+	grep -q "dead: 0 of 8 logic cells" workarea/bb/run.log || { echo "nangate_blackbox: logic feeding the black boxes called dead"; exit 1; }
+	grep -q "Instance count : 11" workarea/bb/readback.log || { echo "nangate_blackbox: bb_top.hier.v does not read back to 11 instances"; exit 1; }
+	grep -q "dead: 0 of 8 logic cells" workarea/bb/readback.log || { echo "nangate_blackbox: read back, logic feeding the black boxes called dead"; exit 1; }
+	for f in flat hier; do grep -q "bb_w #(.W(32'd4), .MODE(32'd2)) .g.1..u1" workarea/bb/bb_top.$$f.v || { echo "nangate_blackbox: $$f netlist lost a parameter list"; exit 1; }; done
+	! grep -qE "^module bb_[wc]\b" workarea/bb/bb_top.hier.v || { echo "nangate_blackbox: a black box written as a module"; exit 1; }
+	grep -q ".d({.d0.3. , .d0.2. , .d0.1. , .d0.0. })" workarea/bb/bb_top.flat.v || { echo "nangate_blackbox: a black box's bus pin not written whole"; exit 1; }
+	cd workarea/bb && yosys -q -p "$(BB_YOSYS); read_verilog bb_top.flat.v; hierarchy -check -top bb_top" > yosys_flat.log 2>&1 || { echo "nangate_blackbox: --flat output does not parse, see workarea/bb/yosys_flat.log"; exit 1; }
+	cd workarea/bb && yosys -q -p "$(BB_YOSYS); read_verilog -noautowire bb_top.hier.v; hierarchy -check -top bb_top" > yosys_hier.log 2>&1 || { echo "nangate_blackbox: --hier output does not parse, see workarea/bb/yosys_hier.log"; exit 1; }
+	@echo "nangate_blackbox: all expected results"
+
 # Escaped names, end to end.  Synthesis writes every net a flatten builds from
 # a generate scope or an absorbed child as an escaped name, "\\g_lane[3].u.n ";
 # no other test has one, and three commands mishandled them before it existed.
@@ -573,7 +602,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

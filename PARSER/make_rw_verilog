@@ -612,15 +612,29 @@ if ( $flat == 1 ) {
   print WRITE "\n\n";
   foreach my $instance ( sort keys %COMP_ALREADY ) {
     my $cellref = $CADB{$instance}->dbCadbGetCellref;
-    print WRITE "$cellref " . $name->($instance) . "\( ";
+    my $params = exists $VERILOG_FLAT_INST_PARAMS{$instance} ? "$VERILOG_FLAT_INST_PARAMS{$instance} " : "";
+    print WRITE "$cellref $params" . $name->($instance) . "\( ";
     my @temp = ();
     my $class;
     if(exists $MODULE_ALREADY{$cellref}){
       $class = $MODULE_ALREADY{$cellref}->dbVNOMGetClass;
     }
     if($class == 11){
+      #<!-- a black box's bus pins were connected bit by bit (pin[k]); a named
+      #     connection takes the whole port, so each bus goes out as one
+      #     concatenation, MSB first, as for a macro below -->
+      my %bus = ();
       foreach my $pinName ( sort keys %{$COMP_ALREADY{$instance}} ){
+        if ( $pinName =~ /^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]$/ ) { $bus{$1}{$2} = $COMP_ALREADY{$instance}{$pinName}; next; }
         push(@temp, "\.$pinName\(" . $name->($COMP_ALREADY{$instance}{$pinName}) . "\)");
+      }
+      foreach my $base ( sort keys %bus ) {
+        my @bits = sort { $b <=> $a } keys %{$bus{$base}};
+        my @nets = ();
+        for ( my $k = $bits[0] ; $k >= 0 ; $k-- ) {
+          push(@nets, $name->( exists $bus{$base}{$k} ? $bus{$base}{$k} : "$instance/$base\[$k\]_unconnected" ));
+        }
+        push(@temp, "\.$base\(\{" . join(", ", @nets) . "\}\)");
       }
     }else {
       #<!-- A macro's bus pins are separate pins in the library, AB[0] AB[1]
@@ -670,6 +684,12 @@ elsif ( $hier == 1 ) {
 @temp_module_list = sort { $TEMP_MODULE_ALREADY{$a} <=> $TEMP_MODULE_ALREADY{$b} } keys %TEMP_MODULE_ALREADY;
 #------------------------------------------------ hier : begin : writing from the VERILOG database  ---------------------------------------------------------------------#
 foreach $moduleName (@temp_module_list) {
+    #<!-- a black box (class 11: instantiated, never defined, no library
+    #     cell) has no ports electron knows of; written out it became
+    #     "module X () ;", which any reader takes as a real, empty module and
+    #     dissolves, and a tool with the real one sees a conflicting definition.
+    #     It stays what it was in the input: a name the netlist instantiates. -->
+    next if ( $MODULE_ALREADY{$moduleName}->dbVNOMGetClass == 11 );
     my @conns = $MODULE_ALREADY{$moduleName}->dbVNOMGetConn;
     #my @conns = @{$MODULE_ALREADY{$moduleName}->{conn}};
     if($no_write_empty_module == 1){ 
@@ -1108,6 +1128,10 @@ foreach my $inst (sort keys %assignList){
          $cellName_and_instName =~ s/^\s+//;
          $cellName_and_instName =~ s/\s+$//;
          my $instName = ( split(/\s+/, $cellName_and_instName ))[1];
+         if ( exists $VERILOG_INST_PARAMS{$moduleName}{$instName} ) {   # the parameter list the reader lifted off
+           my $p = $VERILOG_INST_PARAMS{$moduleName}{$instName};
+           $i =~ s/^(\s*\S+)\s+/$1 $p /;
+         }
          if(!exists $assignList{$instName}){
          if (( $MODULE_ALREADY{$moduleName}->dbVNOMHasHierInst($instName) ) 
             || ( $MODULE_ALREADY{$moduleName}->dbVNOMHasLeafInst($instName) )) {
@@ -1283,6 +1307,7 @@ if($line =~ /\bmodule\b/){$module_line = $line; $module_line =~ s/^\s*//; $modul
                          ($moduleName) = (split(/\s+/,$module_line))[1];
                          $moduleName =~ s/\;//;
                          print "DBG-PAR-VERI : 002 : reading module : $moduleName \n" if ($DEBUG == 101);
+                         delete $VERILOG_INST_PARAMS{$moduleName};       # an earlier read's, not this one's
                          $no_of_added_inst = 0 ;
                          if ( exists $MODULE_ALREADY{$moduleName} ) {
                            my $class = $MODULE_ALREADY{$moduleName}->dbVNOMGetClass; 
@@ -1494,8 +1519,18 @@ if($line =~ /^$/){
 		} else {
 $line =~ s/^\s*//;
 
+#<!-- An instance with a parameter list, "cell #( .W(32'd8) ) u0 ( ... )":
+#     taking the second word as the instance name read "#" for every one of
+#     them, so all the parameterised instances of a module overwrote each
+#     other -- 416 black boxes of one design collapsed to the last one read,
+#     and the logic feeding the other 415 was swept away as dead.  The list
+#     is lifted off the line, so everything that splits a conn line on
+#     whitespace sees "cell inst ( ... )", and kept in %VERILOG_INST_PARAMS
+#     for the writers to put back. -->
+my $instParams = &verilog_lift_inst_params(\$line);
 $line =~ s/\(/ \(/;
 ($cellref, $instance) = (split(/\s+/, $line))[0,1];
+if ( $instParams ne "" ) { $VERILOG_INST_PARAMS{$moduleName}{$instance} = $instParams; }
            $MODULE_ALREADY{$moduleName}->dbVNOMAddConn($line);
 
 #print "$cellref $instance \n" if ($DEBUG == 101);
@@ -2163,5 +2198,30 @@ sub dbfVerilogNetToken {
   }
   return "$net ";
 }#sub dbfVerilogNetToken
+
+#-----------------------------------------------------------------------------#
+# An instance statement's parameter list, "cell #( .W(32'd8), .D(1) ) u0 (",
+# taken out of the line (passed by reference) and returned with its "#( )";
+# "" when the cell has none.  Parentheses nest inside the list, and an
+# escaped identifier (\a(b) ) is skipped whole, so neither ends it early.
+#-----------------------------------------------------------------------------#
+sub verilog_lift_inst_params {
+  my ($ref) = @_;
+  return "" unless ( $$ref =~ /^\s*\S+\s*#\s*\(/ );
+  my $start = index($$ref, '#');
+  my $j = index($$ref, '(', $start);
+  my $n = length($$ref);
+  my $depth = 0;
+  for ( ; $j < $n ; $j++ ) {
+    my $c = substr($$ref, $j, 1);
+    if ( $c eq '\\' ) { $j++ while ( $j < $n && substr($$ref, $j, 1) !~ /\s/ ); next; }
+    if ( $c eq '(' ) { $depth++; }
+    elsif ( $c eq ')' ) { $depth--; last if ( $depth == 0 ); }
+  }
+  return "" if ( $depth != 0 );                        # unbalanced: leave the line alone
+  my $params = substr($$ref, $start, $j - $start + 1);
+  substr($$ref, $start, $j - $start + 1) = " ";
+  return $params;
+}#sub verilog_lift_inst_params
 
 1;

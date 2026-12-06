@@ -586,7 +586,8 @@ print "DBG-PAR-ELA : 012 : Add outside port conn of $inst\n" if($DEBUG == 300);
 
                                                 $CADB{$inst}=CompAttDB::new();
                                                 $CADB{$inst}->dbCadbSetCellref($cell);
-@nets = split(/\s*\)\s*\,\s*/, $connLine);
+                                                &elaborate_blackbox_params($TOP_MODULE,$inst,$inst);
+@nets = &elaborate_conn_list($connLine);
 $noOfPins = @nets;
 #-------------------------------------------------------------------------------------------------------#
 # if the leaf-pin to net connection contains a curly brace, i am expecting a bussed connection #
@@ -597,6 +598,12 @@ print "DBG-PAR-ELA : 046 : leaf connection  : $connLine\n" if($DEBUG == 300);
                $nets[$i] =~ s/\s*\)\s*//;
                my ($pin,$net)=(split(/\s*\|\s*/, $nets[$i]))[0,1];
                $pin =~ s/\.//;
+               # a bus or a concatenation: one pin bit per net bit (elaborate_blackbox_pin_bits)
+               my @bbBits = &elaborate_blackbox_pin_bits($pin,$net,$TOP_MODULE);
+               if ( @bbBits > 1 ) {
+                 foreach my $pair ( @bbBits ) { $COMP_ALREADY{$inst}{$$pair[0]} = $$pair[1]; }
+                 next;
+               }
                $netName = $net;
                if ( $net =~ /\{/ ) { 
                     print "DBG-PAR-ELA : 047 :\t$pin \=\> $net\n" if($DEBUG == 300); 
@@ -1285,11 +1292,13 @@ if ( $MODULE_ALREADY{$cellName}->dbVNOMHasHierInst($inst) ) {
      $instName = $hierPath."/".$inst;
      $CADB{$instName}=CompAttDB::new();
      $CADB{$instName}->dbCadbSetCellref($cell);
+     &elaborate_blackbox_params($cellName,$inst,$instName);
      if($CURRENT_MODULE_FLAT_START_POINT ne "") {
        &start_creating_leaf_instance_in_CURRENT_MODULE_FLAT_START_POINT;
      }
-     #@nets = split(/\s*\)\s*\,\s*/, $connLine);
-     @nets = split(/\s*\,\s*/, $connLine);
+     #<!-- was split on every comma, which cut a concatenation {a, b} into
+     #     pieces and left the black box's bus pins unconnected -->
+     @nets = &elaborate_conn_list($connLine);
      my $noOfPins = @nets;
 #-------------------------------------------------------------------------------------------------------#
 # if the leaf-pin to net connection contains a curly brace, i am expecting a bussed connection #
@@ -1300,6 +1309,18 @@ if ( $MODULE_ALREADY{$cellName}->dbVNOMHasHierInst($inst) ) {
                  $nets[$i] =~ s/\s*\)\s*$//;
                  my ($pin,$net)=(split(/\s*\|\s*/, $nets[$i]))[0,1];
                  $pin =~ s/\.//;
+                 # a bus or a concatenation: one pin bit per net bit (elaborate_blackbox_pin_bits)
+                 my @bbBits = &elaborate_blackbox_pin_bits($pin,$net,$cellName);
+                 if ( @bbBits > 1 ) {
+                   foreach my $pair ( @bbBits ) {
+                     my ($pinBit,$netBit) = @$pair;
+                     $COMP_ALREADY{$instName}{$pinBit} = &elaborate_resolve_hier_net($netBit,$hierPath,$hierInstName_hash_key);
+                     if ( $CURRENT_MODULE_FLAT_START_POINT ne "" ) {
+                       &add_expr_to_port_net_connection($pinBit,$netBit,$hierInstName);
+                     }
+                   }
+                   next;
+                 }
                  $netName = $net;
                  if ( $net =~ /\{/ ) { 
                    print "DBG-PAR-ELA : 039 :\t$pin \=\> $net\n" if($DEBUG == 300); 
@@ -2165,5 +2186,71 @@ sub elaborate_hier_port_bits {
   }
   return @pairs;
 }#sub elaborate_hier_port_bits
+
+#-----------------------------------------------------------------------------#
+# A conn line as elaborate holds it, "cell inst ), .a(x), .b({p, q[3:0]})",
+# as ( "cell inst", ".a(x)", ".b({p, q[3:0]})" ): the named connections with
+# their parentheses balanced, an escaped identifier (\u.x[0] ) taken whole.
+# Splitting on commas cut a concatenation into pieces.
+#-----------------------------------------------------------------------------#
+sub elaborate_conn_list {
+  my ($line) = @_;
+  return ( $line ) unless ( $line =~ /^\s*(\S+)\s+(\\\S+\s|\S+)/ );
+  my $i = $+[0];                                    # before any other match resets @+
+  my $head = "$1 $2"; $head =~ s/\s+$//;
+  my $s = $line; my $n = length($s);
+  my @out = ( $head );
+  while ( $i < $n ) {
+    my $c = substr($s, $i, 1);
+    if ( $c ne '.' ) { $i++; next; }
+    my $lp = index($s, '(', $i);
+    last if ( $lp < 0 );
+    my $pin = substr($s, $i + 1, $lp - $i - 1); $pin =~ s/\s+//g;
+    my $depth = 1; my $j = $lp + 1;
+    while ( $j < $n && $depth > 0 ) {
+      my $d = substr($s, $j, 1);
+      if ( $d eq '\\' ) { $j++ while ( $j < $n && substr($s, $j, 1) !~ /\s/ ); next; }
+      $depth++ if ( $d eq '(' );
+      $depth-- if ( $d eq ')' );
+      $j++;
+    }
+    my $expr = substr($s, $lp + 1, ( $depth == 0 ? $j - 1 : $j ) - $lp - 1);
+    push(@out, ".$pin($expr)");
+    $i = $j;
+  }
+  return @out;
+}#sub elaborate_conn_list
+
+#-----------------------------------------------------------------------------#
+# A black box (class 11: instantiated, never defined, no library cell) has no
+# declared pins, so a bus pin is whatever the instance connects to it: the
+# expression blasted with array_of_blasted_expr and its bits named pin[n-1]
+# .. pin[0] from the MSB, as verilog connects a port.  Returns [pin bit, net
+# bit] pairs (constants as 1'b0 / 1'b1); one pair, the pin's own name, for a
+# single bit; none for an unconnected pin.  Before this a bus net reached the
+# black box as one name no bit net matched, so the flat database saw the box
+# connected to nothing and the dead sweep took everything that fed it.
+#-----------------------------------------------------------------------------#
+sub elaborate_blackbox_pin_bits {
+  my ($pin,$net,$module) = @_;
+  return () if ( !defined $net || $net =~ /^\s*$/ );
+  my @bits = &array_of_blasted_expr($net,$module);
+  return () if ( @bits == 0 );
+  foreach my $x ( @bits ) { $x =~ s/\s+//g; }
+  return ( [$pin, $bits[0]] ) if ( @bits == 1 );
+  my @pairs = ();
+  for ( my $k = 0 ; $k < @bits ; $k++ ) { push(@pairs, [ $pin."[".( $#bits - $k )."]", $bits[$k] ]); }
+  return @pairs;
+}#sub elaborate_blackbox_pin_bits
+
+#-----------------------------------------------------------------------------#
+# A black-box instance's parameter list, as the reader lifted it off the
+# instance in $module, kept for the flat writer under the flat name.
+#-----------------------------------------------------------------------------#
+sub elaborate_blackbox_params {
+  my ($module,$inst,$flatName) = @_;
+  if ( exists $VERILOG_INST_PARAMS{$module}{$inst} ) { $VERILOG_FLAT_INST_PARAMS{$flatName} = $VERILOG_INST_PARAMS{$module}{$inst}; }
+  else { delete $VERILOG_FLAT_INST_PARAMS{$flatName}; }
+}#sub elaborate_blackbox_params
 
 1;
