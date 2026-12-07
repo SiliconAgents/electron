@@ -337,6 +337,19 @@ unless ( $s->{dbu} == $GLOBAL->dbfGlobalGetDBU ) {
   print "ERR-RD_HR_ST : 004 : $in is in $s->{dbu} DBU, this session in " . $GLOBAL->dbfGlobalGetDBU . "\n";
   return;
 }
+#<!-- a state saved after hier_place_all --unshare names the copies it made,
+#     <module>__us<k>; a session that read the same netlist has not made them,
+#     so every copy read as "missing or changed" and nothing loaded (59 of a
+#     3M-instance tile's modules, the whole placement refused).  --unshare is
+#     deterministic -- top down, the first parent by name keeps the original --
+#     so the same netlist gets the same copies here, and the check below still
+#     compares each one's own cells with what was saved. -->
+my @copies = grep { m/__us\d+$/ && ! exists $MODULE_ALREADY{$_} } keys %{$s->{fpid}};
+if ( @copies ) {
+  %HIER_UNSHARED = ();
+  my $n = &dbfTstgenHierUnshare($top);
+  print "INFO-RD_HR_ST : 010 : $in was saved after --unshare: $n module copie(s) made here as it made them\n";
+}
 #<!-- the same netlist: every module, with as many cells of its own -->
 my @bad = ();
 foreach my $m ( sort keys %{$s->{fpid}} ) {

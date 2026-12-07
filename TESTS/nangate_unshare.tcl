@@ -20,5 +20,6 @@ write_sgraph -output us0.sgraph
 hier_place_all -batch 300 -cells_batch 300 -cells_placer qp --free_flops -args --array,4 -sizing budget --legalize_blocks --unshare
 write_def -output us1.def --overwrite
 write_sgraph -output us1.sgraph
+write_hier_state -output us1.state.gz
 legalize_flat
 exit

@@ -159,7 +159,10 @@ nangate_block_growth: nangate_legalize_blocks
 # unless the timing graphs before and after hold the same connections, the
 # DEFs the same instance names, the copies are placed (20 modules, not 12),
 # laneB's blocks -- 4% overlap when its multiplier arrives in laneA's shape --
-# legalize with none, and the result legalizes with no overlap.
+# legalize with none, and the result legalizes with no overlap.  Then the
+# --unshare placement's saved state read back in a new session
+# (nangate_unshare_state.tcl): the copies made again, every cell back where it
+# was, and one copy re-placed alone with -only.
 US_EXPECT = grep -q "$(1)" workarea/unshare.log || { echo "nangate_unshare: expected \"$(1)\" in workarea/unshare.log"; exit 1; }
 nangate_unshare:
 	mkdir -p workarea
@@ -174,6 +177,12 @@ nangate_unshare:
 	@for f in us0 us1; do awk '/^COMPONENTS/{c=1;next} /^END COMPONENTS/{c=0} c&&/^- /{print $$2}' workarea/$$f.def | sort > workarea/$$f.comps; done
 	@cmp -s workarea/us0.comps workarea/us1.comps || { echo "nangate_unshare: the instance names changed"; exit 1; }
 	@grep -q "__us1" workarea/unshare.log || { echo "nangate_unshare: no copy was placed"; exit 1; }
+	cd workarea ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_unshare_state.tcl > unshare_state.log 2>&1
+	@grep -q "RD_HR_ST : 010 : us1.state.gz was saved after --unshare: 8 module copie(s) made here" workarea/unshare_state.log || { echo "nangate_unshare: read_hier_state did not make the --unshare copies"; exit 1; }
+	@! grep -q "ERR-RD_HR_ST" workarea/unshare_state.log || { echo "nangate_unshare: read_hier_state refused the --unshare state"; exit 1; }
+	@for f in us1 us1_state; do grep -h "PLACED\|FIXED" workarea/$$f.def | sort > workarea/$$f.placed; done
+	@cmp -s workarea/us1.placed workarea/us1_state.placed || { echo "nangate_unshare: read_hier_state did not give back the --unshare placement"; exit 1; }
+	@grep -q "HR_PL_ALL : 051 : -only vedic_8x8__us1: 1 instance(s)" workarea/unshare_state.log || { echo "nangate_unshare: a copy could not be re-placed alone after read_hier_state"; exit 1; }
 	@echo "nangate_unshare: all expected results"
 
 # nangate_jobs: hier_place_all -jobs 4 against the same walk one module at a
