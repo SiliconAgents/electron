@@ -306,7 +306,33 @@ nangate_fixed_fp:
 	@grep "vedic_16x16 laid out toward its block targets" workarea/fixed_fp.log | grep -o "[0-9.]*% of block area" | awk '{if ($$1 + 0 > 1.0) {print "nangate_fixed_fp: the top level blocks overlap by " $$1 " of their area, more than 1%"; exit 1}}'
 	python3 check_fixed_fp.py fixed_fp/fixed_fp.nodes workarea/ff.def 98 47 110 63 --held_only
 	python3 check_fixed_fp.py fixed_fp/fixed_fp.nodes workarea/ff.legal.def 98 47 110 63
+	@! grep "invalid option" workarea/fixed_fp.log || { echo "nangate_fixed_fp: an -args value (--array,4 or the top's --keepout) was reported as an invalid option"; exit 1; }
 	@echo "nangate_fixed_fp: all expected results"
+
+# nangate_hp_args: -args with a value that starts with a dash.  hier_place and
+# hier_place_cells read each option's value without stepping past it, so the
+# value was parsed again as an option: hier_place_all's -args --keepout,... for
+# a top with a placement blockage printed "invalid option" (and --array,4 did,
+# once per module), and -args --keep or --write_only switched that on in the
+# command itself instead of passing it to the placer.  The placer here is
+# hp_args/echo_placer, which prints what it was given.  Fails unless nothing is
+# reported invalid, the placer gets the keepout and both switch-like values,
+# and the graph files are deleted as they are when --keep was not given.
+HA_EXPECT = grep -q -- "$(1)" workarea/hp_args.log || { echo "nangate_hp_args: expected \"$(1)\" in workarea/hp_args.log"; exit 1; }
+nangate_hp_args:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	rm -f workarea/vedic_16x16.cells.nodefile workarea/vedic_16x16.cells.txt workarea/vedic_16x16.pseudo.nodefile workarea/vedic_16x16.pseudo.txt
+	cd workarea ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_hp_args.tcl > hp_args.log 2>&1
+	@! grep "invalid option" workarea/hp_args.log || { echo "nangate_hp_args: an -args value was reported as an invalid option"; exit 1; }
+	$(call HA_EXPECT,^echo_placer: vedic_16x16.cells.nodefile .* --save vedic_16x16.cells.placed.nodefile --keepout 98 47 110 63$$)
+	$(call HA_EXPECT,^echo_placer: vedic_16x16.cells.nodefile .* --write_only$$)
+	$(call HA_EXPECT,^echo_placer: vedic_16x16.cells.nodefile .* --keep$$)
+	$(call HA_EXPECT,^echo_placer: vedic_16x16.pseudo.nodefile vedic_16x16.pseudo.txt --kinds INST PORT --write_only --batch 5)
+	$(call HA_EXPECT,^echo_placer: vedic_16x16.pseudo.nodefile vedic_16x16.pseudo.txt --kinds INST PORT --keep --batch 5)
+	@! grep -q "write_only given" workarea/hp_args.log || { echo "nangate_hp_args: -args --write_only stopped the command itself"; exit 1; }
+	@test ! -e workarea/vedic_16x16.cells.nodefile -a ! -e workarea/vedic_16x16.pseudo.txt || { echo "nangate_hp_args: -args --keep kept the graph files"; exit 1; }
+	@echo "nangate_hp_args: all expected results"
 
 # nangate_l_die: a rectilinear die read from a DEF.  nangate_fixed_fp's legalized placement with
 # its DIEAREA rewritten as the outline -- the die less the notch it blocked by hand -- and forty
@@ -648,7 +674,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_hp_args nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

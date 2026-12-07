@@ -1,0 +1,13 @@
+#!/bin/sh
+# A placer that places nothing: it prints the command line it was given and
+# saves its input nodefile unchanged as the --save file, so the electron side
+# reads back a placement and finishes normally.  nangate_hp_args uses it to see
+# exactly what hier_place and hier_place_cells pass on.
+echo "echo_placer: $*"
+in="$1"; save=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--save" ]; then save="$2"; fi
+  shift
+done
+[ -n "$save" ] && cp "$in" "$save"
+exit 0
