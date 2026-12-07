@@ -78,7 +78,7 @@
           "type": "object",
           "required": ["type"],
           "properties": {
-            "type": { "enum": ["control", "flatten", "spec", "port_side", "net_weights", "anchor_grid", "resize_box", "other"] },
+            "type": { "enum": ["control", "flatten", "spec", "port_side", "net_weights", "anchor_grid", "resize_box", "arrange", "other"] },
             "params": { "type": "object", "description": "e.g. {cut: 'V(a H(b c))' with fingerprints for names} or {rows_along: 'y'}" }
           }
         },

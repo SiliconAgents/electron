@@ -7,6 +7,11 @@
   plan_place auto   <plan dir> [--n 3]
   plan_place try    <plan dir> ungroup <parent module> <child module>
   plan_place try    <plan dir> control <module>
+  plan_place try    <plan dir> arrange <module>        (needs -block_targets in --place_args)
+  plan_place try    <plan dir> targets <patch.tsv> <module,module,...>   (a hand-written plan; those placed again)
+  plan_place try    <plan dir> replace <module,module,...>   (placed again, plan unchanged; undone from saved state)
+  plan_place boost  <plan dir> [--rounds 4] [--paths 3000]   (worst paths' detours -> replace tries, repeated)
+  plan_place suggest --blockpairs <tsv> --blocks <place dir> --top <m> [--module m ...]
   plan_place explore <plan dir> [--modules 2] [--target 0.9] [--no_size]
   plan_place apply  --kb <dir> --netlist <v> --top <m> --out <dir> [--growth <file>]
   plan_place status <plan dir>
@@ -69,10 +74,12 @@ import argparse
 import datetime
 import gzip
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -291,6 +298,13 @@ def cmd_start(a):
            f"clock slew {s['clock_slew'] + ' ns' if s['clock_slew'] else '(Photon default)'}")
     s["place_extra"] = a.place_extra
     s["place_args"] = a.place_args or PLACE_ARGS
+    #<!-- arrange rewrites the plan's block targets: work on a copy in the plan
+    #     directory, never the tile's own file, and point every placement at it -->
+    mt = re.search(r"-block_targets\s+(\S+)", s["place_args"])
+    if mt and os.path.isfile(mt.group(1)):
+        s["targets"] = os.path.join(d, "plan.block_targets.tsv")
+        shutil.copy(mt.group(1), s["targets"])
+        s["place_args"] = s["place_args"].replace(mt.group(0), f"-block_targets {s['targets']}")
     pre = []
     if a.pre_ungroup:
         for l in open(a.pre_ungroup):
@@ -335,6 +349,7 @@ def cmd_start(a):
         else:
             log(d, f"--from {src}: no {a.top}.hier_state and no {a.top}.hier.def"); return 1
         s["from"] = place
+        s["blocks_dirs"] = [d, src]
         log(d, f"placement from {src}: {place.split()[0]}")
     with open(os.path.join(d, "load.tcl"), "w") as fh:
         fh.write(loadtxt)
@@ -505,9 +520,86 @@ def do_try(d, s, action, mods, paths):
     tag = f"t{len(s['tries'])}"
     if kind == "control":
         mod = action[1]
-        lines = [f"hier_place_all -only {mod} --keep_shapes {s.get('place_args', PLACE_ARGS)} {s.get('place_extra', '')} -floorplan_spec {s['spec']}"]
+        where = "-depth 0" if mod == s["top"] else f"-only {mod}"
+        lines = [f"hier_place_all {where} --keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}"]
         desc = f"control: {mod} placed again, nothing changed"
         owner_mod = mod
+    elif kind == "arrange":
+        mod = action[1]
+        if not s.get("targets"):
+            log(d, "refused: arrange rewrites -block_targets, and this session was started without one"); return
+        dirs = s.get("blocks_dirs", [d])
+        bp = f"{d}/{tag}.blockpairs.tsv"
+        pq(s, f"blockpairs {bp} 0 depth 8", timeout=3600)
+        bpf = bp if os.path.exists(bp) else bp + ".gz"
+        frames = block_frames(dirs, s["top"])
+        insts = [p for p, f in frames.items() if f[0] == mod]
+        dbu = int(open(f"{d}/t0.moves").readline().split()[1]) if os.path.isfile(f"{d}/t0.moves") else 4000
+        plan, best = best_arrangement(read_blockpairs(bpf), frames, insts, mod, dirs, f"{d}/{tag}.arrange",
+                                      s["sif"], log_fn=lambda m: log(d, m),
+                                      screen=photon_screen(s, d, frames, insts, dbu))
+        if plan is None:
+            log(d, f"refused: {best}"); return
+        if not best:
+            log(d, f"arrange {mod}: no arrangement Photon times better than the one placed -- nothing to try"); return
+        plan["new"] = best[2]
+        _, moved = arrange_shifts(plan, best[2], frames, insts)
+        shutil.copy(s["targets"], f"{d}/{tag}.targets_before.tsv")
+        targets_rewrite(s["targets"], mod, plan)
+        desc = (f"arrange {mod}: {best[1]}; legal spring cost {plan['cost_now']:.0f} -> {best[0]:.0f}, "
+                f"screened TNS {best[4]['tns']:.1f} -> {best[3]['tns']:.1f} (blocks shifted rigidly)")
+        #<!-- a moved block's insides are placed again: its pins face new
+        #     partners, and left as they were its own wires ran to the far side
+        #     (a 2.8M-cell tile: 3.1k ns charged to the moved glue block's own cells) -->
+        mv = sorted(kids_module(dirs, mod, n) for n in moved if n != "*")
+        mv = [m for m in mv if m]
+        place = f"--keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}"
+        if mod == s["top"]:
+            lines = [f"hier_place_all {place}" + (f" -replace {','.join(mv)}" if mv else " -depth 0")]
+        else:
+            lines = [f"hier_place_all -only {mod} {place}"] + [f"hier_place_all -only {m} {place}" for m in mv]
+        s["arrange_redo"] = lines
+        owner_mod = mod
+    elif kind == "targets":
+        #<!-- targets <patch> <m1,m2,..>: a plan written by hand (or proposed in
+        #     review) tried as it stands -- the patch's lines replace those for
+        #     the same (module, child) in the session's -block_targets, and the
+        #     named modules are placed again inside (-replace), the rest kept and
+        #     moved as blocks.  For what the arranger cannot reach by moving
+        #     blocks with their shapes held: a block made shorter to free a
+        #     band, lanes reordered with the column that serves them. -->
+        if not s.get("targets"):
+            log(d, "refused: this session was started without -block_targets"); return
+        patch, repl = os.path.abspath(action[1]), action[2] if len(action) > 2 else ""
+        shutil.copy(s["targets"], f"{d}/{tag}.targets_before.tsv")
+        new = [l.rstrip("\n") for l in open(patch) if l.strip() and not l.startswith("#")]
+        keys = {tuple(x.split("\t")[:2]) for x in new}
+        keep = [l.rstrip("\n") for l in open(s["targets"]) if tuple(l.split("\t")[:2]) not in keys]
+        open(s["targets"], "w").write("\n".join(keep + new) + "\n")
+        place = f"--keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}"
+        lines = [f"hier_place_all {place}" + (f" -replace {repl}" if repl else " -depth 0")]
+        s["arrange_redo"] = lines
+        desc = f"targets {os.path.basename(patch)}: {len(new)} line(s), placed again: {repl or '(top only)'}"
+        owner_mod = s["top"]
+        moved = set(k[1] for k in keys)
+        plan = {"links": 0, "pulls": 0, "cost_now": 0.0}
+        best = (0.0, "", {}, {"tns": 0.0}, {"tns": 1.0})
+    elif kind == "replace":
+        #<!-- replace <m1,m2>: the named modules' subtrees placed again with the
+        #     plan as it stands -- what boost tries when the detour on the worst
+        #     paths sits in logic placed for a layout that has since changed
+        #     around it.  The same targets give the same layout, so the way back
+        #     is the session's own state, saved before the try. -->
+        repl = action[1]
+        state = f"{d}/{tag}.before.state.gz"
+        place = f"--keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}"
+        lines = [f"write_hier_state -output {state}", f"hier_place_all {place} -replace {repl}"]
+        s["undo_state"] = state
+        desc = f"replace {repl}: placed again with the plan unchanged" + (f" ({action[2]})" if len(action) > 2 else "")
+        owner_mod = repl.split(",")[0]
+        moved = set(repl.split(","))
+        plan = {"links": 0, "pulls": 0, "cost_now": 0.0}
+        best = (0.0, "", {}, {"tns": 0.0}, {"tns": 1.0})
     else:
         parent, child = action[1], action[2]
         insts = [i for i, c in mods[parent]["kids"].items() if c == child]
@@ -515,11 +607,14 @@ def do_try(d, s, action, mods, paths):
         lines = [f"ungroup -module {parent} -cell {child}"]
         if parent == s["top"]:
             spec_drop(s["spec"], parent, insts)
-            lines.append(f"hier_place_all -depth 0 --keep_shapes {s.get('place_args', PLACE_ARGS)} {s.get('place_extra', '')} -floorplan_spec {s['spec']}")
+            lines.append(f"hier_place_all -depth 0 --keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}")
         else:
-            lines.append(f"hier_place_all -only {parent} --keep_shapes {s.get('place_args', PLACE_ARGS)} {s.get('place_extra', '')} -floorplan_spec {s['spec']}")
+            lines.append(f"hier_place_all -only {parent} --keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}")
         owner_mod = parent
-    lines.append(f"write_moves -output {d}/{tag}.moves")
+    #<!-- -replace places whole subtrees again: not a rigid re-place, so the
+    #     server is sent every cell (write_moves -all), as explore does -->
+    rigid = not any(" -replace " in l for l in lines)
+    lines.append(f"write_moves {'' if rigid else '-all '}-output {d}/{tag}.moves")
     log(d, f"try {tag}: {desc}")
     pos = log_size(d)
     te = session_cmd(d, s, lines, tag)
@@ -547,6 +642,36 @@ def do_try(d, s, action, mods, paths):
     s["tries"].append(rec)
     if verdict == "accepted" and kind == "ungroup":
         s["ungrouped"].append([action[1], action[2]])
+    #<!-- arrange: the targets file is the plan, so a try that did not beat the
+    #     noise is taken out of it.  The session keeps the moved blocks (as a
+    #     rejected ungroup stays dissolved); the next try is measured from there. -->
+    if kind in ("arrange", "targets") and verdict != "accepted":
+        shutil.copy(f"{d}/{tag}.targets_before.tsv", s["targets"])
+        #<!-- and the layout put back: the legalizer gives the same layout for
+        #     the same targets, so the same re-place with the old file restores
+        #     it.  Left moved, the next try was measured from the rejected
+        #     layout (the same tile: a control after a rejected arrange started 5.9%
+        #     down). -->
+        try:
+            redo = s.get("arrange_redo", [])
+            allc = "-all " if any(" -replace " in l for l in redo) else ""
+            session_cmd(d, s, redo + [f"write_moves {allc}-output {d}/{tag}.undo.moves"], tag + "u")
+            pq(s, f"moveby {d}/{tag}.undo.moves")
+            pq(s, "size moved 2")
+            back = now(s)
+            log(d, f"   put back: TNS {back['tns']:.1f} WNS {back['wns']} (before the try {before['tns']:.1f})")
+        except RuntimeError as e:
+            log(d, f"   could not put the layout back: {e}")
+    if kind == "replace" and verdict != "accepted":
+        try:
+            session_cmd(d, s, [f"read_hier_state -input {s['undo_state']}",
+                               f"write_moves -all -output {d}/{tag}.undo.moves"], tag + "u")
+            pq(s, f"moveby {d}/{tag}.undo.moves")
+            pq(s, "size moved 2")
+            back = now(s)
+            log(d, f"   put back: TNS {back['tns']:.1f} WNS {back['wns']} (before the try {before['tns']:.1f})")
+        except RuntimeError as e:
+            log(d, f"   could not put the layout back: {e}")
     s["owners"] = owners[:200]
     save(d, s)
     log(d, f"   {verdict}: TNS {before['tns']:.1f} -> {after['tns']:.1f} ({gain * 100:+.2f}%), WNS {before['wns']} -> {after['wns']}"
@@ -557,12 +682,473 @@ def do_try(d, s, action, mods, paths):
     owner = {k: om[k] for k in ("fingerprint", "cells", "own_cells", "children", "copies", "depth", "port_bits",
                                 "pins_per_cell") if k in om} or {"fingerprint": "m" + "0" * 16, "cells": 0, "depth": 0}
     act = {"type": "control"} if kind == "control" else \
+          {"type": "arrange", "params": {"links": plan["links"], "pulls": plan["pulls"], "moved": len(moved),
+                                          "cost_now": round(plan["cost_now"], 1), "cost_new": round(best[0], 1),
+                                          "screened_gain": round((best[3]["tns"] - best[4]["tns"]) / abs(best[4]["tns"]), 4)}} \
+          if kind in ("arrange", "targets", "replace") else \
           {"type": "flatten", "params": {"child": f.get(action[2], {}).get("fingerprint", ""),
                                          "child_pins_per_cell": f.get(action[2], {}).get("pins_per_cell", 0)}}
     kb_add(s, [{"record": "trial", "session": s["session"], "trial": tag,
-                "owner_kind": "none" if kind == "control" else "cells", "owner": owner, "action": act,
+                "owner_kind": "none" if kind == "control" else ("arrangement" if kind in ("arrange", "targets", "replace") else "cells"), "owner": owner, "action": act,
                 "before": before, "after": {k: after[k] for k in ("wns", "tns", "violating", "tns_logic", "tns_placement") if k in after},
                 "seconds": round(te + tp), "verdict": verdict, "note": "plan_place v1"}])
+
+
+# ------------------------------------------------------------- arrange --
+#<!-- arrange <parent module>: move a module's child blocks to where their
+#     flop-to-flop traffic wants them.  Photon's blockpairs charges every
+#     critical register pair to the module where the two registers'
+#     hierarchies part, and to the two children of it that hold them; and it
+#     pulls every block below that point toward the far register ((out) rows).
+#     For one parent that is a weighted graph over its children ("*" its own
+#     logic) plus a pull per child toward fixed points outside it.  The new
+#     targets minimise
+#         sum w_ij |c_i - c_j|^2  +  sum u_i |c_i - f_i|^2  +  k |c_i - now_i|^2
+#     -- a spring system, solved per axis; the block legalizer then makes room
+#     by area.  k (a tenth of a child's mean link weight) keeps a child with no
+#     traffic where it is.  On a 2.8M-cell tile the top's analysis put the block holding the
+#     scalar-to-vector glue at the far end of the die from the vector unit half
+#     it feeds (1,645 failing endpoints into it from 290 um away); its target
+#     dated from before that half was moved. -->
+def read_blocks(dirs, module):
+    """a module's child blocks as the block legalizer left them: instance ->
+    (raw name, child module, x, y, w, h) in the module's frame (um), and the
+    module's box (w, h)"""
+    for d in dirs:
+        pl, bt = os.path.join(d, f"{module}.blocks.placed.tsv"), os.path.join(d, f"{module}.blocks.tsv")
+        if os.path.isfile(pl) and os.path.isfile(bt):
+            box, kmod = None, {}
+            for l in open(bt):
+                f = l.rstrip("\n").split("\t")
+                if f[0] == "BOX":
+                    box = (float(f[1]), float(f[2]))
+                elif f[0] == "BLOCK" and len(f) > 8:
+                    kmod[f[1]] = f[8]
+            out = {}
+            for l in open(pl):
+                f = l.split()
+                if f and f[0] == "BLOCK":
+                    raw = f[1]
+                    name = "*" if raw == "__own__" else raw.replace("\\", "")
+                    out[name] = (raw, kmod.get(raw, ""), float(f[2]), float(f[3]), float(f[4]), float(f[5]))
+            return out, box
+    return None, None
+
+
+def block_frames(dirs, top):
+    """every placed block path -> (module, x0, y0, w, h) on the die, walking the
+    block files from the top (their module column carries --unshare's copies)"""
+    frames = {"": (top, 0.0, 0.0, None, None, "")}
+    todo = [("", "", top, 0.0, 0.0)]
+    while todo:
+        p, rp, m, ox, oy = todo.pop()
+        kids, box = read_blocks(dirs, m)
+        if not kids:
+            continue
+        if p == "":
+            frames[""] = (top, 0.0, 0.0, box[0], box[1], "")
+        for name, (raw, cm, x, y, w, h) in kids.items():
+            if name == "*" or not cm:
+                continue
+            cp = (p + "/" if p else "") + name
+            crp = (rp + "/" if rp else "") + raw     # the flat name's own spelling, escapes kept
+            frames[cp] = (cm, ox + x, oy + y, w, h, crp)
+            todo.append((cp, crp, cm, ox + x, oy + y))
+    return frames
+
+
+def read_blockpairs(path):
+    op = gzip.open(path, "rt") if path.endswith(".gz") else open(path)
+    rows = []
+    with op as fh:
+        hdr = fh.readline().rstrip("\n").split("\t")
+        for l in fh:
+            f = dict(zip(hdr, l.rstrip("\n").split("\t")))
+            for k in ("pairs",):
+                f[k] = int(f[k])
+            for k in ("weight", "sum_slack", "start_x", "start_y", "end_x", "end_y", "mean_um", "worst_slack"):
+                try:
+                    f[k] = float(f[k])
+                except (ValueError, KeyError):
+                    f[k] = 0.0
+            rows.append(f)
+    return rows
+
+
+def solve_springs(nodes, links, pulls, now, keep):
+    """per axis: (L + diag(u + k)) c = u f + k now, Gauss-Seidel (a module has
+    a few dozen children at most)"""
+    out = {}
+    for ax in (0, 1):
+        c = {n: now[n][ax] for n in nodes}
+        for _ in range(500):
+            delta = 0.0
+            for n in nodes:
+                num = keep[n] * now[n][ax]; den = keep[n]
+                for (a, b), w in links.items():
+                    if a == n and b in c:
+                        num += w * c[b]; den += w
+                    elif b == n and a in c:
+                        num += w * c[a]; den += w
+                for (u, f) in pulls.get(n, []):
+                    num += u * f[ax]; den += u
+                v = num / den if den > 0 else c[n]
+                delta = max(delta, abs(v - c[n])); c[n] = v
+            if delta < 1e-6:
+                break
+        for n in nodes:
+            out.setdefault(n, [0.0, 0.0])[ax] = c[n]
+    return {n: tuple(v) for n, v in out.items()}
+
+
+def arrange_plan(rows, frames, paths_of_module, module, dirs, inertia=4.0):
+    """new child centres for every instance of <module>, as fractions of its box,
+    with the spring cost before and after (weight x um)"""
+    kids, box = read_blocks(dirs, module)
+    if not kids:
+        return None, f"no block layout for {module} (its <module>.blocks.placed.tsv)"
+    W, H = box
+    nodes = sorted(kids)
+    now = {n: ((kids[n][2] + kids[n][4] / 2) / W, (kids[n][3] + kids[n][5] / 2) / H) for n in nodes}
+    links, pulls = {}, {}
+    insts = paths_of_module or [""]
+    for ip in insts:
+        par = "(top)" if ip == "" else ip
+        fr = frames.get(ip)
+        if fr is None or fr[3] is None:
+            continue
+        ox, oy = fr[1], fr[2]
+        for r in rows:
+            if r["parent"] != par or r["weight"] <= 0:
+                continue
+            a, b = r["start"], r["end"]
+            if a in now and b in now and a != b:
+                k = (a, b) if a < b else (b, a)
+                links[k] = links.get(k, 0.0) + r["weight"]
+            elif a in now and b in ("(out)", "(port)"):
+                f = (min(1.0, max(0.0, (r["end_x"] - ox) / W)), min(1.0, max(0.0, (r["end_y"] - oy) / H)))
+                pulls.setdefault(a, []).append((r["weight"], f))
+            elif b in now and a == "(port)":
+                f = (min(1.0, max(0.0, (r["start_x"] - ox) / W)), min(1.0, max(0.0, (r["start_y"] - oy) / H)))
+                pulls.setdefault(b, []).append((r["weight"], f))
+    if not links and not pulls:
+        return None, f"{module}: blockpairs has no critical traffic among its children"
+    deg = {n: 0.0 for n in nodes}
+    for (a, b), w in links.items():
+        deg[a] += w; deg[b] += w
+    for n, ps in pulls.items():
+        deg[n] += sum(u for u, _ in ps)
+    mean = sum(deg.values()) / max(1, len([v for v in deg.values() if v > 0]))
+    #<!-- inertia by area: springs alone pull every child to the traffic's centre
+    #     of mass.  On that tile's top it sent the vector unit -- 76% of the die --
+    #     213 um down toward the small glue block, and left the glue block
+    #     itself where it was.  A child holding a share a of the parent's area
+    #     is held at its place by mean x 4a/(1.05 - a): the big ones barely
+    #     move, a small one goes where its traffic is.  The own region ("*")
+    #     counts by its box like any child. -->
+    keep = {}
+    for n in nodes:
+        a = min(0.95, kids[n][4] * kids[n][5] / max(W * H, 1e-9))
+        keep[n] = max(0.1 * deg[n], 0.02 * mean) + mean * inertia * a / (1.05 - a)
+    new = solve_springs(nodes, links, pulls, now, keep)
+    # a centre the block cannot sit at is no target: keep it inside the box
+    for n in nodes:
+        hx = min(0.5, kids[n][4] / (2 * W)); hy = min(0.5, kids[n][5] / (2 * H))
+        new[n] = (min(1 - hx, max(hx, new[n][0])), min(1 - hy, max(hy, new[n][1])))
+
+    def cost(c):
+        t = 0.0
+        for (a, b), w in links.items():
+            t += w * (abs(c[a][0] - c[b][0]) * W + abs(c[a][1] - c[b][1]) * H)
+        for n, ps in pulls.items():
+            for u, f in ps:
+                t += u * (abs(c[n][0] - f[0]) * W + abs(c[n][1] - f[1]) * H)
+        return t
+    moves = sorted(((math.hypot((new[n][0] - now[n][0]) * W, (new[n][1] - now[n][1]) * H), n) for n in nodes), reverse=True)
+    return {"module": module, "box": box, "now": now, "new": new, "raw": {n: kids[n][0] for n in nodes},
+            "links": len(links), "pulls": sum(len(v) for v in pulls.values()), "cost": cost,
+            "_links": links, "_pulls": pulls,
+            "cost_now": cost(now), "cost_new": cost(new), "moves": moves}, ""
+
+
+#<!-- the springs' centres overlap; what the block legalizer makes of them is the
+#     arrangement that would be placed.  Each candidate is legalized as the
+#     session's -only re-place will do it -- every child's shape held
+#     (--keep_shapes), only places solved -- and scored on the legal centres.
+#     A few seconds per candidate, in the container (the legalizer's LP). -->
+def legal_eval(dirs, module, targets, work, sif, tag):
+    bt = next((os.path.join(x, f"{module}.blocks.tsv") for x in dirs if os.path.isfile(os.path.join(x, f"{module}.blocks.tsv"))), None)
+    kids, box = read_blocks(dirs, module)
+    W, H = box
+    src = os.path.join(work, f"{module}.{tag}.in.tsv"); dst = os.path.join(work, f"{module}.{tag}.out.tsv")
+    with open(src, "w") as fh:
+        for l in open(bt):
+            f = l.rstrip("\n").split("\t")
+            if f[0] == "BLOCK":
+                n = "*" if f[1] == "__own__" else f[1].replace("\\", "")
+                if n in kids:
+                    f[2], f[3] = f"{kids[n][4]:.6f}", f"{kids[n][5]:.6f}"   # the shape as placed
+                    if f[7] == "0":          # BLOCK inst w h tx ty weight HARD group
+                        f[7] = "1"
+                if n in targets:
+                    f[4], f[5] = f"{targets[n][0] * W:.6f}", f"{targets[n][1] * H:.6f}"
+            fh.write("\t".join(f) + "\n")
+    r = sh(f"apptainer exec --bind /proj_pd:/proj_pd --bind /proj:/proj {sif} bash -c "
+           f"{shlex.quote(f'PATH=/usr/bin:$PATH python3 {HERE}/block_legalize {src} {dst} --aspect 8')}")
+    if not os.path.isfile(dst):
+        return None, r.stdout[-300:] + r.stderr[-300:]
+    out = {}
+    for l in open(dst):
+        f = l.split()
+        if f and f[0] == "BLOCK":
+            n = "*" if f[1] == "__own__" else f[1].replace("\\", "")
+            out[n] = ((float(f[2]) + float(f[4]) / 2) / W, (float(f[3]) + float(f[5]) / 2) / H)
+    summ = next((x for x in r.stdout.splitlines() if x.startswith("block_legalize:")), "")
+    return out, summ
+
+
+#<!-- springs say which way a block wants to go, not which side of its
+#     neighbour it should end up on, and the legalizer keeps the order the
+#     targets imply: on that tile's top the glue block was pulled 90 um left, the
+#     legalizer slid it back to the end of the FP block it sat beside, and no
+#     spring candidate changed anything.  So the small children (under 30% of
+#     the parent) are also tried in slots -- beside each sibling, on each of
+#     its four sides, at the point of that side nearest where the child's own
+#     traffic wants it -- each legalized and scored; the best move is kept and
+#     the search goes again from the legal result (up to <rounds> moves). -->
+def slot_search(plan, dirs, module, work, sif, start, rounds=3, jobs=8, log_fn=print, pool=None, force=False):
+    import concurrent.futures as cf
+    kids, box = read_blocks(dirs, module)
+    W, H = box
+    cost = plan["cost"]
+    cur = dict(start); cur_c = cost(cur)
+    size = {n: (kids[n][4] / W, kids[n][5] / H) for n in kids}
+    small = [n for n in kids if size[n][0] * size[n][1] < 0.30]
+    links, pulls = plan["_links"], plan["_pulls"]
+    hist = []
+    for rnd in range(rounds):
+        cands = []
+        for n in small:
+            # where n's traffic wants it with everyone else where they are
+            num = [0.0, 0.0]; den = 0.0
+            for (a, b), w in links.items():
+                o = b if a == n else (a if b == n else None)
+                if o is not None and o in cur:
+                    num[0] += w * cur[o][0]; num[1] += w * cur[o][1]; den += w
+            for u, f in pulls.get(n, []):
+                num[0] += u * f[0]; num[1] += u * f[1]; den += u
+            if den <= 0:
+                if not force:
+                    continue
+                ideal = cur[n]
+            else:
+                ideal = (num[0] / den, num[1] / den)
+            for m in kids:
+                if m == n:
+                    continue
+                mx, my = cur[m]; mw, mh = size[m]; nw, nh = size[n]
+                ylo, yhi = my - mh / 2 + nh / 2, my + mh / 2 - nh / 2
+                xlo, xhi = mx - mw / 2 + nw / 2, mx + mw / 2 - nw / 2
+                yy = min(max(ideal[1], min(ylo, yhi)), max(ylo, yhi))
+                xx = min(max(ideal[0], min(xlo, xhi)), max(xlo, xhi))
+                for side, t in (("left of", (mx - mw / 2 - nw / 2, yy)), ("right of", (mx + mw / 2 + nw / 2, yy)),
+                                ("below", (xx, my - mh / 2 - nh / 2)), ("above", (xx, my + mh / 2 + nh / 2))):
+                    t = (min(1 - nw / 2, max(nw / 2, t[0])), min(1 - nh / 2, max(nh / 2, t[1])))
+                    tg = dict(cur); tg[n] = t
+                    cands.append((f"{n} {side} {m}", tg))
+        if not cands:
+            break
+        res = []
+        with cf.ThreadPoolExecutor(max_workers=jobs) as ex:
+            futs = {ex.submit(legal_eval, dirs, module, tg, work, sif, f"{'f' if force else 'r'}{rnd}s{i}"): (name, tg) for i, (name, tg) in enumerate(cands)}
+            for fu in cf.as_completed(futs):
+                name, tg = futs[fu]
+                legal, _ = fu.result()
+                if legal is not None:
+                    res.append((cost(legal), name, tg, legal))
+                    if pool is not None:
+                        pool.append((cost(legal), name, legal))
+        if not res:
+            break
+        res.sort(key=lambda r: r[0])
+        c, name, tg, legal = res[0]
+        if c > cur_c * 0.99:
+            log_fn(f"   slot round {rnd + 1}: {len(res)} slot(s), none 1% better")
+            break
+        log_fn(f"   slot round {rnd + 1}: {len(res)} slot(s), best {name}: legal cost {cur_c:.0f} -> {c:.0f} ({(c - cur_c) / cur_c * 100:+.0f}%)")
+        hist.append((name, cur_c, c))
+        cur, cur_c = legal, c
+    return cur, cur_c, hist
+
+
+def best_arrangement(rows, frames, insts, mod, dirs, work, sif, rounds=3, log_fn=print, screen=None, screen_n=6):
+    """springs at three inertias, each child alone, then slots from the best --
+    every candidate legalized with the shapes held and scored on the legal
+    centres.  Returns (plan, best) with best = (cost, description, targets) or
+    None when nothing beats the arrangement as placed."""
+    plan, why = arrange_plan(rows, frames, insts, mod, dirs)
+    if not plan:
+        return None, why
+    W, H = plan["box"]
+    os.makedirs(work, exist_ok=True)
+    cands = []
+    for k in (1.0, 4.0, 16.0):
+        p2, _ = arrange_plan(rows, frames, insts, mod, dirs, inertia=k)
+        cands.append((f"springs, inertia {k:g}", p2["new"]))
+    for um, n in plan["moves"]:
+        if um >= 5.0:
+            t = dict(plan["now"]); t[n] = plan["new"][n]
+            cands.append((f"{n} alone", t))
+    best = None
+    pool = []
+    for i, (name, tg) in enumerate(cands):
+        legal, summ = legal_eval(dirs, mod, tg, work, sif, f"c{i}")
+        if legal is None:
+            log_fn(f"   {name:<46} legalizer failed: {summ}"); continue
+        c = plan["cost"](legal)
+        pool.append((c, name, legal))
+        moved = sorted(((math.hypot((legal[n][0] - plan["now"][n][0]) * W, (legal[n][1] - plan["now"][n][1]) * H), n)
+                        for n in legal if n in plan["now"]), reverse=True)
+        log_fn(f"   {name:<46} legal cost {c:9.0f} ({(c - plan['cost_now']) / max(plan['cost_now'], 1e-9) * 100:+5.0f}%)   "
+               + ", ".join(f"{n} {um:.0f}" for um, n in moved[:3] if um >= 1))
+        if best is None or c < best[0]:
+            best = (c, name, legal)
+    start = best[2] if best and best[0] < plan["cost_now"] else plan["now"]
+    slot, slot_c, hist = slot_search(plan, dirs, mod, work, sif, start, rounds=rounds, log_fn=log_fn, pool=pool)
+    if hist and (best is None or slot_c < best[0]):
+        best = (slot_c, "slots: " + "; ".join(h[0] for h in hist), slot)
+    if screen is not None:
+        #<!-- the springs rank by how much each link fails now; a move also makes
+        #     paths fail that passed before.  On that tile's top the proxy's best (-24%)
+        #     re-placed 5.9% WORSE: the glue block moved 300 um from the FP block,
+        #     a link the springs weighed at a fifth of its vector traffic, and
+        #     blame charged 2.8k ns to it.  So the proxy only proposes: the
+        #     distinct candidates it likes best are each shifted rigidly in the
+        #     Photon server (moveby SHIFT, planned repeaters), timed, undone,
+        #     and the one Photon times best is the one tried. -->
+        #<!-- and every single move from the layout as placed -- each small
+        #     child in each slot beside each sibling -- whatever the springs
+        #     think of it: the proxy's favourites build on each other, and on
+        #     that tile its six best were five versions of one move. -->
+        singles = []
+        slot_search(plan, dirs, mod, work, sif, plan["now"], rounds=1, log_fn=lambda m: None, pool=singles, force=True)
+        seen, short = set(), []
+        for c, name, legal in sorted(pool, key=lambda r: r[0]):
+            key = tuple(sorted((n, round(v[0], 3), round(v[1], 3)) for n, v in legal.items()))
+            if key in seen or c >= plan["cost_now"]:
+                continue
+            seen.add(key); short.append((c, name, legal))
+            if len(short) >= screen_n:
+                break
+        for c, name, legal in sorted(singles, key=lambda r: r[0]):
+            key = tuple(sorted((n, round(v[0], 3), round(v[1], 3)) for n, v in legal.items()))
+            if key in seen:
+                continue
+            seen.add(key); short.append((c, "single: " + name, legal))
+        timed = []
+        for c, name, legal in short:
+            r = screen(plan, legal)
+            if r:
+                log_fn(f"   screen {name:<44} spring {c:9.0f}   Photon TNS {r['tns']:.1f} WNS {r['wns']}")
+                timed.append((r["tns"], c, name, legal, r))
+        base = screen(plan, None)
+        if not timed or base is None:
+            return plan, None
+        timed.sort(key=lambda r: -r[0])
+        t = timed[0]
+        log_fn(f"   screen: as placed TNS {base['tns']:.1f}; best {t[2]} TNS {t[0]:.1f}")
+        if t[0] <= base["tns"] + abs(base["tns"]) * 0.002:
+            return plan, None
+        return plan, (t[1], t[2], t[3], t[4], base)
+    if best is None or best[0] >= plan["cost_now"] * 0.99:
+        return plan, None
+    return plan, best
+
+
+def targets_rewrite(path, module, plan):
+    """the module's lines in a -block_targets file with the new centres; the
+    other columns (shape terms) and every other module's lines kept"""
+    lines = open(path).read().splitlines() if os.path.isfile(path) else []
+    seen = set(); out = []
+    for l in lines:
+        f = l.split("\t")
+        if len(f) >= 4 and f[0].strip() == module and not l.startswith("#"):
+            n = "*" if f[1].strip() == "*" else f[1].strip().replace("\\", "")
+            if n in plan["new"]:
+                f[2], f[3] = f"{plan['new'][n][0]:.4f}", f"{plan['new'][n][1]:.4f}"
+                if len(f) > 4 and f[-1].lstrip().startswith("#"):
+                    f[-1] = "# arrange"
+                seen.add(n)
+            out.append("\t".join(f)); continue
+        out.append(l)
+    for n in sorted(set(plan["new"]) - seen):
+        raw = "*" if n == "*" else plan["raw"][n]
+        out.append(f"{module}\t{raw}\t{plan['new'][n][0]:.4f}\t{plan['new'][n][1]:.4f}\t# arrange")
+    open(path, "w").write("\n".join(out) + "\n")
+
+
+def arrange_shifts(plan, legal, frames, insts, min_um=1.0):
+    """SHIFT lines (DBU) moving each child of every instance of the module from
+    where it is to where the candidate puts it, and the children that move"""
+    W, H = plan["box"]
+    lines, moved = [], set()
+    for n, (fx, fy) in legal.items():
+        if n not in plan["now"]:
+            continue
+        dx = (fx - plan["now"][n][0]) * W; dy = (fy - plan["now"][n][1]) * H
+        if math.hypot(dx, dy) < min_um:
+            continue
+        moved.add(n)
+        if n == "*":
+            continue              # the own region: its cells are the parent's, placed again anyway
+        #<!-- moveby's SHIFT matches the flat name as spelled, escapes and all
+        #     (a child named \name[0].sub): a cleaned path moved 0 instances, and
+        #     every escaped child screened as "no change" -->
+        for ip in (insts or [""]):
+            rip = frames.get(ip, (None,) * 6)[5] if ip else ""
+            lines.append((((rip + "/") if rip else "") + plan["raw"][n], dx, dy))
+    return lines, moved
+
+
+def photon_screen(s, d, frames, insts, dbu):
+    """a screen function for best_arrangement: legal=None times the design as it
+    is; else the candidate's blocks shifted rigidly, timed, and undone"""
+    cache = {}
+
+    def run(plan, legal):
+        if legal is None:
+            if "base" not in cache:
+                cache["base"] = now(s)
+            return cache["base"]
+        lines, _ = arrange_shifts(plan, legal, frames, insts)
+        if not lines:
+            return None
+        f = os.path.join(d, f"screen_{len(cache)}.moves")
+        with open(f, "w") as fh:
+            fh.write(f"DBU {dbu}\n")
+            for path, dx, dy in lines:
+                fh.write(f"SHIFT {path} {int(round(dx * dbu))} {int(round(dy * dbu))}\n")
+        pq(s, f"moveby {f}")
+        m = now(s)
+        pq(s, "moveby undo")
+        cache[f] = m
+        return m
+    return run
+
+
+def kids_module(dirs, module, child):
+    kids, _ = read_blocks(dirs, module)
+    return kids[child][1] if kids and child in kids else ""
+
+
+def place_args_for_try(s):
+    """the session's hier_place_all options for a one-level re-place: --unshare
+    made its copies when the placement was made and is refused with -only"""
+    return re.sub(r"\s--unshare\b", " ", " " + s.get("place_args", PLACE_ARGS)).strip()
+
+
+def spec_opt(s):
+    return f"-floorplan_spec {s['spec']}" if s.get("spec") else ""
 
 
 _fp = {}
@@ -628,6 +1214,196 @@ def cmd_auto(a):
         s = load(d)
         if c["parent"] in mods and c["child"] in mods[c["parent"]]["kids"].values():
             mods[c["parent"]]["kids"] = {i: x for i, x in mods[c["parent"]]["kids"].items() if x != c["child"]}
+    cmd_status(a)
+
+
+# ------------------------------------------------------------------ boost --
+#<!-- boost: the worst paths' detours, charged to the logic that causes them,
+#     answered by placing that logic again.  Per round:
+#
+#       1. the worst N endpoints' worst paths from the live server, every cell
+#          on them located; a cell's detour is how much farther the path goes
+#          through it than straight from the stage before to the stage after
+#            |p - c| + |c - n| - |p - n|
+#          charged to the placed block that holds the cell
+#       2. a re-place unit for the charge: the top-level block whose subtree
+#          holds it, and the block itself when it is deeper -- ranked by the
+#          detour in their subtrees
+#       3. the best untried unit placed again (-replace), timed, kept if it
+#          beats twice the noise, else the session's saved state is read back
+#
+#     until a round keeps nothing.  The analysis also lists the hub cells: one
+#     cell carrying a large share of the detour is usually a net that mixes
+#     critical loads with far, slack ones -- a netlist change (clone the
+#     driver, buffer the slack branch), reported, not tried.  On a 2.8M-cell tile after a
+#     lane reorder: 57% of the worst 15k paths started at one register, and
+#     one channel NOR, pulled to the bottom of the channel by 65 enable pins
+#     and an FP block's loads, carried 48% of their detour. -->
+class PConn:
+    def __init__(self, ep):
+        h, p = open(ep).read().split()
+        self.s = socket.create_connection((h, int(p)))
+        self.f = self.s.makefile("rw")
+
+    def q(self, cmd):
+        self.f.write(cmd + "\n"); self.f.flush(); out = []
+        while True:
+            l = self.f.readline()
+            if not l:
+                raise RuntimeError("photon server closed the connection")
+            l = l.rstrip("\n")
+            if l == ".":
+                return out
+            out.append(l)
+
+    def close(self):
+        try:
+            self.f.write("quit\n"); self.f.flush(); self.s.close()
+        except OSError:
+            pass
+
+
+def owner_of(inst, frames):
+    """the deepest placed block holding a cell (clean names), "" for the top"""
+    parts = inst.split("/")[:-1]
+    best, p = "", ""
+    for x in parts:
+        p = x if not p else p + "/" + x
+        if p in frames:
+            best = p
+    return best
+
+
+def detour_analysis(d, s, n, tag, frames, log_fn=print):
+    t0 = time.time()
+    c = PConn(s["ep"])
+    try:
+        ends = []
+        for l in c.q(f"top {n}"):
+            m = re.match(r"\s+arrival (\S+)\s+slack (\S+)\s+(?:\[\S+\] )?(\S+)", l)
+            if m and float(m.group(2)) < 0:
+                ends.append((float(m.group(2)), m.group(3)))
+        paths = []
+        for sl, e in ends:
+            st, prev = [], None
+            for x in c.q("worst " + e)[1:]:
+                m = re.match(r"\s+(\S+)\s+(\S+) [v^] (\S+) \(", x)
+                if m:
+                    inst = m.group(3).rsplit("/", 1)[0]
+                    if inst != prev:
+                        st.append(inst)
+                    prev = inst
+            if st:
+                paths.append((sl, st))
+        cells = sorted({i for _, st in paths for i in st})
+        lst = f"{d}/{tag}.cells"
+        open(lst, "w").write("\n".join(cells) + "\n")
+        loc = {}
+        for l in c.q(f"where -n {len(cells) + 10} @{lst}")[1:]:
+            m = re.match(r"\s+(\S+)\s+(\S+)\s+\S+\s+\S+\s+(\S+)", l)
+            if m:
+                loc[m.group(3)] = (float(m.group(1)), float(m.group(2)))
+    finally:
+        c.close()
+    D = lambda a, b: abs(a[0] - b[0]) + abs(a[1] - b[1])
+    own, hub, starts = {}, {}, {}
+    trav = direct = 0.0
+    for sl, st in paths:
+        pts = [(i, loc[i]) for i in st if i in loc]
+        if len(pts) < 2:
+            continue
+        starts[pts[0][0]] = starts.get(pts[0][0], 0) + 1
+        trav += sum(D(pts[k][1], pts[k + 1][1]) for k in range(len(pts) - 1))
+        direct += D(pts[0][1], pts[-1][1])
+        for k in range(1, len(pts) - 1):
+            e = D(pts[k - 1][1], pts[k][1]) + D(pts[k][1], pts[k + 1][1]) - D(pts[k - 1][1], pts[k + 1][1])
+            if e <= 0:
+                continue
+            o = owner_of(pts[k][0], frames)
+            own[o] = own.get(o, 0.0) + e
+            h = hub.setdefault(pts[k][0], [0, 0.0])
+            h[0] += 1; h[1] += e
+    tot = sum(own.values()) or 1.0
+    hubs = sorted(hub.items(), key=lambda kv: -kv[1][1])[:30]
+    out = {"paths": len(paths), "worst": ends[0][0] if ends else 0.0, "cut": ends[-1][0] if ends else 0.0,
+           "travelled_um": round(trav), "direct_um": round(direct), "detour_um": round(tot),
+           "starts": len(starts), "top_start_share": round(max(starts.values()) / max(len(paths), 1), 3) if starts else 0,
+           "owners": sorted(([o, round(e, 1)] for o, e in own.items()), key=lambda x: -x[1]),
+           "hubs": [{"inst": i, "paths": v[0], "detour_um": round(v[1]), "share": round(v[1] / tot, 3),
+                     "xy": loc.get(i), "owner": owner_of(i, frames)} for i, v in hubs],
+           "seconds": round(time.time() - t0)}
+    json.dump(out, open(f"{d}/{tag}.detour.json", "w"), indent=1)
+    log_fn(f"detour {tag}: {out['paths']} worst paths (slack {out['worst']:.3f} .. {out['cut']:.3f}) from {out['starts']} start "
+           f"register(s), the commonest starting {out['top_start_share'] * 100:.0f}%; travelled {trav / 1000:.0f} mm for "
+           f"{direct / 1000:.0f} mm start to end ({trav / max(direct, 1):.1f}x) [{out['seconds']} s]")
+    for o, e in out["owners"][:6]:
+        log_fn(f"   detour {e / tot * 100:5.1f}%  in {o or '(top)'} ({frames.get(o, ('?',))[0]})")
+    for h in out["hubs"][:3]:
+        if h["share"] >= 0.1:
+            log_fn(f"   hub: {h['inst']} on {h['paths']} paths carries {h['share'] * 100:.0f}% of the detour -- "
+                   f"if its net mixes critical and slack loads, a clone/buffer split (netlist change, not tried)")
+    return out
+
+
+def boost_candidates(an, frames, s):
+    """re-place units for the detour: a top-level block with everything in it,
+    and a deeper block alone; ranked by the detour charged inside them"""
+    sub = {}
+    for o, e in an["owners"]:
+        if not o:
+            continue
+        parts = o.split("/")
+        for k in range(1, len(parts) + 1):
+            p = "/".join(parts[:k])
+            sub[p] = sub.get(p, 0.0) + e
+    tot = an["detour_um"] or 1.0
+    tried = {(t["unit"], round(t["tns"] or 0, 0)) for t in s.get("boost_tried", [])}
+    cur = round(now(s)["tns"], 0)
+    units = {}
+    for p, e in sub.items():
+        if p not in frames or e / tot < 0.05:
+            continue
+        m = frames[p][0]
+        units.setdefault(m, [0.0, p])[0] = max(units.get(m, [0.0, p])[0], e)
+    out = []
+    for m, (e, p) in units.items():
+        if (m, cur) in tried:
+            continue
+        out.append({"unit": m, "path": p, "detour_um": round(e), "share": round(e / tot, 3)})
+    #<!-- the biggest share first; between two near-equal shares the deeper
+    #     (smaller) block, which is cheaper and disturbs less -->
+    out.sort(key=lambda c: (-round(c["share"], 1), -c["path"].count("/")))
+    return out
+
+
+def cmd_boost(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    mods, paths = structure(s["netlist"], s["top"])
+    start = now(s)
+    log(d, f"boost: from TNS {start['tns']:.1f} WNS {start['wns']}, up to {a.rounds} round(s), {a.paths} worst paths each")
+    for r in range(a.rounds):
+        frames = block_frames(s.get("blocks_dirs", [d]), s["top"])
+        tag = f"b{len(s['tries'])}"
+        an = detour_analysis(d, s, a.paths, tag, frames, log_fn=lambda m: log(d, m))
+        cands = boost_candidates(an, frames, s)
+        if not cands:
+            log(d, "boost: no re-place unit left untried at this state -- stopping"); break
+        log(d, "boost: candidates -- " + "; ".join(f"{c['unit']} ({c['share'] * 100:.0f}% of the detour)" for c in cands[:4]))
+        kept = False
+        for c in cands[:a.per_round]:
+            do_try(d, s, ("replace", c["unit"], f"{c['share'] * 100:.0f}% of the worst paths' detour"), mods, paths)
+            s = load(d)
+            rec = s["tries"][-1]
+            s.setdefault("boost_tried", []).append({"unit": c["unit"], "tns": (rec.get("before") or {}).get("tns")})
+            if rec.get("verdict") == "accepted":
+                s["boost_tried"].append({"unit": c["unit"], "tns": rec["after"]["tns"]})
+            save(d, s)
+            if rec.get("verdict") == "accepted":
+                kept = True; break
+        if not kept:
+            log(d, "boost: nothing kept this round -- stopping"); break
+    end = now(s)
+    log(d, f"boost: TNS {start['tns']:.1f} -> {end['tns']:.1f}, WNS {start['wns']} -> {end['wns']}")
     cmd_status(a)
 
 
@@ -749,6 +1525,41 @@ def cmd_save(a):
            f"--tile {shlex.quote(os.path.basename(os.path.dirname(d.rstrip('/'))) or s['top'])} --note {shlex.quote(a.note)}")
     log(d, (r.stdout + r.stderr).strip())
     return r.returncode
+
+
+#<!-- suggest: arrange's proposal without a session -- a blockpairs table from
+#     any Photon server on the placed design, and the block layouts that
+#     placement wrote.  For a quick read of where traffic wants the blocks,
+#     and the orchestrator's screen before it spends a session on a try. -->
+def cmd_suggest(a):
+    dirs = [os.path.abspath(x) for x in a.blocks]
+    frames = block_frames(dirs, a.top)
+    rows = read_blockpairs(a.blockpairs)
+    mods = a.module or [a.top]
+    work = os.path.abspath(a.work); os.makedirs(work, exist_ok=True)
+    for mod in mods:
+        insts = [p for p, f in frames.items() if f[0] == mod]
+        kids, box = read_blocks(dirs, mod)
+        print(f"{mod} ({len(insts) or 1} instance(s)" + (f", {box[0]:.1f} x {box[1]:.1f} um" if box else "") + ")")
+        plan, best = best_arrangement(rows, frames, insts, mod, dirs, work, a.sif, rounds=a.rounds)
+        if plan is None:
+            print(f"   {best}"); continue
+        W, H = plan["box"]
+        print(f"   {plan['links']} sibling link(s), {plan['pulls']} outside pull(s); legal cost as placed {plan['cost_now']:.0f}")
+        if not best:
+            print("   -> keep the arrangement: no candidate beats it by 1% once legal"); continue
+        print(f"   -> best: {best[1]}  (legal cost {plan['cost_now']:.0f} -> {best[0]:.0f}, "
+              f"{(best[0] - plan['cost_now']) / plan['cost_now'] * 100:+.0f}%)")
+        for n in sorted(best[2]):
+            o, w = plan["now"][n], best[2][n]
+            print(f"      {n:<40} {o[0]*W:6.1f},{o[1]*H:6.1f} -> {w[0]*W:6.1f},{w[1]*H:6.1f} um (centre)")
+        if a.targets_out:
+            if not os.path.exists(a.targets_out) and a.targets_in:
+                shutil.copy(a.targets_in, a.targets_out)
+            plan["new"] = best[2]
+            targets_rewrite(a.targets_out, mod, plan)
+    if a.targets_out:
+        print(f"targets written to {a.targets_out}")
 
 
 def cmd_try(a):
@@ -1336,8 +2147,22 @@ def main():
     x.add_argument("--room", default="density 0.9 5",
                    help="photon_server room mode for sizing: 'density <cap> <tile um>' (default), 'row' or 'none'")
     x.set_defaults(f=cmd_start)
+    x = sp.add_parser("suggest", help="arrange's proposal from a blockpairs table and a placement's block layouts, no session")
+    x.add_argument("--blockpairs", required=True); x.add_argument("--blocks", nargs="+", required=True,
+                   help="directories holding <module>.blocks.tsv / .blocks.placed.tsv (a make place workarea/place)")
+    x.add_argument("--top", required=True); x.add_argument("--module", nargs="*", default=[])
+    x.add_argument("--targets_in", default=""); x.add_argument("--targets_out", default="")
+    x.add_argument("--work", default="suggest_work", help="where the legalizer's candidate files go")
+    x.add_argument("--rounds", type=int, default=3, help="slot moves to chain (default 3)")
+    x.add_argument("--sif", default=os.path.join(os.path.dirname(HERE), "INSTALL", "podman", "pysparkpp.sif"))
+    x.set_defaults(f=cmd_suggest)
     x = sp.add_parser("auto"); x.add_argument("dir"); x.add_argument("--n", type=int, default=3); x.set_defaults(f=cmd_auto)
     x = sp.add_parser("try"); x.add_argument("dir"); x.add_argument("action", nargs="+"); x.set_defaults(f=cmd_try)
+    x = sp.add_parser("boost", help="worst paths' detours -> the logic causing them placed again, kept when Photon says so; repeated")
+    x.add_argument("dir"); x.add_argument("--rounds", type=int, default=4, help="rounds of analyse-and-try (default 4)")
+    x.add_argument("--paths", type=int, default=3000, help="worst endpoints traced per round (default 3000)")
+    x.add_argument("--per_round", type=int, default=2, help="units tried in a round before giving up on it (default 2)")
+    x.set_defaults(f=cmd_boost)
     x = sp.add_parser("level"); x.add_argument("dir"); x.add_argument("module")
     x.add_argument("--tree", default="", help="the module's cut tree, written to plan.spec before placing")
     x.add_argument("--note", default=""); x.set_defaults(f=cmd_level)
