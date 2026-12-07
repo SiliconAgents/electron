@@ -1,0 +1,10 @@
+# nangate_hstack_area (eq): vedic_16x16's three adders -- A3 (adder16) is two
+# thirds the area of A4 and A5 (adder24) -- stacked in one column at the left
+# edge with hstack, the four 8x8 multipliers two by two to the right
+vedic_16x16	A4	0.0	0.17	hstack
+vedic_16x16	A3	0.0	0.50	hstack
+vedic_16x16	A5	0.0	0.83	hstack
+vedic_16x16	V9	0.33	0.25
+vedic_16x16	V12	0.33	0.75
+vedic_16x16	V10	0.78	0.25
+vedic_16x16	V11	0.78	0.75

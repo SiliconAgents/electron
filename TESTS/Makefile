@@ -140,6 +140,23 @@ nangate_legalize_blocks:
 	@grep "INFO-ALG-LEGAL : 018" workarea/legalize_blocks.log | tail -1 | awk '{for (i = 1; i < NF; i++) if ($$i == "move") m = $$(i + 1)} END {if (m + 0 > 1.5) {print "nangate_legalize_blocks: legalize_flat moved cells " m " um on average, more than 1.5"; exit 1}}'
 	@echo "nangate_legalize_blocks: all expected results"
 
+# nangate_hstack_area: vedic_16x16's three adders stacked in one column at the
+# left edge, once with hstack (the height shared equally) and once with
+# hstack_area (shared by area).  A3 has two thirds the area of A4 and A5, so
+# with equal heights it comes out a third narrower than they are (5.89 um
+# against 8.74); by area the three widths must agree within 10% (row-pair
+# rounding on an 84 um box) and the column still fill the box's height.
+HS_RUN = mkdir -p workarea/hs_$(1) && cp workarea/vedic_filter.vg workarea/hs_$(1)/ && cd workarea/hs_$(1) && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../nangate_hstack_$(1).tcl > hstack_$(1).log 2>&1
+nangate_hstack_area:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	$(call HS_RUN,eq)
+	$(call HS_RUN,area)
+	@for v in eq area; do grep -q "vedic_16x16 laid out toward its block targets" workarea/hs_$$v/hstack_$$v.log || { echo "nangate_hstack_area: $$v: the targets were not used"; exit 1; }; done
+	@awk -F'\t' '$$1=="BLOCK" && $$2 ~ /^A[345]$$/ {w[$$2]=$$5} END {r=w["A4"]/w["A3"]; if (r < 1.3) {print "nangate_hstack_area: hstack no longer shares the height equally (A4/A3 width " r ")"; exit 1}}' workarea/hs_eq/hstack_eq.placed.tsv
+	@awk -F'\t' '$$1=="BLOCK" && $$2 ~ /^A[345]$$/ {top += $$6; w=$$5; if (w > mx) mx = w; if (mn == "" || w < mn) mn = w} END {if (mx / mn > 1.10) {print "nangate_hstack_area: widths " mn " to " mx ", not aligned"; exit 1}; if (top < 80) {print "nangate_hstack_area: the column does not fill the box (" top " um)"; exit 1}}' workarea/hs_area/hstack_area.placed.tsv
+	@echo "nangate_hstack_area: all expected results"
+
 # nangate_block_growth: -block_growth vedic_8x8 1.3 on nangate_legalize_blocks's
 # design.  Fails unless the factor is read and reaches the boxes: vedic_8x8's
 # block must come out 1.3x what it is without, less what the budget's re-solved
@@ -631,7 +648,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_macro_legal nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

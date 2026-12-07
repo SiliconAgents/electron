@@ -1012,13 +1012,34 @@ if ( defined $targets ) {
   #<!-- hstack: the box's height in whole row pairs, shared out equally; the
   #     largest blocks take the odd row pairs.  Equal, not by area, so lane k
   #     of one unit is exactly as tall as lane k of its mirror and they face
-  #     each other along their whole height. -->
+  #     each other along their whole height.
+  #     hstack_area: the row pairs shared out by area instead (largest
+  #     remainders take the leftovers), so every block in the column comes out
+  #     the same width and their edges line up.  With equal shares a lane 6.6%
+  #     larger than its three siblings came out 5.5 um wider than them on a
+  #     2.8M-cell tile, and the column beside it had to start past its edge,
+  #     leaving a 7 um strip next to the other three that held nothing.
+  #     Mirrored columns of equal-area lanes still get equal heights. -->
   my @stack = sort { $area->($b) <=> $area->($a) || $a cmp $b } grep { $spec{$_}{hstack} } keys %spec;
   if ( @stack && $pitchY > 0 ) {
     my $np = int( $H / $pitchY + 1e-6 );
     my ($base, $odd) = ( int($np / @stack), $np % @stack );
+    my @share = map { $base + ( $_ < $odd ? 1 : 0 ) } 0 .. $#stack;
+    if ( grep { $spec{$_}{byarea} } @stack ) {
+      my $tot = 0; $tot += $area->($_) foreach ( @stack );
+      if ( $tot > 0 && $np >= @stack ) {
+        my @raw = map { $np * $area->($_) / $tot } @stack;
+        @share = map { my $n = int($_); $n < 1 ? 1 : $n } @raw;
+        my $left = $np; $left -= $_ foreach ( @share );
+        my @ord = sort { ( $raw[$b] - $share[$b] ) <=> ( $raw[$a] - $share[$a] ) || $a <=> $b } 0 .. $#stack;
+        for ( my $i = 0; $left > 0; $i = ( $i + 1 ) % @stack ) { $share[$ord[$i]]++; $left--; }
+        for ( my $i = $#ord; $left < 0; $i = ( $i - 1 + @stack ) % @stack ) {
+          if ( $share[$ord[$i]] > 1 ) { $share[$ord[$i]]--; $left++; }
+        }
+      }
+    }
     for my $k ( 0 .. $#stack ) {
-      my $h = ( $base + ( $k < $odd ? 1 : 0 ) ) * $pitchY;
+      my $h = $share[$k] * $pitchY;
       $startShape{$stack[$k]} = [ $area->($stack[$k]) / $h, $h ];
       $bounds{$stack[$k]}[1] = $h; $bounds{$stack[$k]}[3] = $h;
     }
@@ -1517,7 +1538,9 @@ return scalar(@tasks);
 #                          exactly, in equal whole row pairs: a column of
 #                          lanes with no channel between them, each the same
 #                          height as its partner in a mirrored sibling
-#       fence              ("*" only) the module's own cells are placed
+#       hstack_area        the same column, the row pairs shared by area: one
+#                          width for every block in it, edges aligned
+#       fence            ("*" only) the module's own cells are placed
 #                          inside its own region and nowhere else
 #     A block keeps its area, so h= sets its width.  An own region given both
 #     h= and w= takes exactly that shape; otherwise its area is
@@ -1534,6 +1557,7 @@ return \%s unless ( defined $str && $str ne "" );
 foreach my $t ( split(/,/, $str) ) {
   if ( $t =~ m/^(h|w|hmax|wmax)=(0?\.\d+|1(\.0*)?)$/ ) { $s{$1} = $2; }
   elsif ( $t eq "hstack" || $t eq "fence" )             { $s{$t} = 1; }
+  elsif ( $t eq "hstack_area" )                         { $s{hstack} = 1; $s{byarea} = 1; }
   else                                                  { return undef; }
 }
 return \%s;
@@ -1561,7 +1585,7 @@ while ( my $l = <$fh> ) {
 }
 close($fh);
 if ( $bad ) {
-  print "ERR-TST-HR_PL_ALL : 056 : -block_targets $file: $bad line(s) are not module<TAB>instance<TAB>cx<TAB>cy[<TAB>shape], shape a comma list of h= w= hmax= wmax= <frac> and hstack\n";
+  print "ERR-TST-HR_PL_ALL : 056 : -block_targets $file: $bad line(s) are not module<TAB>instance<TAB>cx<TAB>cy[<TAB>shape], shape a comma list of h= w= hmax= wmax= <frac>, hstack, hstack_area and fence\n";
   return undef;
 }
 return \%t;
