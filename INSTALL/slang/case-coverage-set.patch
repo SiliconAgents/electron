@@ -1,0 +1,109 @@
+diff --git a/src/slang_frontend.cc b/src/slang_frontend.cc
+index a43eb34..6d2e74a 100644
+--- a/src/slang_frontend.cc
++++ b/src/slang_frontend.cc
+@@ -23,6 +23,7 @@
+ #include <utility>
+ #include <filesystem>
+ #include <optional>
++#include <set>
+ #include <stdexcept>
+ #include <vector>
+ 
+@@ -304,6 +305,87 @@ const std::optional<ir::Const> NetlistContext::convert_const(const slang::Consta
+ namespace slang_frontend {
+ 
+ #ifndef SLANG_MUX_LOWERING
++// The values of a switch's signal not yet claimed by one of its cases: the
++// same answers as Yosys::BitPatternPool, which is what this stands in for.
++//
++// BitPatternPool keeps the unclaimed values as cubes, and taking one fully
++// defined value out of a cube splits it into one cube per free bit.  A
++// one-hot decoder -- a 608-bit selector, 608 constant items and a default,
++// as generated interconnect writes its register decodes -- grows the pool to
++// hundreds of thousands of 608-bit cubes and rescans them all for every
++// item: hours and tens of GB per process, for a question a set answers.
++//
++// While every value taken is fully defined, the unclaimed values are exactly
++// the signal's free combinations minus the set taken, so that set is all
++// this keeps.  The first pattern with an x/z/? bit hands over to a real
++// BitPatternPool, replaying the set into it, and from then on it is that.
++struct CaseCoverage {
++	RTLIL::SigSpec sig;
++	std::vector<RTLIL::State> fixed;	// S0/S1 where the signal is a constant bit, Sa elsewhere
++	int free_bits = 0;
++	bool cleared = false;
++	std::set<std::string> taken;
++	std::optional<Yosys::BitPatternPool> slow;
++
++	CaseCoverage(RTLIL::SigSpec sig) : sig(sig)
++	{
++		for (int i = 0; i < sig.size(); i++) {
++			if (sig[i].wire == NULL && sig[i].data <= RTLIL::State::S1) {
++				fixed.push_back(sig[i].data);
++			} else {
++				fixed.push_back(RTLIL::State::Sa);
++				free_bits++;
++			}
++		}
++		// a zero-width pool starts out empty
++		cleared = sig.size() == 0;
++	}
++
++	void go_slow()
++	{
++		slow.emplace(sig);
++		if (cleared)
++			slow->take_all();
++		else
++			for (auto &v : taken)
++				slow->take(RTLIL::SigSpec(RTLIL::Const::from_string(v)));
++	}
++
++	bool take(RTLIL::SigSpec value)
++	{
++		if (!slow) {
++			RTLIL::Const k = value.as_const();
++			if (!k.is_fully_def() || k.size() != (int)fixed.size()) {
++				go_slow();
++			} else {
++				if (cleared)
++					return false;
++				for (int i = 0; i < k.size(); i++)
++					if (fixed[i] != RTLIL::State::Sa && k[i] != fixed[i])
++						return false;
++				return taken.insert(k.as_string()).second;
++			}
++		}
++		return slow->take(value);
++	}
++
++	bool empty()
++	{
++		if (slow)
++			return slow->empty();
++		return cleared || (free_bits < 63 && taken.size() == (size_t(1) << free_bits));
++	}
++
++	bool take_all()
++	{
++		if (slow)
++			return slow->take_all();
++		bool was_empty = empty();
++		cleared = true;
++		return !was_empty;
++	}
++};
++
+ [[maybe_unused]] static hashlib::pool<VariableBit> detect_possibly_unassigned_subset(hashlib::pool<VariableBit> &signals, Case *rule, int level=0)
+ {
+ 	using Yosys::log_signal;
+@@ -331,7 +413,7 @@ namespace slang_frontend {
+ 			break;
+ 
+ 		hashlib::pool<VariableBit> new_remaining;
+-		Yosys::BitPatternPool pool(switch_->signal);
++		CaseCoverage pool(switch_->signal);
+ 		for (auto case_ : switch_->cases) {
+ 			if (!switch_->signal.empty() && pool.empty())
+ 				break;

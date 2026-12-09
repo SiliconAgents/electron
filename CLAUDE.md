@@ -343,7 +343,12 @@ and `hier_synthesis` prefers it; an image rebuilt from `pysparkppContainerFile`
 installs the same build over the suite's `slang.so`. The suite's build cannot
 do `$clog2` of a procedural variable or an escaped instance name under
 `--keep-hierarchy`, and each of those had been a patched copy of somebody's
-RTL. Upstream also dropped `--ignore-unknown-modules` -- a module with no
+RTL. Neither it nor upstream takes an async reset written as `q <= !rst ? a :
+b`, only as `if/else`; `ternary-async-load.patch` lowers the one to the other.
+And its latch check on a plain `always @(...)` is quartic in a one-hot case's
+width -- generated interconnect decodes registers as 608-bit one-hot cases, and
+one such file held elaboration for hours; `case-coverage-set.patch` answers
+the same question with a set (seconds, byte-identical netlist). Upstream also dropped `--ignore-unknown-modules` -- a module with no
 definition is now an error -- so `hier_synthesis` probes the plugin and passes
 the flag only to one that still takes it.
 

@@ -1,0 +1,132 @@
+diff --git a/src/async_pattern.cc b/src/async_pattern.cc
+index 0f69ed2..96be5d3 100644
+--- a/src/async_pattern.cc
++++ b/src/async_pattern.cc
+@@ -4,6 +4,7 @@
+ // Copyright Martin Povišer <povik@cutebit.org>
+ // Distributed under the terms of the ISC license, see LICENSE
+ //
++#include "slang/ast/Compilation.h"
+ #include "slang/ast/Expression.h"
+ #include "slang/ast/SemanticFacts.h"
+ #include "slang/ast/Statement.h"
+@@ -229,6 +230,107 @@ static std::optional<AloadConditionValue> interpret_aload_condition(
+ 	return std::nullopt;
+ }
+ 
++// An asynchronous load written as an assignment of a ?: expression,
++//
++//     always_ff @(posedge clk or negedge rst_n) q <= !rst_n ? '0 : d;
++//
++// or a list of such assignments that all test the same signal, is the same
++// flop as the if/else form the pattern below expects.  Build that form: one
++// assignment of the ?:'s left operand under the condition, one of its right
++// operand under else.  A nested ?: in the right operand becomes the next
++// if/else on the next pass of the loop.  Returns nullptr for anything else.
++static const ast::ExpressionStatement *ternary_branch(ast::Compilation &comp,
++		const ast::AssignmentExpression &assign, const ast::ConversionExpression *conv,
++		const ast::Expression &value, const ast::ExpressionStatement &orig)
++{
++	ast::Expression *v = const_cast<ast::Expression *>(&value);
++	if (conv)
++		v = comp.emplace<ast::ConversionExpression>(
++				*conv->type, conv->conversionKind, *v, v->sourceRange);
++	auto *a = comp.emplace<ast::AssignmentExpression>(std::nullopt, assign.isNonBlocking(),
++			*assign.type, const_cast<ast::Expression &>(assign.left()), *v, nullptr,
++			assign.sourceRange);
++	return comp.emplace<ast::ExpressionStatement>(*a, orig.sourceRange);
++}
++
++static const ast::ConditionalExpression *assigned_ternary(const ast::Statement &stmt,
++		const ast::AssignmentExpression *&assign, const ast::ConversionExpression *&conv)
++{
++	if (stmt.kind != ast::StatementKind::ExpressionStatement)
++		return nullptr;
++	auto &expr = stmt.as<ast::ExpressionStatement>().expr;
++	if (expr.kind != ast::ExpressionKind::Assignment)
++		return nullptr;
++	assign = &expr.as<ast::AssignmentExpression>();
++	if (assign->isCompound() || assign->timingControl)
++		return nullptr;
++	const ast::Expression *rhs = &assign->right();
++	conv = nullptr;
++	if (rhs->kind == ast::ExpressionKind::Conversion &&
++			rhs->as<ast::ConversionExpression>().operand().kind ==
++					ast::ExpressionKind::ConditionalOp) {
++		conv = &rhs->as<ast::ConversionExpression>();
++		rhs = &conv->operand();
++	}
++	if (rhs->kind != ast::ExpressionKind::ConditionalOp)
++		return nullptr;
++	auto &tern = rhs->as<ast::ConditionalExpression>();
++	if (tern.conditions.size() != 1 || tern.conditions[0].pattern)
++		return nullptr;
++	return &tern;
++}
++
++static const ast::Statement *ternary_aload_as_if_else(
++		EvalContext &eval, ast::Compilation &comp, const ast::Statement &stmt)
++{
++	std::vector<const ast::Statement *> items;
++	if (stmt.kind == ast::StatementKind::List) {
++		for (auto *s : stmt.as<ast::StatementList>().list)
++			items.push_back(s);
++	} else {
++		items.push_back(&stmt);
++	}
++	if (items.empty())
++		return nullptr;
++
++	std::vector<const ast::Statement *> if_true, if_false;
++	const ast::Expression *cond = nullptr;
++	std::optional<AloadConditionValue> cond_value;
++	for (auto *s : items) {
++		const ast::AssignmentExpression *assign;
++		const ast::ConversionExpression *conv;
++		auto *tern = assigned_ternary(*s, assign, conv);
++		if (!tern)
++			return nullptr;
++		const ast::Expression *c = tern->conditions[0].expr;
++		if (!cond) {
++			cond = c;
++			if (items.size() > 1 && !(cond_value = interpret_aload_condition(eval, *c)))
++				return nullptr;
++		} else {
++			// every assignment of a list has to test the same signal, the same way
++			auto v = interpret_aload_condition(eval, *c);
++			if (!v || !(VariableBits(v->signal) == VariableBits(cond_value->signal)) ||
++					v->polarity != cond_value->polarity)
++				return nullptr;
++		}
++		auto &orig = s->as<ast::ExpressionStatement>();
++		if_true.push_back(ternary_branch(comp, *assign, conv, tern->left(), orig));
++		if_false.push_back(ternary_branch(comp, *assign, conv, tern->right(), orig));
++	}
++
++	auto as_stmt = [&](std::vector<const ast::Statement *> &v) -> const ast::Statement * {
++		if (v.size() == 1)
++			return v[0];
++		auto list = comp.copyFrom(std::span<const ast::Statement *const>(v));
++		return comp.emplace<ast::StatementList>(list, stmt.sourceRange);
++	};
++	ast::ConditionalStatement::Condition c{cond, nullptr};
++	auto conds = comp.copyFrom(std::span<const ast::ConditionalStatement::Condition>(&c, 1));
++	return comp.emplace<ast::ConditionalStatement>(conds, ast::UniquePriorityCheck::None,
++			*as_stmt(if_true), as_stmt(if_false), stmt.sourceRange);
++}
++
+ void TimingPatternInterpretor::interpret_async_pattern(const ast::ProceduralBlockSymbol &symbol,
+ 		std::vector<const ast::SignalEventControl *> triggers, const ast::Statement &body)
+ {
+@@ -278,6 +380,11 @@ void TimingPatternInterpretor::interpret_async_pattern(const ast::ProceduralBloc
+ 
+ 	// Keep inferring asynchronous loads until we get to a single remaining edge trigger
+ 	while (triggers.size() > 1) {
++		if (stmt->kind != ast::StatementKind::Conditional) {
++			if (auto *lowered = ternary_aload_as_if_else(
++						eval, symbol.getParentScope()->getCompilation(), *stmt))
++				stmt = lowered;
++		}
+ 		if (stmt->kind != ast::StatementKind::Conditional ||
+ 				stmt->as<ast::ConditionalStatement>().check != ast::UniquePriorityCheck::None ||
+ 				stmt->as<ast::ConditionalStatement>().conditions.size() != 1 ||
