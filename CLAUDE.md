@@ -328,6 +328,17 @@ and abc was 18 of 443 seconds. The passes a full `synth` adds — `wreduce`,
 wash once abc is doing its job, for twice the runtime. Do not add one back
 without a measurement on the design at hand.
 
+The one exception is a **long add chain**. A sum written as a loop (a
+popcount, `n = n + d[i]`) unrolls into one adder per iteration, each fed by
+the last; a 2,048-bit one came out ~1,900 stages deep and abc does not
+rebalance it. `yosys_bottom_up` probes each module (a separate yosys run up to
+`alumacc`) and merges only chains of 8 or more addends into a compressor tree:
+that popcount went from 6,162 gate levels to 97. Merging every `$add` instead
+cost a multiplier-built design 14% in depth and 6% in cells, and doing the
+probe on a copy inside the main run reordered cells enough to move abc's
+result on modules with no chain at all. A module without one is
+byte-identical to before. `TESTS` target `nangate_addchain`.
+
 **A module boundary is a wall abc cannot optimise across**, and it is only
 worth paying where it buys a placeable block. `--flatten-below 2000` keeps 20
 of the 111 and gets 2,441,344 cells in 258s. Flattening a datapath lane's

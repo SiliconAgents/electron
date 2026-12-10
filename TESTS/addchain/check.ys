@@ -1,0 +1,20 @@
+# nangate_addchain, part 2, run from TESTS/workarea: the netlist hier_synthesis
+# wrote is the same logic as the RTL (a SAT miter over all 48 inputs), and its
+# longest path is written to addchain.ltp for the Makefile to bound.
+read_verilog -sv ../addchain/addchain.sv
+proc
+opt -fast
+rename addchain gold
+design -stash gold
+read_liberty -ignore_miss_func ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib
+read_verilog addchain.vg
+hierarchy -top addchain
+flatten
+tee -o addchain.ltp ltp -noff
+rename addchain gate
+design -stash gate
+design -copy-from gold -as gold gold
+design -copy-from gate -as gate gate
+miter -equiv -flatten -make_assert gold gate miter
+hierarchy -top miter
+sat -verify -prove-asserts miter

@@ -674,7 +674,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_hp_args nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_hp_args nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -856,6 +856,24 @@ nangate_methods:
 	python3 -c "import re,sys; s=open(sys.argv[1]).read(); open(sys.argv[2],'w').write(re.sub(r'\.A1\([^)]*\)', '.A1(1\'h0)', s, count=1))" workarea/hs_m1/netlists/m.v workarea/m_mut.v
 	cd workarea && ! PATH=/usr/bin:$$PATH python3 $(ELECTRON)/3RDBIN/module_equiv --gold hs_m0/netlists/m.v --gate m_mut.v --top m --liberty ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib --log m_mut_equiv.log > /dev/null || { echo "nangate_methods: module_equiv proved a mutated netlist equivalent"; exit 1; }
 	@echo "nangate_methods: pmux decodes the index into an AND-OR, fa maps 8 full adders, the netlists proven equivalent and a mutant not"
+
+# A popcount written as a loop (addchain/addchain.sv) unrolls into a chain of
+# 15 adders, each fed by the last.  hier_synthesis must merge it into one
+# adder tree -- its probe names exactly the popcount's output, not the
+# 3-operand sum beside it, which stays plain adders -- and the result must be
+# shallower than the chain (37 gate levels before, 30 after) and proven the
+# same logic as the RTL; a netlist with one gate input tied off must not be.
+nangate_addchain:
+	mkdir -p workarea && rm -rf workarea/hs_addchain
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../addchain/synth.tcl > addchain.log 2>&1
+	test "$$(cat workarea/hs_addchain/netlists/addchain.v.addchain.sel 2>/dev/null)" = "addchain/n" || { echo "nangate_addchain: the probe should name the popcount output alone"; cat workarea/hs_addchain/netlists/addchain.v.addchain.sel; grep ERROR workarea/addchain.log | head -3; exit 1; }
+	cd workarea && /opt/oss-cad-suite/bin/yosys -q -s ../addchain/check.ys > addchain_check.log 2>&1 || { echo "nangate_addchain: the netlist is not the RTL's logic"; grep -m3 ERROR addchain_check.log; exit 1; }
+	test $$(grep -o 'length=[0-9]*' workarea/addchain.ltp | cut -d= -f2) -le 33 || { echo "nangate_addchain: still a chain"; cat workarea/addchain.ltp | head -2; exit 1; }
+	cp workarea/addchain.vg workarea/addchain.good.vg
+	python3 -c "import re,sys; s=open(sys.argv[1]).read(); open(sys.argv[1],'w').write(re.sub(r'\.A1\([^)]*\)', '.A1(1\'h0)', s, count=1))" workarea/addchain.vg
+	cd workarea && ! /opt/oss-cad-suite/bin/yosys -q -s ../addchain/check.ys > addchain_mut.log 2>&1 || { echo "nangate_addchain: a mutated netlist was proven equivalent"; exit 1; }
+	mv workarea/addchain.good.vg workarea/addchain.vg
+	@echo "nangate_addchain: the popcount chain became a tree ($$(grep -o 'length=[0-9]*' workarea/addchain.ltp)), the 3-operand sum untouched, proven equivalent to the RTL and a mutant not"
 
 nangate_aldff:
 	mkdir -p workarea

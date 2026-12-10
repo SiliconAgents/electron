@@ -112,6 +112,27 @@ import time
 # -mux_undef drops a mux's x input, so d goes to the latch directly.  A latch
 # array of 4,227 latches carried 4,096 such ANDs, about 131k cells on a
 # 3M-cell tile; the other tool's netlist of the same RTL had none.
+# {addchain}: a sum written as a loop -- a popcount, `for (i...) n = n + d[i]`
+# -- is unrolled by the front end into one $add per iteration, each fed by the
+# last, and techmap builds each as its own carry adder: a 2,048-bit popcount
+# reached the netlist as a chain ~1,900 stages deep, which abc does not
+# rebalance.  alumacc merges such a chain into one $macc, which techmap builds
+# as a carry-save compressor tree and one final adder: that popcount went from
+# 6,162 gate levels to 94 and from 46,701 cells to 12,146, and synthesised in a
+# sixth of the time.  But ONLY a long chain may go: alumacc on every $add/$sub
+# cost a multiplier-built design 14% in depth and 6% in cells, because its
+# short 3- and 4-operand sums map better as plain adders abc can see through,
+# and merging then unmerging them (maccmap -unmap) does not give them back.
+# So ADDCHAIN_PROBE, a separate yosys run without the liberty, runs alumacc and
+# writes down the output of every $macc of ADDCHAIN_MIN or more addends, and
+# this script runs alumacc on only the $add/$sub cells upstream of those.  A
+# separate run and not a copy inside this one: copying a design (design -save
+# and -load, or -push-copy and -pop) reorders its cells, abc maps the same
+# logic differently in a different order, and a module with no chain at all
+# came out 284 cells different.  A module with no long chain -- or fewer $add
+# and $sub cells than a chain needs, which skips the probe -- runs exactly the
+# script it ran before, and its netlist is byte-identical.  Both run after
+# booth, which needs to see the $mul cells.
 SCRIPT = """
 read_verilog -lib {blackbox}
 {children}
@@ -125,7 +146,7 @@ tribuf -formal
 delete t:$assert
 opt -fast -mux_undef
 memory_map
-{pmux}{booth}{techmap}
+{pmux}{booth}{addchain}{techmap}
 opt -fast
 {fa}{regnames}
 techmap -map {aldffmap}
@@ -137,6 +158,55 @@ clean -purge
 stat -top {top}
 write_verilog -noattr {dest}
 """
+
+# The first half of SCRIPT, up to alumacc, writing down the long chains.  See
+# {addchain} above.  The same front half, so the cells it names are the ones
+# the real run will have at that point.
+ADDCHAIN_MIN = 8
+ADDCHAIN_PROBE = """
+read_verilog -lib {blackbox}
+{children}
+read_rtlil {src}
+{absorb}
+hierarchy -check -top {top}
+delete t:$print t:$check
+{flatten}
+proc
+tribuf -formal
+delete t:$assert
+opt -fast -mux_undef
+memory_map
+{pmux}{booth}alumacc t:$add t:$sub
+select -write {sel} t:$macc_v2 r:NADDENDS>=""" + str(ADDCHAIN_MIN) + """ %i %co1 w:* %i
+"""
+ADDCHAIN = """select -read {sel}
+select -set addchain % %ci*:+$add,$sub[A,B,Y] t:$add t:$sub %u %i
+select -clear
+alumacc @addchain
+"""
+
+
+def add_cells(src, absorb):
+    """$add and $sub cells in a module's RTLIL and the modules it absorbs."""
+    adds = 0
+    for f in [src] + re.findall(r"^read_rtlil (\S+)$", absorb, re.M):
+        try:
+            adds += len(re.findall(r"^\s*cell \$(?:add|sub) ", open(f, errors="replace").read(), re.M))
+        except OSError:
+            pass
+    return adds
+
+
+def addchain_cmds(src, absorb, fmt, sel, yosys):
+    """The {addchain} commands for one module: empty unless it has a chain of
+    ADDCHAIN_MIN or more addends.  fmt fills the shared placeholders."""
+    if add_cells(src, absorb) < ADDCHAIN_MIN - 1:      # n addends take n-1 adds
+        return ""
+    p = subprocess.run([yosys, "-q", "-p", ADDCHAIN_PROBE.format(sel=sel, **fmt)],
+                       capture_output=True, text=True)
+    if p.returncode != 0 or not os.path.exists(sel) or not open(sel).read().strip():
+        return ""                    # no chain (or the probe failed: the real run will say why)
+    return ADDCHAIN.format(sel=sel)
 
 
 # SYNTHESIS METHODS -- a module's mode in --module-opts (or --methods for the
@@ -795,6 +865,12 @@ def job_key(name, src, absorb, children, abc, stubs, args, mode=""):
     kids = sorted(re.sub(r"\.(ports|v)$", "", os.path.basename(p)) for p in re.findall(r"^read_verilog -lib (\S+)$", children, re.M))
     h.update(("|".join([name, args.liberty, args.adder or "", str(args.booth), str(args.name_registers),
                         args.clockgate or "", str(args.clockgate_min)] +
+                       # a module that could hold a long add chain is now
+                       # synthesised differently (see {addchain}), so its
+                       # netlists cached before must not be reused; one with
+                       # too few adds for a chain comes out byte-identical and
+                       # keeps its key
+                       (["addchain=macc"] if add_cells(src, absorb) >= ADDCHAIN_MIN - 1 else []) +
                        # the methods only when there are some: the base mode is
                        # already in the abc options, and a module synthesised
                        # plainly keeps the key it had before methods existed --
@@ -829,21 +905,23 @@ def run_one(job):
     # absorbed it -- the same module defined in a dozen files. The second
     # `hierarchy -top` drops what nothing references any more.
     flatten = f"flatten\nhierarchy -top {name}" if absorb else ""
+    front = dict(blackbox=stubs, children=children, src=src, absorb=absorb,
+                 flatten=flatten, top=name,
+                 booth="booth\n" if args.booth else "",
+                 pmux="bmuxmap -pmux\nopt -fast\n" if "pmux" in methods else "")
+    t = time.time()
+    addchain = addchain_cmds(src, absorb, front, dest + ".addchain.sel", args.yosys)
     def script(abc):
-        return SCRIPT.format(blackbox=stubs, children=children, src=src,
-                             absorb=absorb, flatten=flatten,
-                             top=name, liberty=args.liberty, dest=dest,
+        return SCRIPT.format(**front, addchain=addchain,
+                             liberty=args.liberty, dest=dest,
                              latchmap=(f"techmap -map {args.latchmap}"
                                        if args.latchmap else ""),
                              aldffmap=args.aldffmap,
                              techmap=ADDERS[args.adder], abc=abc,
-                             booth="booth\n" if args.booth else "",
-                             pmux="bmuxmap -pmux\nopt -fast\n" if "pmux" in methods else "",
                              fa=(f"extract_fa -fa\ntechmap -map {args.famap}\nopt -fast\n"
                                  if "fa" in methods else ""),
                              clockgate=clockgate_cmd(args.clockgate, args.clockgate_min),
                              regnames=REGNAMES if args.name_registers else "")
-    t = time.time()
     # --abc-timeout: abc's timing-driven sizing (upsize/dnsize) does not scale
     # to one very large flat module -- a 127k-cell register bank, a latch
     # array with its read muxes, ran 25 minutes and held up every level above
