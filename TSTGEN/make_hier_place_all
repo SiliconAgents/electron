@@ -2289,9 +2289,13 @@ for (my $i = 0; $i < $noOfArguments; $i++) {
   elsif ($_[$i] =~ m/^-+\w/)         { print "WARN-TST-HR_PL_ALL : 001 : invalid option $_[$i]\n"; }
 }
 
+#<!-- Every refusal from here to the walk returns through dbfBatchRefused:
+#     in a batch run (-f, no GUI) it stops the tool with exit 1.  An ERR 057
+#     here once let a tile flow go on to legalize, time and optimise a design
+#     with nothing placed (2,691,738 instances with no location). -->
 unless ( defined $top && $top ne "" && exists $MODULE_ALREADY{$top} ) {
-  print "ERR-TST-HR_PL_ALL : 002 : there is no module $top to place, read a netlist first\n";
-  return;
+  print "ERR-TST-HR_PL_ALL : 002: there is no module $top to place, read a netlist first\n";
+  return &dbfBatchRefused("hier_place_all");
 }
 unless ( defined $cellsBatch && $cellsBatch ne "" ) {
   $cellsBatch = $batch;
@@ -2301,7 +2305,7 @@ unless ( defined $cellsBatch && $cellsBatch ne "" ) {
 if ( $unshare ) {
   if ( $only ne "" || $keepShapes ) {
     print "ERR-TST-HR_PL_ALL : 074 : --unshare makes new modules, which have nothing placed to keep; not with -only or --keep_shapes\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   &dbfTstgenHierUnshare($top);
 }
@@ -2319,32 +2323,32 @@ my %instCnt = ();
 my @onlyPaths = ();
 if ( $keepShapes && $HIER_STATE_FAILED ) {
   print "ERR-TST-HR_PL_ALL : 087 : the last read_hier_state failed, so there is no placement to keep; not placing\n";
-  return;
+  return &dbfBatchRefused("hier_place_all");
 }
 if ( $replace ne "" && ( ! $keepShapes || $only ne "" || $maxDepth >= 0 ) ) {
   print "ERR-TST-HR_PL_ALL : 080 : -replace re-places parts of a placed design; it needs --keep_shapes, and not -only or -depth\n";
-  return;
+  return &dbfBatchRefused("hier_place_all");
 }
 if ( $only ne "" ) {
   unless ( exists $MODULE_ALREADY{$only} ) {
     print "ERR-TST-HR_PL_ALL : 047 : -only $only: no such module\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   unless ( $keepShapes ) {
     print "ERR-TST-HR_PL_ALL : 048 : -only re-places one level inside placed blocks; it needs --keep_shapes\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   my %allPaths = ();
   &dbfTstgenHierAllInstPaths($top, "", \%allPaths);
   @onlyPaths = sort @{ $allPaths{$only} || [] };
   unless ( @onlyPaths ) {
     print "ERR-TST-HR_PL_ALL : 049 : -only $only: not instantiated under $top\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   my ($cw, $ch) = &dbfTstgenHierCommittedSize($only);
   unless ( $cw > 0 && $ch > 0 ) {
     print "ERR-TST-HR_PL_ALL : 050 : -only $only: it has no committed floorplan yet -- place the design first\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   printf("INFO-TST-HR_PL_ALL : 051 : -only %s: %d instance(s), %.3f x %.3f um, its children kept\n",
          $only, scalar(@onlyPaths), $cw, $ch);
@@ -2387,11 +2391,11 @@ else {
 my $fpSpec = {};
 if ( $fpSpecFile ne "" ) {
   $fpSpec = &dbfTstgenReadFloorplanSpec($fpSpecFile);
-  return unless ( defined $fpSpec );
+  return &dbfBatchRefused("hier_place_all") unless ( defined $fpSpec );
   my @unknown = grep { ! exists $MODULE_ALREADY{$_} } sort keys %$fpSpec;
   if ( @unknown ) {
     print "ERR-TST-HR_PL_ALL : 042 : -floorplan_spec names module(s) not in the design: @unknown\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   foreach my $c ( keys %HIER_UNSHARED ) { $fpSpec->{$c} = $fpSpec->{$HIER_UNSHARED{$c}} if ( exists $fpSpec->{$HIER_UNSHARED{$c}} && ! exists $fpSpec->{$c} ); }
   foreach my $c ( keys %HIER_UNSHARED ) { $HIER_SPEC_ORIENT{$c} = { %{$HIER_SPEC_ORIENT{$HIER_UNSHARED{$c}}} } if ( exists $HIER_SPEC_ORIENT{$HIER_UNSHARED{$c}} && ! exists $HIER_SPEC_ORIENT{$c} ); }
@@ -2406,7 +2410,7 @@ if ( $blockGrowthFile ne "" ) {
   my $fh;
   unless ( open($fh, "<", $blockGrowthFile) ) {
     print "ERR-TST-HR_PL_ALL : 070 : cannot read -block_growth $blockGrowthFile : $!\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   my ($bad, @unknown) = (0);
   while ( my $l = <$fh> ) {
@@ -2421,7 +2425,7 @@ if ( $blockGrowthFile ne "" ) {
   if ( $bad || @unknown ) {
     print "ERR-TST-HR_PL_ALL : 071 : -block_growth $blockGrowthFile: $bad line(s) not module<TAB>factor" .
           ( @unknown ? ", module(s) not in the design: @unknown" : "" ) . "\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   if ( $sizing ne "budget" ) {
     print "WARN-TST-HR_PL_ALL : 072 : -block_growth only changes -sizing budget; it is ignored here\n";
@@ -2449,11 +2453,11 @@ if ( $blockGrowthFile ne "" ) {
 my $blockTargets = {};
 if ( $blockTargetsFile ne "" ) {
   $blockTargets = &dbfTstgenReadBlockTargets($blockTargetsFile);
-  return unless ( defined $blockTargets );
+  return &dbfBatchRefused("hier_place_all") unless ( defined $blockTargets );
   my @unknown = grep { ! exists $MODULE_ALREADY{$_} } sort keys %$blockTargets;
   if ( @unknown ) {
     print "ERR-TST-HR_PL_ALL : 057 : -block_targets names module(s) not in the design: @unknown\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   foreach my $c ( keys %HIER_UNSHARED ) {
     $blockTargets->{$c} = { %{$blockTargets->{$HIER_UNSHARED{$c}}} } if ( exists $blockTargets->{$HIER_UNSHARED{$c}} && ! exists $blockTargets->{$c} );
@@ -2535,7 +2539,7 @@ if ( $replace ne "" ) {
   }
   if ( @bad ) {
     print "ERR-TST-HR_PL_ALL : 082 : -replace: @bad " . ( @bad > 1 ? "are" : "is" ) . " not a module under $top\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   my %isRoot = map { $_ => 1 } @roots;
   my @todo = @roots;
@@ -2551,7 +2555,7 @@ if ( $replace ne "" ) {
   }
   if ( @shared ) {
     print "ERR-TST-HR_PL_ALL : 083 : -replace: placing again a module that kept blocks also use would change them too: @shared\n";
-    return;
+    return &dbfBatchRefused("hier_place_all");
   }
   @order = grep { $_->[0] eq $top || $replaceSet{$_->[0]} } @order;
   #<!-- hier2flat moves the cells of the top's kept blocks with them; a block

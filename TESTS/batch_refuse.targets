@@ -1,0 +1,4 @@
+# nangate_batch_refuse: one good line and one naming a module that is not in
+# vedic_16x16's design, which hier_place_all refuses with ERR 057
+vedic_16x16	A3	0.50	0.50
+no_such_module	A3	0.50	0.50

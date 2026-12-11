@@ -140,6 +140,28 @@ nangate_legalize_blocks:
 	@grep "INFO-ALG-LEGAL : 018" workarea/legalize_blocks.log | tail -1 | awk '{for (i = 1; i < NF; i++) if ($$i == "move") m = $$(i + 1)} END {if (m + 0 > 1.5) {print "nangate_legalize_blocks: legalize_flat moved cells " m " um on average, more than 1.5"; exit 1}}'
 	@echo "nangate_legalize_blocks: all expected results"
 
+# nangate_batch_refuse: hier_place_all refusing its arguments (ERR 057, a
+# -block_targets module not in the design) in a batch run.  With -f and
+# --nogui the tool must stop there with exit status 1 and never reach
+# legalize_flat -- a tile flow once went on to legalize and time a design with
+# nothing placed.  The same script on stdin, as typed at the prompt, must
+# still return and go on to legalize_flat and exit 0.  Seconds: nothing places.
+BR_EXPECT = grep -q "$(2)" workarea/batch_refuse/$(1).log || { echo "nangate_batch_refuse: expected \"$(2)\" in workarea/batch_refuse/$(1).log"; exit 1; }
+nangate_batch_refuse:
+	mkdir -p workarea/batch_refuse
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/batch_refuse/vedic_filter.vg
+	cd workarea/batch_refuse ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../nangate_batch_refuse.tcl > batch.log 2>&1 ; echo $$? > batch.status
+	cd workarea/batch_refuse ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog < ../../nangate_batch_refuse.tcl > prompt.log 2>&1 ; echo $$? > prompt.status
+	$(call BR_EXPECT,batch,ERR-TST-HR_PL_ALL : 057 : -block_targets names module(s) not in the design: no_such_module)
+	$(call BR_EXPECT,batch,ERR-SRC-BATCH : 001 : hier_place_all refused its arguments)
+	@test "`cat workarea/batch_refuse/batch.status`" = 1 || { echo "nangate_batch_refuse: the -f run exited `cat workarea/batch_refuse/batch.status`, not 1"; exit 1; }
+	@! grep -q "#<CMD> legalize_flat" workarea/batch_refuse/batch.log || { echo "nangate_batch_refuse: the -f run went on to legalize_flat"; exit 1; }
+	$(call BR_EXPECT,prompt,ERR-TST-HR_PL_ALL : 057 : -block_targets names module(s) not in the design: no_such_module)
+	$(call BR_EXPECT,prompt,#<CMD> legalize_flat)
+	@! grep -q "ERR-SRC-BATCH" workarea/batch_refuse/prompt.log || { echo "nangate_batch_refuse: the prompt run was stopped"; exit 1; }
+	@test "`cat workarea/batch_refuse/prompt.status`" = 0 || { echo "nangate_batch_refuse: the prompt run exited `cat workarea/batch_refuse/prompt.status`, not 0"; exit 1; }
+	@echo "nangate_batch_refuse: all expected results"
+
 # nangate_hstack_area: vedic_16x16's three adders stacked in one column at the
 # left edge, once with hstack (the height shared equally) and once with
 # hstack_area (shared by area).  A3 has two thirds the area of A4 and A5, so
@@ -705,7 +727,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
