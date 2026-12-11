@@ -1,0 +1,185 @@
+#<!-- clone_check: prove the register clones apply_eco made (CLONE lines,
+#     phase A: the register copied, never its input logic) are copies.
+#
+#     (a) in the loaded flat database, for every line of the clones file:
+#         the clone is the original's cell, every non-output pin of either is
+#         on the same net on both (or unconnected on both), the clone's
+#         out_pin is on out_net, its other outputs are unconnected, and each
+#         net it joined lists it (else a written DEF would lose it).
+#     (b) with -ref: undo the clones and compare with the netlist before them.
+#         Done on a COPY of the connectivity, never the live session: every
+#         pin on a clone's out_net goes back to the register's net (reg_net),
+#         the clone leaves every net and the component list, its net goes.
+#         What is left is compared with the -ref DEF -- one written by
+#         write_def before apply_eco -- as sorted records: one per pin
+#         (net, instance, pin; ports as PIN), one per net name, one per
+#         component with its cell (--no_cells: names only, for an ECO that
+#         also resized).  Records, not lines: write_def walks hashes, so two
+#         DEFs of one netlist differ in order run to run.  Special nets
+#         (power) are left out on both sides, as write_def's NETS does.
+#
+#     PASS or FAIL, with the first -max mismatches of each kind named. -->
+sub clone_check {
+my ($clonesFile, $ref, $noCells, $max) = ("", "", 0, 5);
+my $noOfArguments = @_;
+if ( $noOfArguments < 1 || $_[0] eq '-h' || $_[0] eq '-help' ) {
+  print "Usage : clone_check -clones <file>      the clones file apply_eco wrote\n";
+  print "                    [-ref <pre-clone DEF>] undo the clones on a copy and compare with it\n";
+  print "                    [--no_cells]          compare instance names but not cells (the ECO also resized)\n";
+  print "                    [-max <n>]            mismatches named per kind (default 5)\n";
+  print "        (a) each clone is its register's cell with every input on the register's net;\n";
+  print "        (b) with -ref, the netlist with the clones undone is the -ref netlist.  Read-only.\n";
+  return;
+}
+for ( my $i = 0 ; $i < $noOfArguments ; $i++ ) {
+  if    ( $_[$i] eq "-clones" )   { $clonesFile = $_[$i+1]; }
+  elsif ( $_[$i] eq "-ref" )      { $ref = $_[$i+1]; }
+  elsif ( $_[$i] eq "--no_cells" ) { $noCells = 1; }
+  elsif ( $_[$i] eq "-max" )      { $max = $_[$i+1]; }
+}
+if ( $clonesFile eq "" ) { print "ERROR-PAR-CLN_CHK : 001 : no clones file, give -clones\n"; return; }
+unless ( scalar(keys %CADB) > 0 ) { print "ERROR-PAR-CLN_CHK : 002 : no flat database; load the design the clones were applied to\n"; return; }
+my $fh;
+unless ( open($fh, "<", $clonesFile) ) { print "ERROR-PAR-CLN_CHK : 003 : cannot read $clonesFile : $!\n"; return; }
+my @rows = ();
+while ( my $l = <$fh> ) {
+  chomp($l);
+  next if ( $l =~ /^\s*(#|$)/ || $l =~ /^original\t/ );
+  my @f = split(/\t/, $l, -1);
+  if ( @f < 9 ) { print "ERROR-PAR-CLN_CHK : 004 : $clonesFile line $.: not a clones record\n"; close($fh); return; }
+  push(@rows, { REG => $f[0], CL => $f[1], CELL => $f[2], OP => $f[6], REGNET => $f[7], NET => $f[8] });
+}
+close($fh);
+
+#----- (a) ------------------------------------------------------------------#
+my @badA = ();
+foreach my $r ( @rows ) {
+  my ($reg, $cl) = ($r->{REG}, $r->{CL});
+  if ( !exists $CADB{$reg} || !exists $COMP_ALREADY{$reg} ) { push(@badA, "$cl: its register $reg is not in the design"); next; }
+  if ( !exists $CADB{$cl}  || !exists $COMP_ALREADY{$cl} )  { push(@badA, "$cl: not in the design"); next; }
+  my ($cO, $cC) = ($CADB{$reg}->dbCadbGetCellref, $CADB{$cl}->dbCadbGetCellref);
+  if ( $cO ne $cC ) { push(@badA, "$cl: is $cC, its register $reg is $cO"); next; }
+  push(@badA, "$cl: is $cC, the clones file says $r->{CELL}") if ( $cC ne $r->{CELL} );
+  unless ( exists $PLDB{$cC} ) { push(@badA, "$cl: cell $cC not in the loaded LEF"); next; }
+  my %pins = map { $_ => 1 } ( keys %{$COMP_ALREADY{$reg}}, keys %{$COMP_ALREADY{$cl}} );
+  foreach my $p ( sort keys %pins ) {
+    my $dir = $PLDB{$cC}->dbMdbGetPinDir($p);
+    next if ( $dir eq "" );
+    my $nO = $COMP_ALREADY{$reg}{$p} // ""; $nO = "(unconnected)" if ( $nO eq "" );
+    my $nC = $COMP_ALREADY{$cl}{$p}  // ""; $nC = "(unconnected)" if ( $nC eq "" );
+    if ( $dir eq "1" ) {
+      if ( $p eq $r->{OP} ) {
+        push(@badA, "$cl/$p: on $nC, the clones file says $r->{NET}") if ( $nC ne $r->{NET} );
+        push(@badA, "$reg/$p: on $nO, the clones file says $r->{REGNET}") if ( $nO ne $r->{REGNET} );
+      } elsif ( $nC ne "(unconnected)" ) {
+        push(@badA, "$cl/$p: output on $nC, a phase A clone drives only $r->{OP}");
+      }
+      next;
+    }
+    if ( $nO ne $nC ) { push(@badA, "$cl/$p: on $nC, $reg/$p is on $nO"); next; }
+    push(@badA, "$cl/$p: net $nC does not list it") if ( $nC ne "(unconnected)" && exists $NETS_ALREADY{$nC} && !exists $NETS_ALREADY{$nC}{$cl} );
+  }
+  push(@badA, "$cl: out_pin $r->{OP} is not an output of $cC") unless ( $PLDB{$cC}->dbMdbGetPinDir($r->{OP}) eq "1" );
+}
+printf("INFO-PAR-CLN_CHK : 005 : (a) %d clone(s) of %s: %d mismatch(es) against their registers\n", scalar(@rows), $clonesFile, scalar(@badA));
+for ( my $i = 0 ; $i < @badA && $i < $max ; $i++ ) { print "ERROR-PAR-CLN_CHK : 006 : (a) $badA[$i]\n"; }
+
+#----- (b) ------------------------------------------------------------------#
+my $failB = 0;
+if ( $ref ne "" ) {
+  my %refRec = ();
+  my $nRef = &clone_check_read_def($ref, \%refRec, $noCells);
+  return unless ( defined $nRef );
+  my %isClone = map { $_->{CL} => 1 } @rows;
+  #<!-- the copy: net -> inst -> pin, regular nets only -->
+  my %conn = ();
+  foreach my $n ( keys %NETS_ALREADY ) {
+    next if ( exists $NADB{$n} && $NADB{$n}->dbNadbGetNetType );
+    $conn{$n} = { %{$NETS_ALREADY{$n}} };
+  }
+  foreach my $r ( @rows ) {
+    my ($cl, $on, $rn) = ($r->{CL}, $r->{NET}, $r->{REGNET});
+    if ( exists $conn{$on} ) {
+      foreach my $i ( keys %{$conn{$on}} ) {
+        next if ( $i eq $cl );
+        $conn{$rn}{$i} = $conn{$on}{$i};
+      }
+      delete $conn{$on};
+    }
+    foreach my $p ( keys %{$COMP_ALREADY{$cl} || {}} ) {
+      my $n = $COMP_ALREADY{$cl}{$p};
+      delete $conn{$n}{$cl} if ( defined $n && exists $conn{$n} );
+    }
+  }
+  my @onlyHere = ();
+  my $nHere = 0;
+  my $seen = sub {
+    my ($rec) = @_;
+    $nHere++;
+    if ( exists $refRec{$rec} ) { delete $refRec{$rec}; } else { push(@onlyHere, $rec); }
+  };
+  foreach my $n ( keys %conn ) {
+    $seen->("net\t$n");
+    foreach my $i ( keys %{$conn{$n}} ) {
+      my $who = exists $PORTS_ALREADY{$TOP_MODULE}{$i} ? "PIN" : $i;
+      $seen->("pin\t$n\t$who\t$conn{$n}{$i}");
+    }
+  }
+  foreach my $i ( keys %COMP_ALREADY ) {
+    next if ( !exists $CADB{$i} || exists $isClone{$i} );
+    $seen->( $noCells ? "inst\t$i" : "inst\t$i\t" . $CADB{$i}->dbCadbGetCellref );
+  }
+  my @onlyRef = sort keys %refRec;
+  @onlyHere = sort @onlyHere;
+  $failB = @onlyRef + @onlyHere;
+  printf("INFO-PAR-CLN_CHK : 007 : (b) with the clones undone: %d record(s) here, %d in %s; %d only here, %d only in the ref\n",
+         $nHere, $nRef, $ref, scalar(@onlyHere), scalar(@onlyRef));
+  for ( my $i = 0 ; $i < @onlyHere && $i < $max ; $i++ ) { ( my $s = $onlyHere[$i] ) =~ s/\t/ /g; print "ERROR-PAR-CLN_CHK : 008 : (b) only here:   $s\n"; }
+  for ( my $i = 0 ; $i < @onlyRef  && $i < $max ; $i++ ) { ( my $s = $onlyRef[$i] )  =~ s/\t/ /g; print "ERROR-PAR-CLN_CHK : 009 : (b) only in ref: $s\n"; }
+}
+if ( @badA || $failB ) {
+  printf("ERROR-PAR-CLN_CHK : 010 : FAIL: %d clone(s), %d mismatch(es) against the registers%s\n", scalar(@rows), scalar(@badA),
+         $ref ne "" ? ", $failB record(s) differ from $ref with the clones undone" : "");
+} else {
+  printf("INFO-PAR-CLN_CHK : 011 : PASS: %d clone(s) are copies of their registers%s\n", scalar(@rows),
+         $ref ne "" ? ", and undoing them gives $ref" . ( $noCells ? " (instance names, cells not compared)" : "" ) : "");
+}
+}# sub clone_check
+#------------------------------------------------------------------------------------------#
+
+#<!-- The records of a DEF, as clone_check builds them from the database:
+#     "net N", "pin N inst pin" (a port as "pin N PIN port"), "inst I cell"
+#     (or "inst I" with $noCells).  A net's pins are the ( a b ) groups before
+#     its first "+" -- after that they are routing points.  Returns the
+#     number of records, undef if the file cannot be read. -->
+sub clone_check_read_def {
+my ($file, $rec, $noCells) = @_;
+my $fh;
+my $ok = ( $file =~ /\.gz$/ ) ? open($fh, "-|", "gzip", "-dc", $file) : open($fh, "<", $file);
+unless ( $ok ) { print "ERROR-PAR-CLN_CHK : 012 : cannot read $file : $!\n"; return undef; }
+my ($sec, $net, $inPins) = ("", undef, 0);
+my $n = 0;
+while ( my $l = <$fh> ) {
+  if ( $l =~ /^\s*END\s+(COMPONENTS|NETS)\b/ ) { $sec = ""; next; }
+  if ( $l =~ /^\s*(COMPONENTS|NETS)\s+\d+\s*;/ ) { $sec = $1; next; }
+  next if ( $sec eq "" );
+  if ( $sec eq "COMPONENTS" ) {
+    if ( $l =~ /^\s*-\s+(\S+)\s+(\S+)/ ) { $rec->{ $noCells ? "inst\t$1" : "inst\t$1\t$2" } = 1; $n++; }
+    next;
+  }
+  if ( $l =~ s/^\s*-\s+(\S+)// ) { $net = $1; $inPins = 1; $rec->{"net\t$net"} = 1; $n++; }
+  next unless ( defined $net );
+  if ( $inPins ) {
+    my $body = $l;
+    if ( $body =~ s/\+.*//s ) { $inPins = 0; }
+    $body =~ s/;.*//s;
+    while ( $body =~ /\(\s*(\S+)\s+(\S+)\s*\)/g ) { $rec->{"pin\t$net\t$1\t$2"} = 1; $n++; }
+  }
+  if ( $l =~ /;/ ) { $net = undef; $inPins = 0; }
+}
+close($fh);
+return $n;
+}# sub clone_check_read_def
+#------------------------------------------------------------------------------------------#
+
+1;

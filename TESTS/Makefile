@@ -582,6 +582,37 @@ nangate_ungroup_escaped:
 	grep -qF 'bt_assign_buf_0 (' workarea/ungroup_esc/ug_buf.v && ! grep -q "^assign" workarea/ungroup_esc/ug_buf.v || { echo "nangate_ungroup_escaped: set_write_assign_as_buffer left an assign"; exit 1; }
 	@echo "nangate_ungroup_escaped: escaped nets survive ungroup, both ways of writing assigns parse"
 
+# Register cloning, phase A (apply_eco CLONE lines, clone_check).  A 23-cell
+# design (clone/clone_t.v) is placed; then, from that DEF, ten ECOs that must
+# each be refused whole -- a register that is not there, an AND gate, a
+# latch, the clock gate, a d0nt_ flop, a clone or net name already taken, D
+# as the output, a load from another net, a RESIZE below the CLONE -- and one
+# that resizes r1 and then clones r0 and r1 onto their own sites with 4 and 3
+# of their loads.  Checked: every refusal, the counts, legalize_flat
+# --incremental moving just the two clones, clone_check passing with the
+# undo compared to the placed DEF (and naming exactly r1 when cells are
+# compared, as r1 was resized), an independent check of the written DEF
+# (pins, loads, undo, overlaps in integer DBU); then r0's clone has its D
+# moved to another net and both clone_check and the DEF check must fail.
+CLONE_REFUSED = no such instance|AND2_X1 is not sequential|DLH_X1 is a latch|CLKGATE_X1 is a clock-gating cell|d0nt_r2: don.t-touch|instance name i0 already taken|net q1 already exists|D is not an output of DFF_X1|n0/A1 is on q1, not on q0|below the CLONE line of r0
+nangate_clone:
+	rm -rf workarea/clone; mkdir -p workarea/clone
+	cd workarea/clone && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../clone/place.tcl > place.log 2>&1
+	test -s workarea/clone/pre.def || { echo "nangate_clone: no placement, see workarea/clone/place.log"; exit 1; }
+	python3 clone/make_ecos.py workarea/clone/pre.def workarea/clone/eco
+	cd workarea/clone && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../clone/apply.tcl > apply.log 2>&1
+	[ "$$(grep -cE 'AP_ECO : 003 : 1 problem.*($(CLONE_REFUSED))' workarea/clone/apply.log)" -eq 10 ] || { echo "nangate_clone: not all ten bad ECOs were refused for their reason"; grep "AP_ECO : 003" workarea/clone/apply.log; exit 1; }
+	grep -qF "AP_ECO : 004 : 0 buffer(s) added, 0 cell(s) slid aside, 1 resized, 2 register(s) cloned (7 load(s) moved onto the clones, recorded in clone_t.clones.tsv), 7 pin(s) moved" workarea/clone/apply.log || { echo "nangate_clone: the good ECO was not applied as written"; grep "AP_ECO : 004" workarea/clone/apply.log; exit 1; }
+	grep -qP '^r1\tr1_cl\tDFFR_X2\t.*\tq1\tq1_cl\t3\tn3/A1 n4/A1 n5/A1$$' workarea/clone/clone_t.clones.tsv || { echo "nangate_clone: r1 was not cloned as the resized cell with its three loads"; cat workarea/clone/clone_t.clones.tsv; exit 1; }
+	grep -q "LEGAL : 054 : --incremental: [0-9]* cell(s) already legal and kept, 2 moved" workarea/clone/apply.log || { echo "nangate_clone: legalize_flat --incremental did not move just the two clones"; grep "LEGAL : 054" workarea/clone/apply.log; exit 1; }
+	[ "$$(grep -c 'CLN_CHK : 011 : PASS: 2 clone(s)' workarea/clone/apply.log)" -eq 2 ] && grep -qF "CLN_CHK : 011 : PASS: 2 clone(s) are copies of their registers, and undoing them gives pre.def (instance names" workarea/clone/apply.log || { echo "nangate_clone: clone_check did not pass the clones"; grep "CLN_CHK" workarea/clone/apply.log; exit 1; }
+	grep -qF "CLN_CHK : 008 : (b) only here:   inst r1 DFFR_X2" workarea/clone/apply.log && grep -qF "CLN_CHK : 010 : FAIL: 2 clone(s), 0 mismatch(es) against the registers, 2 record(s) differ" workarea/clone/apply.log || { echo "nangate_clone: comparing cells did not name exactly the resized r1"; grep "CLN_CHK" workarea/clone/apply.log; exit 1; }
+	grep -qF "CLN_CHK : 006 : (a) r0_cl/D: on d1, r0/D is on d0" workarea/clone/apply.log && grep -qF "CLN_CHK : 010 : FAIL: 2 clone(s), 1 mismatch(es)" workarea/clone/apply.log || { echo "nangate_clone: clone_check did not fail the broken clone"; grep "CLN_CHK" workarea/clone/apply.log; exit 1; }
+	python3 clone/check_clone.py workarea/clone/pre.def workarea/clone/post.def workarea/clone/clone_t.clones.tsv library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef
+	! python3 clone/check_clone.py workarea/clone/pre.def workarea/clone/broken.def workarea/clone/clone_t.clones.tsv library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef > workarea/clone/broken.check 2>&1 || { echo "nangate_clone: the DEF check passed the broken clone"; exit 1; }
+	grep -qF "FAIL: r0_cl/D on d1, r0/D on d0" workarea/clone/broken.check || { cat workarea/clone/broken.check; echo "nangate_clone: the DEF check failed the broken clone for another reason"; exit 1; }
+	@echo "nangate_clone: 10 bad ECOs refused, 2 registers cloned with 7 loads, legal; clone_check and the DEF check pass them and fail the broken one"
+
 # Buffer trees, port-local.  A select fans out to 256 gates inside a child
 # module that is instantiated twice and kept as its own module (-flatten_below
 # 0); -margin 0.1 makes that load need a tree.  The tree must be built inside
@@ -674,7 +705,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_hp_args nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
