@@ -789,6 +789,15 @@ if ( exists $MODULE_ALREADY{$cell} ) {
                print "DBG-PAR-VERI : 005 : checking type of $pin\n" if($DEBUG == 300);
                my $pinType = 0 ; # signal by default
                my $pinDir = 0 ; # signal by default
+               #<!-- $widthStr is a package global and only a known port of the
+               #     child sets it.  A black box's pin (class 11, below) is never
+               #     known, so its net was declared with whatever width the pin
+               #     before it left: a 1-bit net driven by a black box came out
+               #     "wire [99:0]" after an instance whose last pin was 100 bits,
+               #     and ungroup then refused the 1-bit ports it fed.  A width
+               #     nobody knows is no width; a bus the module declares is
+               #     restored from its own declaration further down. -->
+               $widthStr = "";
                if ( exists $MODULE_ALREADY{$cell}->{ins}{$pin} ) {
                $pinType = $MODULE_ALREADY{$cell}->dbVNOMGetInputType($pin);
                $widthStr = $MODULE_ALREADY{$cell}->dbVNOMGetInputBits($pin);

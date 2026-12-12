@@ -603,6 +603,27 @@ nangate_blackbox:
 	cd workarea/bb && yosys -q -p "$(BB_YOSYS); read_verilog -noautowire bb_top.hier.v; hierarchy -check -top bb_top" > yosys_hier.log 2>&1 || { echo "nangate_blackbox: --hier output does not parse, see workarea/bb/yosys_hier.log"; exit 1; }
 	@echo "nangate_blackbox: all expected results"
 
+# A black box's net gets no width from a pin before it.  write_verilog --hier
+# kept the child pin's width in a global that only a defined child's port
+# sets; a black box's pin left it alone, so its net was declared with the
+# width of whatever pin came before it.  Here u_rx's last pin is 100 bits and
+# the 1-bit rdy that the black box drives came out "wire [99:0] rdy"; read
+# back, ungroup refused u_rx's 1-bit ports (005).  The released tools are the
+# control: they write [99:0] and ungroup refuses.  Checked: rdy declared 1 bit,
+# ungroup dissolves u_rx, and yosys finds no port it has to resize.
+BW_YOSYS = read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -sv ../../rtls/bbwidth/bbwidth_stubs.v
+nangate_bbwidth:
+	mkdir -p workarea/bbw
+	cd workarea/bbw && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../bbwidth/bbwidth.tcl > run.log 2>&1
+	cd workarea/bbw && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../bbwidth/readback.tcl > readback.log 2>&1
+	grep -qx "wire  rdy ;" workarea/bbw/bw_top.hier.v || { echo "nangate_bbwidth: rdy not declared as a 1-bit wire"; exit 1; }
+	! grep -q "wire \[.*\] rdy" workarea/bbw/bw_top.hier.v || { echo "nangate_bbwidth: rdy declared as a bus"; exit 1; }
+	! grep -q "ERR-TST-UNGROUP : 005" workarea/bbw/readback.log || { echo "nangate_bbwidth: ungroup found a width mismatch"; exit 1; }
+	grep -q "INFO-TST-UNGROUP : 006 : 1 instance(s) dissolved into bw_top: 2 cell(s)" workarea/bbw/readback.log || { echo "nangate_bbwidth: u_rx not dissolved"; exit 1; }
+	cd workarea/bbw && yosys -p "$(BW_YOSYS); read_verilog -noautowire bw_top.hier.v; hierarchy -check -top bw_top" > yosys_hier.log 2>&1 || { echo "nangate_bbwidth: --hier output does not parse, see workarea/bbw/yosys_hier.log"; exit 1; }
+	! grep -q "Resizing cell port" workarea/bbw/yosys_hier.log || { echo "nangate_bbwidth: yosys resized a port, see workarea/bbw/yosys_hier.log"; exit 1; }
+	@echo "nangate_bbwidth: all expected results"
+
 # Hard macros placed by hier_place_all: a 12-macro wrapper module (memwrap,
 # twelve TESTRAMs on one net) inside the vedic design.  Without the macro
 # work (--no_macro_legalize, the control) the block pass leaves them
@@ -805,7 +826,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
