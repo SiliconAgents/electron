@@ -224,6 +224,65 @@ nangate_unshare:
 	@grep -q "HR_PL_ALL : 051 : -only vedic_8x8__us1: 1 instance(s)" workarea/unshare_state.log || { echo "nangate_unshare: a copy could not be re-placed alone after read_hier_state"; exit 1; }
 	@echo "nangate_unshare: all expected results"
 
+# nangate_replace_auto: an incremental placement after a resynthesis.  The two
+# lanes sharing a vedic_8x8 placed with --unshare and their state saved (ra0);
+# then, each in a new session from that state, read_hier_state -replace auto
+# and hier_place_all --keep_shapes -replace auto on:
+#   same  the same netlist: nothing placed again, the DEF identical
+#   swap  adder4 with one NAND2 become a NOR2, 27 cells as before -- a count
+#         cannot see it; the fingerprint must: adder4 and its --unshare copy
+#         placed again, and every cell outside their 8 instances unmoved
+#   grow  adder4 with 6 buffers more, +21% area: over the 5% threshold, so
+#         vedic_4x4 (and its copy) is placed again in its box, and nothing
+#         outside its 8 instances moves
+#   grow_old  the same, from a state stripped of fingerprints and areas, as
+#         one written before them: warned, found by count, no climb
+#   grow_list  the explicit list (-replace vedic_4x4,vedic_4x4__us1) still
+#         works as it did: the top placed again with them
+# Every outcome checked on the written DEFs (check_replace_auto.py) and the
+# hash seed pinned, so "unmoved" is byte for byte.  About two minutes.
+COMMA := ,
+RA_RUN = sed -e "s\#@NET@\#$(2)\#g" -e "s\#@STATE@\#$(3)\#g" -e "s\#@REPLACE@\#$(4)\#g" -e "s\#@OUT@\#$(1)\#g" nangate_replace_auto_b.tcl > workarea/$(1).tcl ; \
+  cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f $(1).tcl > $(1).log 2>&1
+RA_EXPECT = grep -q "$(2)" workarea/$(1).log || { echo "nangate_replace_auto: expected \"$(2)\" in workarea/$(1).log"; exit 1; }
+nangate_replace_auto:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	for m in swap grow; do awk -v mode=$$m -f replace_auto/variant.awk workarea/vedic_filter.vg > workarea/ra_vedic_$$m.vg; done
+	cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_replace_auto.tcl > ra0.log 2>&1
+	$(call RA_EXPECT,ra0,WR_HR_ST : 002 : 20 module floorplan(s) of two_lanes written to ra0.state.gz)
+	$(call RA_RUN,ra_same,vedic_filter.vg,ra0.state.gz,auto)
+	$(call RA_EXPECT,ra_same,RD_HR_ST : 016 : -replace auto: nothing changed since ra0.state.gz was written)
+	$(call RA_EXPECT,ra_same,HR_PL_ALL : 016 : 0 module(s) placed)
+	@for f in ra0 ra_same; do grep -h "PLACED\|FIXED" workarea/$$f.def | sort > workarea/$$f.placed; done
+	@cmp -s workarea/ra0.placed workarea/ra_same.placed || { echo "nangate_replace_auto: same: an unchanged netlist did not load as it was saved"; exit 1; }
+	$(call RA_RUN,ra_swap,ra_vedic_swap.vg,ra0.state.gz,auto)
+	$(call RA_EXPECT,ra_swap,RD_HR_ST : 014 : -replace auto: adder4: other cells or blocks$(COMMA) 27 of its own as before)
+	$(call RA_EXPECT,ra_swap,RD_HR_ST : 014 : -replace auto: adder4__us1: other cells or blocks)
+	$(call RA_EXPECT,ra_swap,RD_HR_ST : 015 : -replace auto: 2 module(s) placed again automatically .* the top kept.$(COMMA) from 2 root(s): adder4 adder4__us1$$)
+	$(call RA_EXPECT,ra_swap,HR_PL_ALL : 016 : 2 module(s) placed)
+	$(call RA_EXPECT,ra_swap,LEGAL : 058 : checked: no overlaps)
+	python3 check_replace_auto.py workarea/ra0.def workarea/ra_swap.def '^L[AB]/M/V[5-8]/A0/' --min_moved 9
+	$(call RA_RUN,ra_grow,ra_vedic_grow.vg,ra0.state.gz,auto)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 014 : -replace auto: adder4: 27 -> 33 cells of its own)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 014 : -replace auto: vedic_4x4: the cell area of its block adder4 moved +21.4%)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 014 : -replace auto: vedic_4x4__us1: the cell area of its block adder4__us1 moved)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 015 : -replace auto: 10 module(s) placed again automatically (2 changed$(COMMA) 2 added for their blocks' area$(COMMA) 6 under them; the top kept)$(COMMA) from 2 root(s): vedic_4x4 vedic_4x4__us1$$)
+	$(call RA_EXPECT,ra_grow,HR_PL_ALL : 016 : 10 module(s) placed)
+	$(call RA_EXPECT,ra_grow,LEGAL : 058 : checked: no overlaps)
+	python3 check_replace_auto.py workarea/ra0.def workarea/ra_grow.def '^L[AB]/M/V[5-8]/' --min_moved 1000
+	cd workarea ; perl ../replace_auto/strip_state.pl ra0.state.gz ra0_old.state.gz
+	$(call RA_RUN,ra_grow_old,ra_vedic_grow.vg,ra0_old.state.gz,auto)
+	$(call RA_EXPECT,ra_grow_old,WARN-RD_HR_ST : 011 : ra0_old.state.gz holds no cell fingerprints)
+	$(call RA_EXPECT,ra_grow_old,WARN-RD_HR_ST : 012 : ra0_old.state.gz holds no cell areas)
+	$(call RA_EXPECT,ra_grow_old,RD_HR_ST : 015 : -replace auto: 2 module(s) placed again automatically .*from 2 root(s): adder4 adder4__us1$$)
+	python3 check_replace_auto.py workarea/ra0.def workarea/ra_grow_old.def '^L[AB]/M/V[5-8]/A0/' --min_moved 100
+	$(call RA_RUN,ra_grow_list,ra_vedic_grow.vg,ra0.state.gz,vedic_4x4$(COMMA)vedic_4x4__us1)
+	$(call RA_EXPECT,ra_grow_list,RD_HR_ST : 008 : 2 module(s) changed since ra0.state.gz was written are placed again)
+	$(call RA_EXPECT,ra_grow_list,HR_PL_ALL : 016 : 11 module(s) placed)
+	@! grep -q "ERR-" workarea/ra_grow_list.log || { echo "nangate_replace_auto: grow_list: an explicit -replace list was refused"; exit 1; }
+	@echo "nangate_replace_auto: all expected results"
+
 # nangate_jobs: hier_place_all -jobs 4 against the same walk one module at a
 # time, each in its own session with the Perl hash seed pinned, on the two
 # lane modules sharing a vedic_8x8 -- with --unshare (every subtree can go to
@@ -727,7 +786,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

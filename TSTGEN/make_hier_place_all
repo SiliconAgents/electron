@@ -1410,7 +1410,10 @@ my $subOf; $subOf = sub {
   return $sub{$m} = \%s;
 };
 my $weight = sub { my $w = 0; $w += ( $own{$_} || 0 ) foreach ( keys %{$_[0]} ); return $w; };
-my $total = $weight->($subOf->($order->[0][0]));
+#<!-- every module in the order, not the first one's subtree: after
+#     read_hier_state -replace auto the order can be a forest with no top in
+#     it, and the first root's subtree alone printed "-76% of the cells" -->
+my $total = $weight->({ map { $_->[0] => 1 } @$order });
 my $limit = $total / $jobs;
 my %assigned = ();          # module => task index
 my @tasks = ();
@@ -2124,13 +2127,18 @@ if ( $noOfArguments > 0 && ($_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP'
   print "                                          with --keep_shapes: its children move as\n";
   print "                                          blocks by its -floorplan_spec line, its own\n";
   print "                                          cells are placed again, nothing else moves\n";
-  print "                       -replace <m,m|changed>  with --keep_shapes: the top and these modules'\n";
-  print "                                          subtrees are placed again, the rest kept as\n";
-  print "                                          committed and moved as blocks.  \"changed\" adds\n";
+  print "                       -replace <m,m|changed|auto>  the top and these modules'\n";
+  print "                                          subtrees are placed again (needs --keep_shapes),\n";
+  print "                                          the rest kept as committed and moved as\n";
+  print "                                          blocks.  \"changed\" adds\n";
   print "                                          every top-level block whose -block_targets shape\n";
   print "                                          its committed box does not have; a top-level\n";
   print "                                          block named here is sized afresh, a deeper one\n";
   print "                                          keeps its box.  After read_hier_state\n";
+  print "                                          \"auto\": what read_hier_state -replace auto\n";
+  print "                                          found changed, each in the box it has; with\n";
+  print "                                          nothing else named and the top unchanged,\n";
+  print "                                          the top is not placed again\n";
   print "                       -cells_anchor <command> hier_place_cells -anchor for every module\n";
   print "                                          placed (with -only, that one): e.g.\n";
   print "                                          3RDBIN/array_anchor for a register file\n";
@@ -2495,6 +2503,7 @@ if ( $netWeights ne "" ) {
 #     outside its min/max -- by more than 1% or 1 um. -->
 my %replaceSet = ();
 my %reshape = ();
+my $replaceTop = 1;
 if ( $replace ne "" ) {
   my %allPaths = ();
   &dbfTstgenHierAllInstPaths($top, "", \%allPaths);
@@ -2508,6 +2517,15 @@ if ( $replace ne "" ) {
   my (@roots, @bad) = ();
   foreach my $r ( split(/,/, $replace) ) {
     next if ( $r eq "" );
+    #<!-- auto: what read_hier_state -replace auto found changed -->
+    if ( $r eq "auto" ) {
+      unless ( ref $HIER_STATE_AUTO eq "HASH" ) {
+        print "ERR-TST-HR_PL_ALL : 109 : -replace auto: the modules come from read_hier_state -replace auto, which this session has not run\n";
+        return &dbfBatchRefused("hier_place_all");
+      }
+      push(@roots, grep { exists $allPaths{$_} && $_ ne $top } @{$HIER_STATE_AUTO->{roots}});
+      next;
+    }
     if ( $r ne "changed" ) {
       if ( exists $allPaths{$r} && $r ne $top ) { push(@roots, $r); } else { push(@bad, $r); }
       next;
@@ -2541,6 +2559,12 @@ if ( $replace ne "" ) {
     print "ERR-TST-HR_PL_ALL : 082 : -replace: @bad " . ( @bad > 1 ? "are" : "is" ) . " not a module under $top\n";
     return &dbfBatchRefused("hier_place_all");
   }
+  #<!-- auto alone, with the top unchanged, leaves the top where it is: its
+  #     kept blocks do not move, and each module placed again is a root inside
+  #     a kept parent, in the box it has.  Anything else named places the top
+  #     again, as -replace always has. -->
+  $replaceTop = ( grep { $_ ne "auto" && $_ ne "" } split(/,/, $replace) ) ? 1
+              : ( ref $HIER_STATE_AUTO eq "HASH" && $HIER_STATE_AUTO->{top} ) ? 1 : 0;
   my %isRoot = map { $_ => 1 } @roots;
   my @todo = @roots;
   while ( defined( my $m = shift @todo ) ) {
@@ -2549,7 +2573,7 @@ if ( $replace ne "" ) {
   }
   my @shared = ();
   foreach my $m ( sort keys %replaceSet ) {
-    my @kept = grep { $_ ne $top && ! $replaceSet{$_} } sort keys %{$parents{$m} || {}};
+    my @kept = grep { ( $_ ne $top || ! $replaceTop ) && ! $replaceSet{$_} } sort keys %{$parents{$m} || {}};
     if ( ! @kept )        { $reshape{$m} = 1; }
     elsif ( ! $isRoot{$m} ) { push(@shared, "$m (under @kept)"); }
   }
@@ -2557,7 +2581,7 @@ if ( $replace ne "" ) {
     print "ERR-TST-HR_PL_ALL : 083 : -replace: placing again a module that kept blocks also use would change them too: @shared\n";
     return &dbfBatchRefused("hier_place_all");
   }
-  @order = grep { $_->[0] eq $top || $replaceSet{$_->[0]} } @order;
+  @order = grep { ( $_->[0] eq $top && $replaceTop ) || $replaceSet{$_->[0]} } @order;
   #<!-- hier2flat moves the cells of the top's kept blocks with them; a block
   #     that holds anything placed again has its cells looked up instead -->
   if ( exists $HIER2FLAT_RIGID{module} ) {
