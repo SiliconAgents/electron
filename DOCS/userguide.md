@@ -1,0 +1,852 @@
+# Electron User Guide
+
+**Electron** is an open-source ASIC place-and-route suite for hierarchical
+designs. It is licensed under AGPL-3.0, runs in a reproducible container, and
+is built around the idea that a large design's module hierarchy is a physical
+design asset — not an obstacle to be flattened away.
+
+---
+
+## Contents
+
+1. [What electron does](#1-what-electron-does)
+2. [How it differs from other open-source PnR tools](#2-how-it-differs-from-other-open-source-pnr-tools)
+3. [Architecture overview](#3-architecture-overview)
+4. [Getting started](#4-getting-started)
+5. [The flat flow](#5-the-flat-flow)
+6. [The hierarchical flow](#6-the-hierarchical-flow)
+7. [Synthesis — flat and hierarchical](#7-synthesis--flat-and-hierarchical)
+8. [Legalization](#8-legalization)
+9. [Timing and analytics](#9-timing-and-analytics)
+10. [Exploration and learning tools](#10-exploration-and-learning-tools)
+11. [Command reference](#11-command-reference)
+12. [3RDBIN utility reference](#12-3rdbin-utility-reference)
+
+---
+
+## 1. What electron does
+
+Electron takes a gate-level Verilog netlist and a technology library (LEF + liberty)
+and produces a placed, legalized design written as DEF. It can drive qrouter for
+detail routing. The same suite also drives synthesis via yosys-slang, so the
+complete RTL-to-routed-DEF flow runs from inside one tool.
+
+Three executables are built from the same source:
+
+| executable | purpose |
+|---|---|
+| `electron` | flat flow — one design, all cells at once |
+| `electron_hier` | hierarchical flow — places blocks into their parent |
+| `electron_proto` | prototyping flow — rapid exploration without full detail |
+
+All three accept Tcl scripts, have an interactive prompt, and optionally open a
+Tk GUI. All three run identically inside the container.
+
+---
+
+## 2. How it differs from other open-source PnR tools
+
+### The hierarchy problem
+
+Modern designs are hierarchical by necessity. A 2 million-cell block is built
+from hundreds of named sub-blocks; the physical design intent lives in those
+names and boundaries. A tool that flattens to a sea of cells discards that
+information and forces the placer to rediscover structure it already had.
+
+Electron keeps the hierarchy. `hier_place` arranges sub-blocks inside their
+parent's floorplan, then descends. The placer works with blocks of understandable
+size at every level of the tree; it never sees the full 2 million cells at once.
+
+### Comparison with OpenROAD
+
+OpenROAD (via the OpenROAD-flow-scripts) is the most widely used open-source PnR
+flow. It is excellent at what it was designed for: pushing a fully-flattened
+netlist through a mature optimization pipeline (RePlAce → OpenDP → TritonCTS →
+FastRoute → TritonRoute). Electron does something different.
+
+| capability | OpenROAD | electron |
+|---|---|---|
+| Placement model | Flat (RePlAce / global + OpenDP / detail) | Hierarchical first, flat legalization after |
+| Hierarchy in placement | Not preserved | First-class: `hier_place` arranges blocks into parent |
+| Synthesis for PnR | Flattened by default | `hier_synthesis` preserves hierarchy for `hier_place` |
+| Latch mapping | Manual (no native liberty latch map) | `liberty_latchmap` auto-generates from liberty's `latch()` groups |
+| Long add-chain rebalancing | Not present | Auto-detected; compressor-tree insertion (depth: 1,900 → 97 stages) |
+| Knowledge base | Not present | `plan_place`, `synth_trials`, `synth_features` KB |
+| PPA beam search | Not present | `ppa_booster` — multi-stage beam search with user-editable strategies |
+| Analytics integration | Separate Python scripts | Photon STA + pyspark Spark analytics, arc store, `wiremodel.sca` |
+| Container / reproducibility | Build-from-source (complex) | Pre-built `.sif`, single `apptainer exec` to run anything |
+| License | BSD-3 (mixed) | AGPL-3.0 |
+
+### Why hierarchy changes everything for large designs
+
+A single yosys run on a design with 119,351 module instances does not finish —
+it optimises the same one-cell wrapper 35,968 times. Those 119,351 instances are
+111 distinct structures. `hier_synthesis` extracts the distinct levels, synthesises
+each once (deepest first), and reads each level's children as blackboxes:
+2,441,344 cells in 258 seconds where the flat run would not terminate.
+
+After that synthesis, `hier_place` can place the design block by block, using
+the hierarchy that survived synthesis as the unit of physical planning.
+OpenROAD's yosys front-end flattens the same design before placement begins.
+
+### Legalization
+
+Electron's `legalize_flat` is a Perl implementation of the Abacus algorithm.
+It produces **zero overlaps** and handles multi-row cells correctly by placing
+tall cells first and cutting the rows around them. An independent external DEF
+sweep confirms this every time the test suite runs.
+
+### Determinism and reproducibility
+
+Electron pins hash randomization (`PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0`) for
+comparison runs and documents exactly where nondeterminism lives and where it
+does not. `hier_place_all` and `legalize_flat` are deterministic. The flat
+placer upstream of legalization is not (mean legalization displacement varies
+~0.1 µm between runs); that is documented and mitigated, not hidden.
+
+---
+
+## 3. Architecture overview
+
+```
+RTL (SystemVerilog / Verilog)
+  │
+  ▼  hier_synthesis
+Hierarchical netlist (.v.gz)
+  │
+  ▼  read_verilog, elaborate
+   ┌─────────────────────────────────────────────┐
+   │  electron_hier                              │
+   │                                             │
+   │  edit_module → hier_place → commit_module  │
+   │  (top down, one level at a time)            │
+   │                       │                     │
+   │                   hier2flat                 │
+   └─────────────────────────────────────────────┘
+  │
+  ▼  place_flat_design
+Global placement (force-directed + scipy)
+  │
+  ▼  legalize_flat
+Abacus legalization — zero overlaps
+  │
+  ▼  improve_congestion
+Congestion-aware refinement
+  │
+  ▼  write_def → qrouter → routed DEF
+  │
+  ▼  Photon STA (pyspark)
+Timing, power, path analysis
+```
+
+### Three tool modes
+
+```
+electron       --nogui --cleanlog --nolog -f flat_flow.tcl
+electron_hier  --nogui --cleanlog --nolog -f hier_flow.tcl
+electron_proto --nogui --cleanlog --nolog -f proto_flow.tcl
+```
+
+### The container
+
+Everything — synthesis, placement, legalization, checking — runs in one
+Apptainer image (`INSTALL/podman/pysparkpp.sif`). The image carries:
+
+- yosys 0.64 (OSS CAD Suite 2026-05-05) with the slang plugin
+- qrouter for detail routing
+- spark-shell and photon.jar for analytics
+- Python 3.10 with scipy, numpy for the placers
+
+```bash
+apptainer exec \
+  --bind /tech:/tech --bind /proj_pd:/proj_pd \
+  --bind /home/$USER:/home/$USER \
+  INSTALL/podman/pysparkpp.sif \
+  bash -c 'cd <workarea> && PATH=/usr/bin:$PATH <repo>/electron --nogui --cleanlog --nolog -f run.tcl'
+```
+
+**Use `bash -c`, not `bash -lc`.** A login shell sources `~/.bashrc` through
+the bound home directory; that can shadow `/usr/bin/python3` with a miniconda
+build that has no scipy, killing the placers silently.
+
+---
+
+## 4. Getting started
+
+### Prerequisites
+
+- Apptainer (formerly Singularity) on the host
+- The `.sif` image at `INSTALL/podman/pysparkpp.sif`
+
+### Build
+
+```bash
+git clone <repo> electron
+cd electron
+git config core.hooksPath INSTALL/hooks   # enable pre-push check
+make                                        # builds electron, electron_hier, electron_proto
+make check                                  # check-load + check-host (~15 seconds)
+```
+
+`make check-load` loads all three tools inside the container and reports which
+file fails if any does. `make app` opens an interactive shell in the image.
+
+### A minimal flat run
+
+```tcl
+# run.tcl
+read_config_file -config /efs/pdk/library.config \
+    -foundry nangate -technode 45nm -layer 10
+read_verilog -v design.vg
+set TOP_MODULE design
+elaborate
+set_floorplan_parameters -ASPECT_RATIO 1 -UTILIZATION 70
+set_floorplan
+place_flat_design
+legalize_flat
+write_def -output placed.def --overwrite
+```
+
+```bash
+apptainer exec INSTALL/podman/pysparkpp.sif \
+  bash -c 'cd /work && PATH=/usr/bin:$PATH electron/electron --nogui --nolog -f run.tcl'
+```
+
+---
+
+## 5. The flat flow
+
+The flat flow places all cells in one pass. It is the right choice for designs
+under ~200k cells, quick experiments, and designs without meaningful hierarchy.
+
+### Key commands
+
+| step | command |
+|---|---|
+| Load PDK | `read_config_file -config <config> -foundry <f> -technode <n> -layer <l>` |
+| Load netlist | `read_verilog -v design.vg` |
+| Elaborate | `elaborate` |
+| Floorplan | `set_floorplan_parameters -ASPECT_RATIO <r> -UTILIZATION <pct>` then `set_floorplan` |
+| Power grid | `add_power_grid` |
+| Placement | `place_flat_design` |
+| Legalization | `legalize_flat` |
+| Congestion | `improve_congestion` |
+| Write | `write_def -output design.def --overwrite` |
+
+### Cell families
+
+When the PDK has more than one cell family (different site heights, different
+track pitches), specify which family to use at load time:
+
+```tcl
+read_config_file -config library.config -foundry <fab> -technode <node> \
+    -layer <n> -cell_family <name>
+```
+
+Without `-cell_family`, electron derives row height from the smallest CORE site
+across all loaded LEFs. With multiple families that is wrong in a way that makes
+`legalize_flat` 30× slower and leaves thousands of overlapping cells.
+
+---
+
+## 6. The hierarchical flow
+
+The hierarchical flow is electron's distinguishing feature. It places
+sub-blocks into their parent context, one level at a time, top down. The
+result is a placed hierarchy that reflects the design's functional structure.
+
+### The loop
+
+```
+edit_module --top      ← open the top-level pseudo model
+hier_place ...         ← arrange sub-blocks (force-directed)
+commit_module --physical_only  ← write placement back to flat database
+↓  (repeat for each child, in dependency order)
+hier2flat --physical   ← expand hierarchy to flat cells when done
+place_flat_design      ← place any remaining unplaced standard cells
+legalize_flat          ← Abacus
+```
+
+`hier_place_all` drives this loop automatically:
+
+```tcl
+read_config_file -config library.config -foundry <fab> -technode <node> -layer <n>
+read_verilog -v design.vg
+set TOP_MODULE design
+elaborate
+set_floorplan_parameters -ASPECT_RATIO 1 -UTILIZATION 70
+set_floorplan
+hier_place_all
+write_def -output placed.def --overwrite
+```
+
+### Why the order matters
+
+`dbfTstgenEditModule(M)` deletes the pseudo model of M **and all hierarchical
+children of M** before reloading. A child's size comes from its parent's
+committed floorplan. The order is therefore strict:
+
+1. Open parent with `edit_module`
+2. Place it with `hier_place`
+3. Commit it with `commit_module --physical_only`
+4. Only then open a child
+
+Reopening an ancestor mid-walk loses all children below it.
+
+### Port placement
+
+Ports are placed alongside blocks. `hier_place -kinds INST,PORT` places both.
+Port locations on the pseudo boundary feed through `commit_module` →
+`hier2flat` → `PORTS_ALREADY` for the flat flow's `write_def`.
+
+### Block arrangement exploration
+
+`3RDBIN/hier_place_sweep` sweeps the seed and other control axes and reports
+the Pareto front (overlap vs. HPWL). `hier_place` is deterministic for a given
+seed; a sweep of four seeds on a 16-block tile showed a 2.5× range in overlap
+and 8% in HPWL, with the two trading against each other.
+
+---
+
+## 7. Synthesis — flat and hierarchical
+
+### Flat synthesis
+
+```tcl
+read_library_config -config library.config -foundry <fab> -technode <node> -layer <n>
+get_std_cell_libs -vt rvt -corner tt --first --set
+synthesize -rtl design.sv -top design -out design.vg
+```
+
+`synthesize` calls yosys with `--keep-hierarchy` disabled. One yosys run, one
+flat netlist. Right for a small design or when hierarchy does not matter.
+
+### Hierarchical synthesis
+
+`hier_synthesis` is the front end for `hier_place`. It keeps hierarchy, deduplicates
+instances, and synthesises each distinct module once:
+
+```tcl
+hier_synthesis \
+    -rtl design.sv -top design \
+    -config library.config -foundry <fab> -technode <node> -layer <n> \
+    -out synth/ -netlist design.vg.gz --read \
+    -flatten_below 2000 -jobs 10
+```
+
+**What it does internally:**
+
+1. Reads the RTL with the slang plugin under `--keep-hierarchy`, producing one
+   module per instance.
+2. Deduplicates: 119,351 instances → 111 distinct structures.
+3. Ranks by depth (leaves first).
+4. Synthesises each distinct module once, with its children read as blackboxes
+   (`read_verilog -lib`), so the result is a hierarchical netlist.
+5. Verifies each mapped module with yosys's `equiv` pass.
+
+**`-flatten_below <cells>`:** A module boundary is a wall abc cannot optimise
+across. Modules with fewer than `<cells>` in their subtree are absorbed into
+their parent before synthesis. The measured trade:
+
+- Absorbing a 180-cell wrapper on a critical path → 0.4 ns timing improvement
+- Absorbing a wide, shallow module with 1,600 cells → 1.6% cell reduction (inside noise)
+- Setting `-flatten_below 2000` on an 111-module design: 2,441,344 cells in 258 s
+
+### The slang plugin
+
+`hier_synthesis` uses electron's own slang build, not the OSS CAD Suite default.
+Electron's build includes patches for constructs the upstream plugin cannot handle:
+
+- `$clog2` of a procedural variable
+- Escaped instance names under `--keep-hierarchy`
+- Async resets written as ternary expressions (lowered to `if/else`)
+- One-hot case-coverage check in quartic time (replaced with a set — seconds
+  instead of hours on a 608-bit one-hot decode)
+
+Build the plugin: `make slang-plugin` (about 3 minutes, inside the container).
+
+### Latch mapping
+
+Yosys has no native latch equivalent of `dfflibmap`. A latch in the RTL becomes
+`$_DLATCH_`, which dfflibmap ignores, abc ignores, and yosys writes to the
+netlist as a yosys internal cell — every pass reports success while the netlist
+is unmappable.
+
+`3RDBIN/liberty_latchmap` reads the liberty's `latch()` groups and builds a
+yosys techmap that maps `$_DLATCH_` to real library cells. `hier_synthesis`
+runs it automatically.
+
+### Long add-chain rebalancing
+
+A popcount written as a loop unrolls into one adder per iteration, chained:
+a 2,048-bit popcount came out 1,900 gate levels deep. abc does not rebalance
+it. `yosys_bottom_up` probes each module for chains of 8 or more addends and
+merges them into a compressor tree: 1,900 levels → 97, with no change to
+modules that have no chain.
+
+### RTL patching
+
+RTL that the slang plugin still cannot read goes through `hier_synthesis -patch
+<rules.py>` (`3RDBIN/rtl_patch`): rewrites in copies, never the original RTL.
+A rule that no longer matches is an error, not a silent no-op.
+
+---
+
+## 8. Legalization
+
+`legalize_flat` is an implementation of the Abacus algorithm. It produces
+**zero overlaps** in every configuration, including designs with multi-row cells.
+
+```tcl
+legalize_flat                   # basic: legal placement, minimum displacement
+legalize_flat --pin_spread      # pad cells in dense tiles before legalizing
+```
+
+### Zero overlaps, guaranteed
+
+Multi-row cells are placed first; the rows above each one are cut before
+single-height cells fill in. An independent 2D rectangle sweep of the written
+DEF confirms zero overlaps after every test run. Check in integer DBU, not
+microns — a float comparison against the row boundary invents a phantom overlap
+at every row.
+
+### `--pin_spread`: the routability flag
+
+When the problem is routability (too many signal pins in one tile), not legality:
+
+- Counts signal pins per 5 µm tile on the legal placement
+- Pads cells in tiles above a threshold, opening routing channels
+- Runs Abacus a second time on the padded placement
+- Falls back to the unpadded result if any cell is left without a row
+
+On the Nangate testcase: worst tile 111 → 94 pins (−15%) for 3.1% extra
+wirelength. On a 4×4 matrix block: two-thirds of the tiles over 80 pins
+eliminated for 4.9% wirelength. These numbers come from an independent DEF
+sweep, not from the command's own report.
+
+### `--spread`: use with caution
+
+The density spread pass retargets cells to neighboring bins. On the Nangate
+testcase it triples unrouted nets (77–98 → 523–544) with no area or timing
+benefit, because a move here sends a cell to the centre of a neighboring bin
+with no knowledge of what that cell drives. Enable it only when pass 2 of
+legalization reports cells with no row at all.
+
+---
+
+## 9. Timing and analytics
+
+### Photon STA
+
+Photon is electron's static timing analysis engine. It runs in pyspark (Spark +
+Scala), reads the arc store generated from the liberty files, and analyses the
+placed design's timing graph.
+
+**Setup:**
+
+```bash
+# Generate the arc store from library.config
+# (runs in the container; Spark-parallel over all liberty files)
+spark-shell --jars photon.jar -i run_arcs.sca
+```
+
+**Key Photon capabilities:**
+
+- `place_opt` — predicts repeater insertion and sizing from the placement
+  (pre-route timing estimate)
+- `modscore` — per-module timing, congestion, and demand/supply, rolled up
+  through the hierarchy
+- `analyze` — identifies failing modules, classifies failure cause (logic vs.
+  wire), and suggests actions
+- `blame` — charges failing TNS to the module whose wire caused it
+- `size` — gate sizing on the timing graph
+- `wiremodel.sca` — RC wire modelling from the arc store
+
+**Using `modscore` for synthesis decisions (`synth_trials`):**
+
+Each synthesis variant is judged by what `place_opt` and congestion make of it,
+not by the synthesis log. `3RDBIN/synth_trials` records before/after modscore
+for each tried method and learns decision stumps from the accumulated data.
+
+### Wire model
+
+`wiremodel.sca` computes RC for each net from the arc store and the placement.
+Wire resistance and capacitance are configured per PDK in `library.config`:
+
+```json
+"wire_resistance_per_micron": 0.1063,
+"wire_capacitance_per_micron": 6.63e-16
+```
+
+### SLEF and SLIB
+
+Pyspark loads the cell library in two compact formats:
+
+- **SLEF**: one line per cell with function classification (INV, BUF, DFF, LATCH,
+  ICG, DECAP, FILLER, …) — generated by `python/lef2slef.py`
+- **SLIB**: compressed timing summary — generated by `python/final_liberty_to_slib.py`
+
+Both are configured in `library.config` under `std-cell-slefs` and `std-cell-slibs`.
+
+---
+
+## 10. Exploration and learning tools
+
+### `plan_place` — placement planning and knowledge base
+
+`plan_place` is electron's planning and learning engine for hierarchical placement.
+It opens a live electron session, runs Photon beside it, and explores changes
+(module dissolves, block growth, port moves) on the live placement.
+
+```bash
+# Start a planning session
+plan_place start <plan_dir> \
+    --load run.tcl --netlist design.vg.gz --top design \
+    --spec floorplan.spec --kb <knowledge_base_dir>
+
+# Try dissolving a child module into its parent
+plan_place try <plan_dir> ungroup parent_module child_module
+
+# Explore changes automatically (finds the ones that beat the noise)
+plan_place explore <plan_dir> --modules 2 --target 0.9
+
+# Record good changes into the KB
+plan_place save <plan_dir>
+
+# Apply a KB to a new netlist (same tile, new RTL revision)
+plan_place apply --kb <kb_dir> --netlist new.vg --top design --out <out_dir>
+```
+
+The KB (`place_actions.jsonl`, `place_plans.tsv`) is keyed by module fingerprint
+— the same structural module on a different RTL revision gets the same plan
+applied automatically. Changes that beat the measurement noise are kept; the
+rest are discarded. The noise is measured with a control re-place of the
+unchanged configuration.
+
+**`plan_place level`** — the level-by-level walk:
+
+```bash
+plan_place start <plan_dir> ... --no_place --graph synth_opt.sgraph
+plan_place level <plan_dir> top              # place and size the top level
+plan_place level <plan_dir> sub_block        # then each child
+plan_place save <plan_dir>                   # adopt the plans into the KB
+```
+
+Each `level` call records the timing impact of placing that module, with the
+Photon server moved alongside it (`moveby`). Re-doing a level marks all levels
+below it stale.
+
+### `synth_trials` — learning synthesis methods
+
+```bash
+synth_trials record --kb <kb> --features <synth_features.tsv> \
+    --module <m> --method area+pmux+areamap \
+    --base base.modscore.tsv --trial trial.modscore.tsv \
+    --control control.modscore.tsv
+synth_trials rules --kb <kb> --metric tns
+```
+
+Each trial records the module's RTL features (register count, arithmetic bits,
+mux structure) alongside the before/after modscore. `rules` fits decision stumps
+from the accumulated data: "this method helps when `rtl_pmux_bits > 500`".
+
+### `synth_features` — RTL characterization
+
+```bash
+synth_features --hs <synth_work>/hs --liberty slim.lib --out features.tsv
+```
+
+Characterizes each synthesised module: RTL structure (arithmetic, registers,
+muxes, latches, port widths) and mapped netlist (cells, area, function class
+distribution). The features are the input to `synth_trials` learning.
+
+### `ppa_booster` — PPA beam search
+
+`ppa_booster` explores the PPA space for a block by beam-searching through
+synthesis variants, floorplan shapes, hierarchical arrangements, and placement
+parameters, then iterating on failing paths.
+
+```bash
+ppa_booster init <workdir> \
+    --rtl design.sv --top design \
+    --config library.config --foundry <fab> --technode <node> --layer <n> \
+    --objective "80/15/5"      # freq / power / area weights
+    --beam 4 --jobs 4
+
+ppa_booster run <workdir>      # all stages
+ppa_booster status <workdir>   # Pareto front + ranked results
+ppa_booster teach <workdir> --strategy adjacent_hot_pair \
+    --note "placing hot pairs with shared edge saved 0.2 ns on this tile"
+ppa_booster rules <workdir> --metric timing
+```
+
+Strategies live in `<workdir>/strategies.py` (copied from
+`CONFIG/ppa_strategies.py` at init time). Each strategy is a plain Python dict
+with a trigger lambda and a description. Add new heuristics by editing the file.
+`rules` ranks them by their observed correlation with PPA improvement.
+
+### `hier_place_sweep` — block arrangement sweep
+
+```bash
+hier_place_sweep \
+    --nodefile top.pseudo.nodefile \
+    --edges top.pseudo.txt \
+    --axis seed=1,2,3,4 \
+    --axis settle=0,400 \
+    --jobs 8
+```
+
+`hier_place` is deterministic for a given seed, so one run per configuration
+is the whole cost. The sweep reports the Pareto front of overlap vs. HPWL.
+Four seeds on a 16-block design showed a 2.5× range in overlap and 8% in HPWL.
+
+---
+
+## 11. Command reference
+
+Every command takes `-h` for its own help. This table is a map, not a manual.
+
+### I/O and setup
+
+| command | description |
+|---|---|
+| `read_config_file` | load PDK: tech LEF, cell LEFs, row setup |
+| `read_library_config` | record liberty paths (for synthesis) |
+| `get_std_cell_libs` | pick liberty by VT and corner; set for synthesis |
+| `read_verilog` | read a gate-level netlist |
+| `elaborate` | build the design databases from the loaded netlist |
+| `read_def` | read a placed DEF into the flat database |
+| `write_def` | write the flat design as DEF |
+| `write_verilog` | write the netlist back to Verilog |
+| `write_sdc` | write timing constraints |
+
+### Floorplan
+
+| command | description |
+|---|---|
+| `set_floorplan_parameters` | aspect ratio, utilization |
+| `set_floorplan` | create the die area and placement rows |
+| `add_power_grid` | power and ground stripes and rings |
+| `create_rows` | create rows explicitly |
+| `update_hier_floorplan_loc` | move a module's floorplan location |
+
+### Hierarchical flow
+
+| command | description |
+|---|---|
+| `edit_module` | open a module's pseudo model |
+| `hier_place` | place sub-blocks and ports (force-directed, batch mode) |
+| `hier_place_all` | automatic top-down walk |
+| `commit_module` | write placement back to the flat database |
+| `hier2flat` | expand the full hierarchy to flat cells |
+| `down_hier` / `up_hier` | navigate the hierarchy interactively |
+| `ungroup` | dissolve a child into its parent |
+| `uniquify_module` | make a shared module unique before editing |
+
+### Placement and legalization
+
+| command | description |
+|---|---|
+| `place_flat_design` | global flat placement (force-directed + scipy) |
+| `legalize_flat` | Abacus legalization; zero overlaps |
+| `improve_congestion` | congestion-aware cell spreading |
+| `compact_place` | reduce whitespace in an already-legal placement |
+| `arrange_macros` | place hard macros before standard cells |
+| `do_place` | low-level placer interface |
+
+### Synthesis
+
+| command | description |
+|---|---|
+| `synthesize` | flat synthesis via yosys-slang |
+| `hier_synthesis` | hierarchical synthesis; preserves hierarchy for `hier_place` |
+| `read_library_config` | set liberty paths from library.config |
+| `get_std_cell_libs` | pick the liberty for synthesis |
+
+### Timing and analysis
+
+| command | description |
+|---|---|
+| `build_timing_graph` | build the timing graph from the placed design |
+| `write_sgraph` | write the timing graph (Photon input) |
+| `write_flat_graph` / `write_pseudo_graph` | write placement graphs |
+| `do_analyze` | run connectivity and timing analysis |
+| `trace_clock_roots` | identify clock sources |
+| `trace_clock_domain` | trace all clocks through the design |
+| `check_const_logic` | find constant-driven logic |
+| `check_dead_logic` | find logic with no fanout |
+
+### Physical verification
+
+| command | description |
+|---|---|
+| `boundary_checker` | check instances are inside their block boundary |
+| `check_cell_on_grid` | verify cells are on manufacturing grid |
+| `check_connection` | connectivity checker |
+| `verify_block_halo` | check halo clearances around blocks |
+| `clone_check` | check for identical sub-block structures |
+
+### DEF and GDS output
+
+| command | description |
+|---|---|
+| `write_def` | standard DEF output |
+| `def2gds` | convert DEF to GDS |
+| `write_gds_pin_coords` | write pin coordinates for GDS |
+| `create_flat_image` / `create_hier_image` | layout images |
+
+---
+
+## 12. 3RDBIN utility reference
+
+These are host-side Python scripts (run outside the container, except where
+noted as container-only).
+
+### Synthesis pipeline
+
+| tool | purpose |
+|---|---|
+| `yosys_bottom_up` | drive per-level yosys synthesis with deduplication |
+| `rtlil_bottom_up` | analyse an RTLIL file: tree, level extraction |
+| `liberty_latchmap` | build a yosys techmap for latch cells from liberty |
+| `liberty_slim` | strip CCS/LVF tables from a large liberty (yosys can then parse it) |
+| `lef_blackbox` | generate standard-cell blackbox stubs from LEF |
+| `yosys_dedup` | deduplicate modules within a single process (not across levels) |
+| `rtl_patch` | rewrite RTL constructs the slang plugin cannot handle |
+| `rtlil_liveness` | liveness analysis on RTLIL |
+| `rtlil_leaf_wrappers` | generate leaf-module wrappers for interface reading |
+| `netlist_flatten_below` | flatten hierarchy below a cell-count threshold |
+| `netlist_regroup` | re-group modules by structure |
+| `netlist_strip_buffers` | remove buffer chains from a netlist |
+
+### Placement utilities
+
+| tool | purpose |
+|---|---|
+| `hier_place` | the hierarchical block placer (Python, force-directed) |
+| `hier_place_sweep` | parameter sweep; Pareto front of overlap vs. HPWL |
+| `hier_place_qa` | quality assessment for one `hier_place` result |
+| `hier_place_qp` | quality-guided placement (connectivity-aware) |
+| `plan_place` | placement planning, KB, and live Photon-guided exploration |
+| `plan_kb` | knowledge-base utilities |
+| `placement_kb` | placement knowledge base management |
+| `placement_gif` | animated GIF of a hierarchical placement flow |
+| `eplacer` | electrostatic global placer |
+| `flat_graph_placer` | graph-based flat placer |
+| `mincut_placer` | min-cut partitioning placer |
+| `seed_placer` | seeded initial placement |
+| `block_legalize` | legalize block-level placement |
+| `array_anchor` | anchor array instances to grid positions |
+| `glue_anchor` | snap floating instances to anchor points |
+| `opt_area_demand` | optimize floorplan to reduce area demand |
+| `macro_arranger` | arrange hard macros before standard-cell placement |
+
+### Synthesis learning
+
+| tool | purpose |
+|---|---|
+| `synth_features` | characterize each module's RTL and mapped structure |
+| `synth_trials` | record synthesis experiments; learn trigger rules |
+| `ppa_booster` | beam-search PPA; user-editable strategy knowledge base |
+
+### Physical verification
+
+| tool | purpose |
+|---|---|
+| `def_check_legal` | independent DEF legality checker (integer DBU sweep) |
+| `def_raster` | rasterize a DEF for visual inspection |
+| `def_fill` | fill whitespace with filler cells |
+| `module_equiv` | check equivalence between two module versions |
+| `fc_compare` | compare functional cell counts between two netlists |
+
+### Analysis
+
+| tool | purpose |
+|---|---|
+| `arc_store` | arc store management utilities |
+| `sta_libs` | liberty analysis and STA library utilities |
+| `sgraph_spef` | convert a timing graph to SPEF |
+| `liberty_sizing` | gate sizing from liberty data |
+| `verify_clock_roots` | verify clock root assignments |
+
+---
+
+## Appendix A — library.config format
+
+`library.config` is the single point of configuration for all PDK data.
+Both electron and pyspark read it.
+
+```json
+{
+  "sky130": {
+    "node": [{
+      "type": "130nm",
+      "wire_resistance_per_micron": 0.8929,
+      "wire_capacitance_per_micron": 7.789e-17,
+      "files": [{
+        "layer": "5",
+        "tech":           "/efs/pdk/sky130A/.../sky130_fd_sc_hd__nom.tlef",
+        "std-cell-lefs":  ["/efs/pdk/sky130A/.../sky130_fd_sc_hd.lef"],
+        "std-cell-libs":  ["/efs/pdk/sky130A/.../sky130_fd_sc_hd__tt_025C_1v80.lib"],
+        "std-cell-slefs": ["/efs/pdk/sky130A/lef_data/sky130_fd_sc_hd.slef"],
+        "std-cell-slibs": ["/efs/pdk/sky130A/slib_data"],
+        "cell-func-map":  ["/efs/pdk/sky130A/cell_func.map"],
+        "sta-arc-store":  "/efs/pdk/sky130A/sta_arcs"
+      }]
+    }]
+  }
+}
+```
+
+**Loading in electron:**
+
+```tcl
+read_config_file -config /efs/pdk/library.config \
+    -foundry sky130 -technode 130nm -layer 5
+```
+
+**Loading in pyspark:**
+
+```scala
+load_config("/efs/pdk/library.config")
+load_library("sky130")
+```
+
+---
+
+## Appendix B — running the test suite
+
+```bash
+cd TESTS
+make -k nangate_all       # all tests for the flat and hierarchical flows
+make -k nangate_flat      # flat flow only
+make -k nangate_hier      # hierarchical flow only
+make -k nangate_addchain  # add-chain synthesis test
+```
+
+Tests run inside the container. Each test writes a DEF, checks it
+independently with an external sweep, and diffs against a golden result. A
+test that also passes without the fix it was written for is not a valid test —
+the golden result is checked against the unmodified release build as a control.
+
+---
+
+## Appendix C — reproducibility notes
+
+| situation | recommendation |
+|---|---|
+| Comparing two builds | `PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0` |
+| Checking for regressions | Always run a control (unchanged build, same input) |
+| Verifying legalization | Integer DBU sweep of written DEF — not microns, not the command's summary |
+| Routing experiments | Pin `PERL_HASH_SEED=0` before `write_def`; without it the same DEF gives different routing results |
+
+`hier_place_all` and `legalize_flat` are deterministic. `place_flat_design`
+(the global placer) is not: mean legalization displacement varies ~0.1 µm
+between runs of the same build. This is documented and accounted for in the
+test suite; it is not a bug.
+
+---
+
+*Electron is AGPL-3.0. Contributions copyright their respective authors.
+Modifications and additions copyright 2025–2026 Tenstorrent AI ULC, licensed
+AGPL-3.0.*
