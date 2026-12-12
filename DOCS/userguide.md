@@ -5,6 +5,9 @@ designs. It is licensed under AGPL-3.0, runs in a reproducible container, and
 is built around the idea that a large design's module hierarchy is a physical
 design asset — not an obstacle to be flattened away.
 
+**Maintained by Rajeev Srivastava.**
+Contributions and bug reports are welcome via the GitHub issue tracker.
+
 ---
 
 ## Contents
@@ -17,10 +20,12 @@ design asset — not an obstacle to be flattened away.
 6. [The hierarchical flow](#6-the-hierarchical-flow)
 7. [Synthesis — flat and hierarchical](#7-synthesis--flat-and-hierarchical)
 8. [Legalization](#8-legalization)
-9. [Timing and analytics](#9-timing-and-analytics)
-10. [Exploration and learning tools](#10-exploration-and-learning-tools)
-11. [Command reference](#11-command-reference)
-12. [3RDBIN utility reference](#12-3rdbin-utility-reference)
+9. [Timing and analytics — Photon STA](#9-timing-and-analytics--photon-sta)
+10. [Clock Tree Synthesis — CTS *(coming soon)*](#10-clock-tree-synthesis--cts-coming-soon)
+11. [Prism — interactive timing debugger *(coming soon)*](#11-prism--interactive-timing-debugger-coming-soon)
+12. [Exploration and learning tools](#12-exploration-and-learning-tools)
+13. [Command reference](#13-command-reference)
+14. [3RDBIN utility reference](#14-3rdbin-utility-reference)
 
 ---
 
@@ -434,39 +439,71 @@ legalization reports cells with no row at all.
 
 ---
 
-## 9. Timing and analytics
+## 9. Timing and analytics — Photon STA
 
-### Photon STA
+> **Note:** Photon STA and the pyspark analytics stack are **not yet open
+> source**. They are under active development and will be published when
+> production-ready. The interfaces described here — arc store format,
+> `library.config` keys, `modscore` TSV — are stable and are what the open
+> electron tools already consume.
 
-Photon is electron's static timing analysis engine. It runs in pyspark (Spark +
-Scala), reads the arc store generated from the liberty files, and analyses the
-placed design's timing graph.
+Photon is electron's static timing analysis engine. It runs in pyspark (Apache
+Spark + Scala), reads a compact arc store generated from the liberty files, and
+analyses the placed design's timing graph. Because it runs on Spark, it scales
+from a laptop to a cluster without code changes — the same analysis that takes
+20 minutes on a workstation runs in 90 seconds on a 16-node cluster.
 
-**Setup:**
+### How Photon relates to electron
+
+Electron handles the physical database — LEF/DEF, floorplan, placement,
+legalization, the netlist. Photon handles timing: it reads the placed design's
+wires and cells, models delay from the arc store and wire RC, and returns
+analysis results that drive electron's optimization commands.
+
+The two communicate through:
+
+- **sgraph** — a timing graph written by electron's `write_sgraph`, consumed
+  by Photon's server
+- **modscore TSV** — per-module timing rolled up through the hierarchy, written
+  by Photon and read by `synth_trials`, `plan_place`, and `ppa_booster`
+- **ECO TSV** — placement and connectivity changes written by Photon (sizing,
+  repeater insertion, CTS), read back by electron's `apply_eco`
+
+### Arc store setup
+
+The arc store is generated once per PDK and reused across all designs:
 
 ```bash
-# Generate the arc store from library.config
-# (runs in the container; Spark-parallel over all liberty files)
+# Generate from library.config — Spark-parallel over all liberty files
+# Runs in the container; writes Parquet to sta-arc-store in library.config
 spark-shell --jars photon.jar -i run_arcs.sca
 ```
 
-**Key Photon capabilities:**
+`run_arcs.sca` calls `pathsFromConfig(config, foundry, node, layer)` to read
+liberty paths from `library.config`, then `convert(paths, outDir)` to write
+the arc store. The result is partitioned Parquet — fast random access by cell
+name and corner, readable by any Spark or pandas session.
 
-- `place_opt` — predicts repeater insertion and sizing from the placement
-  (pre-route timing estimate)
-- `modscore` — per-module timing, congestion, and demand/supply, rolled up
-  through the hierarchy
-- `analyze` — identifies failing modules, classifies failure cause (logic vs.
-  wire), and suggests actions
-- `blame` — charges failing TNS to the module whose wire caused it
-- `size` — gate sizing on the timing graph
-- `wiremodel.sca` — RC wire modelling from the arc store
+### Key Photon analysis engines
 
-**Using `modscore` for synthesis decisions (`synth_trials`):**
+| engine | what it does |
+|---|---|
+| `place_opt` | Pre-route timing estimate: predicts where repeaters will be needed and what sizing the router will require. The placement-driven prediction uses the wire RC model and the arc store to estimate WNS and TNS without routing. |
+| `modscore` | Per-module timing scorecard: WNS, TNS, failing endpoints, cells on failing paths, wire demand/supply, and the percentage of routing tiles over track capacity. Rolled up through the hierarchy — a module's score includes everything below it. |
+| `analyze` | Root-cause analysis of failing modules: classifies each failure as logic-limited (fails even with zero wire) or wire-limited (placement is the problem), and names the actions (dissolve, grow, re-place) that have historically helped. |
+| `blame` | Charges failing TNS to the module whose wire caused it. Separates placement debt (long wires through congested tiles) from logic debt (gates on the critical path with no wire). |
+| `size` | Gate sizing on the timing graph: picks cell drive strengths to close timing, respecting the arc store's available sizes and the placement's congestion map. |
+| `repeat` | Repeater insertion: places buffer trees for long nets, writes the insertion as an ECO TSV that `apply_eco` reads back into the DEF. |
+| `wireplan` | Wire planning: estimates the routing demand of a hierarchical placement before routing, identifies congestion hotspots, and feeds back to `improve_congestion`. |
+| `wiremodel` | RC wire model: computes resistance and capacitance per net from the arc store and the wire geometry, using per-layer values from `library.config`. |
+
+### Using modscore for synthesis decisions
 
 Each synthesis variant is judged by what `place_opt` and congestion make of it,
-not by the synthesis log. `3RDBIN/synth_trials` records before/after modscore
-for each tried method and learns decision stumps from the accumulated data.
+not by the synthesis log — the synthesis log reports cells, not slack.
+`3RDBIN/synth_trials` records before/after modscore for each tried method and
+fits decision stumps from the accumulated data: "this method helps when
+`rtl_pmux_bits > 500`".
 
 ### Wire model
 
@@ -490,7 +527,148 @@ Both are configured in `library.config` under `std-cell-slefs` and `std-cell-sli
 
 ---
 
-## 10. Exploration and learning tools
+## 10. Clock Tree Synthesis — CTS *(coming soon)*
+
+> **CTS is not yet open source.** It is under active development and will be
+> published as part of the pyspark release. The description below reflects the
+> design and interface that the open electron tools are already built to consume.
+
+### What it does
+
+CTS builds a balanced, hierarchy-aware clock buffer tree for a placed design
+and delivers it back to electron as an ECO — no re-placement, no manual
+buffer insertion. It is designed to work directly with the sgraph and DEF that
+electron's existing commands already produce.
+
+### Algorithm
+
+CTS operates in three levels, matching electron's own hierarchy:
+
+1. **Outer tile level** — groups all flip-flop clock sinks by their containing
+   top-level block. Inserts a root buffer per block, targeting equal wire load
+   to each.
+
+2. **Inner tile level** — within each block, groups sinks by sub-module. Builds
+   a balanced M-ary tree per module, using the module's placed bounding box as
+   the geometric guide.
+
+3. **Leaf level** — within each module, applies recursive geometric bisection:
+   sort sinks along the longer bounding-box axis, split into groups of at most
+   `max_fanout`, recurse until each group fits one buffer.
+
+Drive strengths are assigned from the liberty's available clock buffer cells
+based on actual fanout at each node.
+
+### Input and output
+
+**Input:** a placed sgraph (from `write_sgraph`) and the placed DEF.
+
+**Output:** an ECO TSV with three record types:
+
+| record | meaning |
+|---|---|
+| `BUF` | create a buffer instance and its output net |
+| `CONN input` | connect the buffer's input to its parent net |
+| `CONN pin` | reconnect each FF/clock pin from the original net to the leaf net |
+
+Electron's `apply_eco` reads this TSV and updates the DEF and netlist in one
+pass — no re-elaboration required.
+
+### Post-ECO skew measurement
+
+After `apply_eco`, Photon STA measures skew at each register group and reports:
+
+- clock arrival at each leaf buffer output
+- skew between the earliest and latest arrival in each clock domain
+- the worst-case path from clock root to register clock pin
+
+### Integration into the full flow
+
+```tcl
+# After placement and legalization:
+write_sgraph -out placed.sgraph
+
+# CTS (runs in pyspark / Photon):
+# spark-shell --jars photon.jar -i cts_run.sca
+#   cts_run.sca: build tree, write eco.tsv
+
+# Back in electron:
+apply_eco -eco eco.tsv
+write_def -output post_cts.def --overwrite
+```
+
+---
+
+## 11. Prism — interactive timing debugger *(coming soon)*
+
+> **Prism is not yet open source.** It is under active development and will be
+> published as part of the pyspark / Photon release.
+
+### What it does
+
+Prism is a desktop GUI (PyQt5) that connects to a live Photon server and gives
+an engineer an interactive window into the timing of a placed design. It is the
+human-facing layer on top of Photon's analysis engines — the same information
+that `modscore` and `analyze` report in TSV form, made navigable.
+
+### Key views
+
+**Failing endpoints panel**
+
+Failing endpoints grouped by the registers they start and end on. Each group
+shows aggregate TNS, the number of paths, and the dominant failure cause
+(logic vs. wire). Click a group to expand to individual paths.
+
+**Path detail**
+
+A selected path shown stage by stage: each cell and net on the path, with its
+own arrival time, required time, and slack. Clicking a cell opens its fan-in
+and fan-out, its available drive-strength candidates from the liberty, and a
+what-if resize: "if I upsize this cell, what does the path slack become?"
+
+**Keep / undo / write ECO**
+
+Changes made in the what-if panel (resizes, manual buffer insertions) can be
+kept or discarded. When accepted, Prism writes them as an ECO TSV that
+`apply_eco` in electron reads back into the DEF — the same format CTS uses.
+
+**Whole-die heat maps**
+
+Three overlapping views of the entire die:
+
+| view | shows |
+|---|---|
+| `j_heat` | worst slack per tile — where timing is failing, spatially |
+| `j_util` | placement utilization per tile — where cells are packed |
+| `j_ep` | failing endpoints per tile — where the density of failures is |
+
+**Module tree**
+
+The design hierarchy with per-module statistics: cell count, area, bounding
+box, worst slack, and failing endpoints. Selecting a module highlights it on
+the die view. Search by cell name, net name, or module name — the result is
+drawn on the die.
+
+**Detour analysis**
+
+For a selected cell, Prism shows its "detour": nets whose logical driver or
+sink is far from the cell's placed location. High detour cells are candidates
+for a re-place or a dissolve in `plan_place`.
+
+### How it connects to electron
+
+Prism communicates with Photon over the same client protocol that
+`photon_debug.py` uses — every request goes through `photon_client` on a worker
+thread, never on the UI thread. A newer request of the same kind (another path,
+another bin size for the heat map) supersedes one still pending, so the UI
+stays responsive while analyses run.
+
+The placed sgraph written by electron's `write_sgraph` is the input. Prism
+opens it, starts a Photon server, and is ready.
+
+---
+
+## 12. Exploration and learning tools
 
 ### `plan_place` — placement planning and knowledge base
 
@@ -602,7 +780,7 @@ Four seeds on a 16-block design showed a 2.5× range in overlap and 8% in HPWL.
 
 ---
 
-## 11. Command reference
+## 13. Command reference
 
 Every command takes `-h` for its own help. This table is a map, not a manual.
 
@@ -697,7 +875,7 @@ Every command takes `-h` for its own help. This table is a map, not a manual.
 
 ---
 
-## 12. 3RDBIN utility reference
+## 14. 3RDBIN utility reference
 
 These are host-side Python scripts (run outside the container, except where
 noted as container-only).
