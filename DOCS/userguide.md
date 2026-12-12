@@ -5,7 +5,7 @@ designs. It is licensed under AGPL-3.0, runs in a reproducible container, and
 is built around the idea that a large design's module hierarchy is a physical
 design asset — not an obstacle to be flattened away.
 
-**Maintained by Rajeev Srivastava.**
+**Maintained by Rajeev Srivastava** — rajeev.srivastava@gmail.com
 Contributions and bug reports are welcome via the GitHub issue tracker.
 
 ---
