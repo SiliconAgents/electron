@@ -227,6 +227,7 @@ require "$BEEHOME/executables";
 
 ##### utils ##############
 require "$BEEHOME/UTILS/make_err_msg";
+require "$BEEHOME/UTILS/make_notice";
 require "$BEEHOME/UTILS/perl_dump";
 #require "$BEEHOME/UTILS/make_rw_shareable_data";
 require "$BEEHOME/UTILS/make_container_exec";
@@ -740,6 +741,8 @@ $numArgs = $#ARGV;
 #####buildadmin uncomment this# if ($LICKEY eq $LICENSE_CODE ) {print "INFO : License checkout succeeded\n"; } else {print "ERROR : License not checked out ...\n"; exit;}
 
 ########### if the command file is provided using the -init option ####################### 
+#<!-- AGPL-3.0 5(d): the legal notice, once per session, batch or interactive -->
+print &dbfElectronNotice() . "\n";
 print "MSG : 000 : starting a fresh session\n";
 my $t1 = new Benchmark;
 my $td = timediff($t1,$t0);

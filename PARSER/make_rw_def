@@ -90,6 +90,10 @@ return;
 my $gzipped = ( $OUTPUT_DEF =~ /\.gz$/i ) ? 1 : 0;
 my $opened = $gzipped ? open(WRITE, "| gzip -1 > \"$OUTPUT_DEF\"") : open(WRITE, ">$OUTPUT_DEF");
 if ( $opened ){
+#<!-- the legal notice (UTILS/make_notice) as a "#" comment: read_def, qrouter,
+#     clone_check, def_fill and the Photon/kit readers all skip one, as they
+#     already skipped the "#DEF written" line below -->
+print WRITE "# " . &dbfElectronNotice() . "\n";
 print WRITE "#DEF written from electron verion-$TOOL_VERSION\n"; 
 print WRITE "\n";
 #<!-- 5.8: the TRACKS below can carry MASK / SAMEMASK, which a 5.7 reader

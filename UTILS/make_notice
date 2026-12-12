@@ -1,0 +1,14 @@
+#<!-- The copyright and licence notice, in one place.  AGPL-3.0 section 5(d)
+#     asks an interactive program to show "Appropriate Legal Notices"; electron
+#     prints it once at startup (all three tools, batch and interactive alike)
+#     and the GUI shows it in its status bar.  The same line heads the files
+#     electron writes in formats whose every reader skips a comment: DEF ("#"),
+#     Verilog ("//") and the TSV tables ("#").  Not in sgraph, hier_state,
+#     nodefiles or any format read strictly.  efabless/proton's own notices
+#     (README.md, LICENSE.txt, file headers) are left exactly as they were. -->
+
+sub dbfElectronNotice {
+return "electron, based on efabless/proton. Portions Copyright (c) 2025-2026 Tenstorrent AI ULC. Licensed under AGPL v3; see LICENSE.txt.";
+}# sub dbfElectronNotice
+
+1;

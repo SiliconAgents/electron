@@ -663,6 +663,25 @@ nangate_ungroup_escaped:
 	grep -qF 'bt_assign_buf_0 (' workarea/ungroup_esc/ug_buf.v && ! grep -q "^assign" workarea/ungroup_esc/ug_buf.v || { echo "nangate_ungroup_escaped: set_write_assign_as_buffer left an assign"; exit 1; }
 	@echo "nangate_ungroup_escaped: escaped nets survive ungroup, both ways of writing assigns parse"
 
+# The legal notice (UTILS/make_notice), AGPL-3.0 5(d).  Checked: all three
+# tools print it exactly once, just before "MSG : 000", and it is line 1 of a
+# DEF, a netlist and a clones table electron wrote -- files the targets this
+# depends on have already read back (read_def + clone_check, read_verilog +
+# yosys).  On a build without the notice every check here fails.  The
+# startup output goes to <tool>.out, not .log: --cleanlog deletes
+# electron.log* in its directory, the one it is being written to.
+NOTICE = electron, based on efabless/proton. Portions Copyright (c) 2025-2026 Tenstorrent AI ULC. Licensed under AGPL v3; see LICENSE.txt.
+nangate_notice: nangate_clone nangate_escaped
+	mkdir -p workarea/notice && printf "exit\n" > workarea/notice/exit.tcl
+	for t in electron electron_hier electron_proto; do \
+	  ( cd workarea/notice && PATH=/usr/bin:$$PATH $(ELECTRON)/$$t --nogui --cleanlog --nolog -f exit.tcl > $$t.out 2>&1 ); \
+	  [ "$$(grep -cxF '$(NOTICE)' workarea/notice/$$t.out)" -eq 1 ] && grep -A1 -xF '$(NOTICE)' workarea/notice/$$t.out | grep -q "MSG : 000" || { echo "nangate_notice: $$t did not print the notice once at startup"; exit 1; }; \
+	done
+	[ "$$(head -1 workarea/clone/pre.def)" = "# $(NOTICE)" ] || { echo "nangate_notice: line 1 of the written DEF is not the notice"; head -2 workarea/clone/pre.def; exit 1; }
+	[ "$$(head -1 workarea/escaped/esc_repaired.v)" = "// $(NOTICE)" ] || { echo "nangate_notice: line 1 of the written netlist is not the notice"; head -2 workarea/escaped/esc_repaired.v; exit 1; }
+	[ "$$(head -1 workarea/clone/clone_t.clones.tsv)" = "# $(NOTICE)" ] || { echo "nangate_notice: line 1 of the clones table is not the notice"; head -2 workarea/clone/clone_t.clones.tsv; exit 1; }
+	@echo "nangate_notice: printed once by all three tools; line 1 of the DEF, netlist and clones table, each read back"
+
 # Register cloning, phase A (apply_eco CLONE lines, clone_check).  A 23-cell
 # design (clone/clone_t.v) is placed; then, from that DEF, ten ECOs that must
 # each be refused whole -- a register that is not there, an AND gate, a
@@ -786,7 +805,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

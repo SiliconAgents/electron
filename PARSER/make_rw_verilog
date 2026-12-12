@@ -548,6 +548,9 @@ return;
                        }#if output verilog file exists
 open (WRITE,">$OUTPUT_VERILOG");
 print "INFO-PAR-VERI : 003 : Begin writing the Verilog in file $OUTPUT_VERILOG !\n";
+#<!-- the legal notice (UTILS/make_notice) as a "//" line: read_verilog strips
+#     "//" before it looks for ";", so the ";" in the text ends nothing -->
+print WRITE "// " . &dbfElectronNotice() . "\n";
 print WRITE "/* VERILOG written from electron version-$TOOL_VERSION */\n";
 #------------------------------------------------ flat : begin : writing from the DEF database  ---------------------------------------------------------------------#
 if ( $flat == 1 ) {

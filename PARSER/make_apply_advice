@@ -562,6 +562,8 @@ foreach my $c ( @$conns ) {
 my $n = 0;
 my $fh;
 unless ( open($fh, ">", $file) ) { print "WARN-PAR-AP_ECO : 007 : cannot write $file : $!; the clones are applied but not recorded\n"; return 0; }
+#<!-- the legal notice (UTILS/make_notice) first; clone_check skips "#" lines -->
+print $fh "# " . &dbfElectronNotice() . "\n";
 print $fh "# apply_eco clones; x_dbu/y_dbu as the ECO placed them, " . $GLOBAL->dbfGlobalGetDBU . " DBU per micron\n";
 print $fh join("\t", qw(original clone cell x_dbu y_dbu orient out_pin reg_net out_net loads load_pins)) . "\n";
 foreach my $cl ( @$clones ) {
