@@ -279,17 +279,65 @@ foreach my $rec ( @order ) {
 foreach my $key ( keys %FLOORPLAN_LOOKUP ) {
   $lk{$key} = $FLOORPLAN_LOOKUP{$key} if ( exists $fp{ $FLOORPLAN_LOOKUP{$key} } );
 }
+#<!-- what read_hier_state -replace auto tells a changed module by: the count
+#     alone loaded a module whose cells were swapped one for one (a NAND
+#     become a NOR, 27 cells either way) onto its old placement.  A
+#     fingerprint of its own cells and blocks, and the cell area of its whole
+#     subtree for the test of whether it still fits its box. -->
+my (%fprint, %area, %areaMemo);
+foreach my $m ( keys %fpid ) {
+  $fprint{$m} = &dbfTstgenHierStateFingerprint($m);
+  $area{$m} = &dbfTstgenHierStateArea($m, \%areaMemo);
+}
 my $fh;
 unless ( open($fh, "|-", "gzip -1 > '$out'") ) {
   print "ERR-WR_HR_ST : 001 : cannot write $out : $!\n";
   return;
 }
 Storable::nstore_fd({ version => 1, top => $top, dbu => $GLOBAL->dbfGlobalGetDBU, fpid => \%fpid, fp => \%fp,
-                      lk => \%lk, leaves => \%leaves, own => { %HIER_OWN_REGION } }, $fh);
+                      lk => \%lk, leaves => \%leaves, own => { %HIER_OWN_REGION },
+                      fprint => \%fprint, area => \%area }, $fh);
 close($fh);
 printf("INFO-WR_HR_ST : 002 : %d module floorplan(s) of %s written to %s\n", scalar(keys %fpid), $top, $out);
 
 }# sub write_hier_state
+
+
+#<!-- a module's own contents as one string: every leaf instance with its
+#     cell, every block with its module, sorted.  Two netlists give a module
+#     the same fingerprint when its saved placement still fits its cells. -->
+sub dbfTstgenHierStateFingerprint {
+my ($m) = @_;
+return "" unless ( exists $MODULE_ALREADY{$m} );
+require Digest::MD5;
+my $M = $MODULE_ALREADY{$m};
+my @r = map { "L $_ " . $M->dbVNOMGetLeafInstCell($_) } $M->dbVNOMGetLeafInst;
+push(@r, map { "H $_ " . $M->dbVNOMGetHierInstCell($_) } $M->dbVNOMGetHierInst);
+return Digest::MD5::md5_hex(join("\n", sort @r));
+}# sub dbfTstgenHierStateFingerprint
+
+
+#<!-- the standard-cell area of a module and everything under it, um2,
+#     memoised: a module used in many places is summed once -->
+sub dbfTstgenHierStateArea {
+my ($m, $memo) = @_;
+return $memo->{$m} if ( exists $memo->{$m} );
+$memo->{$m} = 0;
+return 0 unless ( exists $MODULE_ALREADY{$m} );
+my $M = $MODULE_ALREADY{$m};
+my $a = 0;
+foreach my $i ( $M->dbVNOMGetLeafInst ) {
+  my $c = $M->dbVNOMGetLeafInstCell($i);
+  next unless ( defined $c && exists $PLDB{$c} );
+  my ($w, $h) = $PLDB{$c}->dbMdbGetSize;
+  $a += $w * $h;
+}
+foreach my $i ( $M->dbVNOMGetHierInst ) {
+  my $c = $M->dbVNOMGetHierInstCell($i);
+  $a += &dbfTstgenHierStateArea($c, $memo) if ( defined $c && exists $MODULE_ALREADY{$c} );
+}
+return $memo->{$m} = $a;
+}# sub dbfTstgenHierStateArea
 
 
 #<!-- $HIER_STATE_FAILED: set when a read_hier_state stops on an error, so
@@ -301,22 +349,31 @@ sub read_hier_state {
 
 use Benchmark;
 my $t0 = new Benchmark;
-my ($in, $replace) = ("", "");
+my ($in, $replace, $areaPct) = ("", "", 5);
 for ( my $i = 0 ; $i < @_ ; $i++ ) {
   $in = $_[$i+1] if ( $_[$i] eq "-input" );
   $replace = $_[$i+1] if ( $_[$i] eq "-replace" );
+  $areaPct = $_[$i+1] if ( $_[$i] eq "-area_threshold" );
 }
 if ( @_ == 0 || $_[0] eq "-h" || $in eq "" ) {
-  print "Usage : read_hier_state -input <file> [-replace <module>[,<module>...]]\n";
+  print "Usage : read_hier_state -input <file> [-replace auto|<module>[,<module>...]] [-area_threshold <pct>]\n";
   print "        What write_hier_state saved, after the script that read the same netlist and\n";
   print "        floorplan, in place of hier_place_all.  Ends with the top open and hier2flat run.\n";
   print "        -replace: the modules hier_place_all -replace will place again.  One of them, or\n";
   print "        a module under one, may have changed since the state was written (cells regrouped\n";
   print "        into new blocks): its saved floorplan is left out, since it is placed again\n";
   print "        anyway.  Any other changed module is still an error.\n";
+  print "        -replace auto: every module that changed (its own cells or blocks, or a\n";
+  print "        --unshare copy of one) is placed again with its subtree, inside the box it\n";
+  print "        has; every other loads as saved.  Then hier_place_all --keep_shapes -replace\n";
+  print "        auto.  auto and module names may be mixed: auto,<module>\n";
+  print "        -area_threshold <pct>: with auto, a changed module whose subtree's cell area\n";
+  print "        moved by more than this (default 5) takes its parent with it, and so on up\n";
+  print "        while that holds; reaching the top places the top level again\n";
   return;
 }
 $HIER_STATE_FAILED = 1;
+$HIER_STATE_AUTO = undef;
 my $fh;
 unless ( -r $in && open($fh, "-|", "gzip", "-dc", $in) ) {
   print "ERR-RD_HR_ST : 001 : cannot read $in\n";
@@ -352,9 +409,22 @@ if ( @copies ) {
 }
 #<!-- the same netlist: every module, with as many cells of its own -->
 my @bad = ();
+my %badWhy = ();
+#<!-- and, where the state has them, the same cells: a count alone passed a
+#     module whose cells were swapped one for one and loaded its placement
+#     onto cells of other sizes.  A state written before fingerprints were
+#     saved can only be compared by count. -->
+my $haveFp = ( ref $s->{fprint} eq "HASH" ) ? 1 : 0;
+print "WARN-RD_HR_ST : 011 : $in holds no cell fingerprints (written before they were saved): a module counts as " .
+      "changed only if its number of cells did, so one with cells swapped one for one loads its old placement\n" unless ( $haveFp );
 foreach my $m ( sort keys %{$s->{fpid}} ) {
   my $n = exists $MODULE_ALREADY{$m} ? scalar( my @l = $MODULE_ALREADY{$m}->dbVNOMGetLeafInst ) : -1;
-  push(@bad, $m) unless ( $n == $s->{leaves}{$m} );
+  if ( $n < 0 ) { push(@bad, $m); $badWhy{$m} = "not in the netlist"; next; }
+  unless ( $n == $s->{leaves}{$m} ) { push(@bad, $m); $badWhy{$m} = "$s->{leaves}{$m} -> $n cells of its own"; next; }
+  if ( $haveFp && exists $s->{fprint}{$m} && $s->{fprint}{$m} ne &dbfTstgenHierStateFingerprint($m) ) {
+    push(@bad, $m);
+    $badWhy{$m} = "other cells or blocks, $n of its own as before";
+  }
 }
 #<!-- a changed module that is placed again anyway -- named by -replace, or
 #     under one -- keeps nothing from the state: its floorplan is left out and
@@ -380,6 +450,106 @@ if ( @bad && $replace ne "" ) {
     print "INFO-RD_HR_ST : 008 : " . scalar(@drop) . " module(s) changed since $in was written are placed again " .
           "(-replace), their saved floorplans left out: @drop[0 .. ( $#drop < 4 ? $#drop : 4 )]\n";
   }
+}
+#<!-- -replace auto: what changed is found here rather than named.  A plan
+#     iteration resynthesises a few modules and placed everything again, 36 to
+#     44 minutes on a 3M-cell tile, for want of knowing which.
+#
+#     Changed: a module whose own cells or blocks differ from the saved ones,
+#     one new since, and the --unshare copies of either (one netlist module,
+#     so they changed together).  Each keeps its saved floorplan, which gives
+#     hier_place_all the box to place it again in; its old contents are wiped
+#     by the commit that follows.  A module whose subtree's cell area moved
+#     by more than -area_threshold may no longer fit that box, so its parent
+#     is placed again too, and upward while the parent's area moved as much.
+#     The top is never taken with its subtree: it is placed again on its own
+#     level, its kept blocks moving as they are, as hier_place_all -replace
+#     always places it.  What is decided is handed to hier_place_all -replace
+#     auto in $HIER_STATE_AUTO: the roots, and whether the top is one. -->
+my $auto = grep { $_ eq "auto" } split(/[,\s]+/, $replace);
+if ( $auto ) {
+  my %parentsOf = ();
+  my %live = ( $top => 1 );
+  my @q = ( $top );
+  while ( defined( my $m = shift @q ) ) {
+    foreach my $ci ( $MODULE_ALREADY{$m}->dbVNOMGetHierInst ) {
+      my $c = $MODULE_ALREADY{$m}->dbVNOMGetHierInstCell($ci);
+      next unless ( defined $c && exists $MODULE_ALREADY{$c} );
+      $parentsOf{$c}{$m} = 1;
+      push(@q, $c) unless ( $live{$c}++ );
+    }
+  }
+  my %why = ();
+  my @gone = grep { ! $live{$_} } @bad;
+  foreach my $m ( @bad ) { $why{$m} = $badWhy{$m} if ( $live{$m} ); }
+  foreach my $m ( sort keys %live ) { $why{$m} = "new since the state was written" unless ( exists $s->{fpid}{$m} || exists $why{$m} ); }
+  my $base = sub { return exists $HIER_UNSHARED{$_[0]} ? $HIER_UNSHARED{$_[0]} : $_[0]; };
+  my %byBase = ();
+  push(@{$byBase{ $base->($_) }}, $_) foreach ( sort keys %live );
+  foreach my $m ( sort keys %why ) {
+    foreach my $c ( @{$byBase{ $base->($m) }} ) { $why{$c} = "a --unshare copy of $m, which changed" unless ( exists $why{$c} ); }
+  }
+  my $haveArea = ( ref $s->{area} eq "HASH" ) ? 1 : 0;
+  print "WARN-RD_HR_ST : 012 : $in holds no cell areas (written before they were saved): a changed module is placed " .
+        "again in its box however much it grew, its parent never with it\n" unless ( $haveArea );
+  my %memo = ();
+  my $nArea = 0;
+  my @climb = sort keys %why;
+  while ( $haveArea && defined( my $m = shift @climb ) ) {
+    next if ( $m eq $top || ! exists $s->{area}{$m} || $s->{area}{$m} <= 0 );
+    my $r = &dbfTstgenHierStateArea($m, \%memo) / $s->{area}{$m} - 1;
+    next unless ( abs($r) * 100 > $areaPct );
+    foreach my $p ( sort keys %{$parentsOf{$m} || {}} ) {
+      next if ( exists $why{$p} );
+      $why{$p} = sprintf("the cell area of its block %s moved %+.1f%% (%.1f -> %.1f um2), over %g%%", $m, 100 * $r,
+                         $s->{area}{$m}, &dbfTstgenHierStateArea($m, \%memo), $areaPct);
+      $nArea++;
+      push(@climb, $p);
+    }
+  }
+  #<!-- the roots: a changed module not reached through another one.  The
+  #     rest are placed again with the subtree they are in. -->
+  my %covered = ();
+  my @todo = grep { $_ ne $top } sort keys %why;
+  while ( defined( my $m = shift @todo ) ) {
+    next if ( $covered{$m}++ );
+    foreach my $ci ( $MODULE_ALREADY{$m}->dbVNOMGetHierInst ) {
+      my $c = $MODULE_ALREADY{$m}->dbVNOMGetHierInstCell($ci);
+      push(@todo, $c) if ( defined $c && exists $MODULE_ALREADY{$c} );
+    }
+  }
+  my @roots = grep { $_ ne $top && grep { $_ eq $top || ! $covered{$_} } keys %{$parentsOf{$_} || {}} } sort keys %why;
+  my $topToo = exists $why{$top} ? 1 : 0;
+  #<!-- a module no longer in the netlist leaves its floorplan behind -->
+  if ( @gone ) {
+    my %dropFp = map { $s->{fpid}{$_} => 1 } @gone;
+    delete $s->{fpid}{$_} foreach ( @gone );
+    my %used = map { $_ => 1 } values %{$s->{fpid}};
+    foreach my $k ( keys %{$s->{lk}} ) { delete $s->{lk}{$k} if ( $dropFp{ $s->{lk}{$k} } && ! $used{ $s->{lk}{$k} } ); }
+    foreach my $f ( keys %dropFp ) { delete $s->{fp}{$f} unless ( $used{$f} ); }
+    print "INFO-RD_HR_ST : 013 : " . scalar(@gone) . " module(s) of $in no longer in the netlist, their floorplans left out: " .
+          "@gone[0 .. ( $#gone < 4 ? $#gone : 4 )]\n";
+  }
+  @bad = grep { $live{$_} && ! $covered{$_} && $_ ne $top } @bad;
+  my @all = ( ( $topToo ? ( $top ) : () ), sort keys %covered );
+  my @list = sort keys %why;
+  my $nShow = 0;
+  foreach my $m ( @list ) {
+    last if ( ++$nShow > 20 );
+    print "INFO-RD_HR_ST : 014 : -replace auto: $m: $why{$m}\n";
+  }
+  print "INFO-RD_HR_ST : 017 : -replace auto: ... and " . ( @list - 20 ) . " more\n" if ( @list > 20 );
+  if ( @all ) {
+    printf("INFO-RD_HR_ST : 015 : -replace auto: %d module(s) placed again automatically (%d changed, %d added for their " .
+           "blocks' area, %d under them; %s), from %d root(s): %s%s\n",
+           scalar(@all), scalar(@list) - $nArea, $nArea, scalar(@all) - scalar(@list),
+           $topToo ? "the top level too" : "the top kept", scalar(@roots),
+           join(" ", @roots[0 .. ( $#roots < 4 ? $#roots : 4 )]), @roots > 5 ? " ..." : "");
+  }
+  else {
+    print "INFO-RD_HR_ST : 016 : -replace auto: nothing changed since $in was written; nothing will be placed again\n";
+  }
+  $HIER_STATE_AUTO = { roots => [ @roots ], top => $topToo };
 }
 if ( @bad ) {
   print "ERR-RD_HR_ST : 005 : " . scalar(@bad) . " module(s) missing or changed since $in was written: " .

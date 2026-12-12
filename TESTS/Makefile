@@ -140,6 +140,28 @@ nangate_legalize_blocks:
 	@grep "INFO-ALG-LEGAL : 018" workarea/legalize_blocks.log | tail -1 | awk '{for (i = 1; i < NF; i++) if ($$i == "move") m = $$(i + 1)} END {if (m + 0 > 1.5) {print "nangate_legalize_blocks: legalize_flat moved cells " m " um on average, more than 1.5"; exit 1}}'
 	@echo "nangate_legalize_blocks: all expected results"
 
+# nangate_batch_refuse: hier_place_all refusing its arguments (ERR 057, a
+# -block_targets module not in the design) in a batch run.  With -f and
+# --nogui the tool must stop there with exit status 1 and never reach
+# legalize_flat -- a tile flow once went on to legalize and time a design with
+# nothing placed.  The same script on stdin, as typed at the prompt, must
+# still return and go on to legalize_flat and exit 0.  Seconds: nothing places.
+BR_EXPECT = grep -q "$(2)" workarea/batch_refuse/$(1).log || { echo "nangate_batch_refuse: expected \"$(2)\" in workarea/batch_refuse/$(1).log"; exit 1; }
+nangate_batch_refuse:
+	mkdir -p workarea/batch_refuse
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/batch_refuse/vedic_filter.vg
+	cd workarea/batch_refuse ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../nangate_batch_refuse.tcl > batch.log 2>&1 ; echo $$? > batch.status
+	cd workarea/batch_refuse ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog < ../../nangate_batch_refuse.tcl > prompt.log 2>&1 ; echo $$? > prompt.status
+	$(call BR_EXPECT,batch,ERR-TST-HR_PL_ALL : 057 : -block_targets names module(s) not in the design: no_such_module)
+	$(call BR_EXPECT,batch,ERR-SRC-BATCH : 001 : hier_place_all refused its arguments)
+	@test "`cat workarea/batch_refuse/batch.status`" = 1 || { echo "nangate_batch_refuse: the -f run exited `cat workarea/batch_refuse/batch.status`, not 1"; exit 1; }
+	@! grep -q "#<CMD> legalize_flat" workarea/batch_refuse/batch.log || { echo "nangate_batch_refuse: the -f run went on to legalize_flat"; exit 1; }
+	$(call BR_EXPECT,prompt,ERR-TST-HR_PL_ALL : 057 : -block_targets names module(s) not in the design: no_such_module)
+	$(call BR_EXPECT,prompt,#<CMD> legalize_flat)
+	@! grep -q "ERR-SRC-BATCH" workarea/batch_refuse/prompt.log || { echo "nangate_batch_refuse: the prompt run was stopped"; exit 1; }
+	@test "`cat workarea/batch_refuse/prompt.status`" = 0 || { echo "nangate_batch_refuse: the prompt run exited `cat workarea/batch_refuse/prompt.status`, not 0"; exit 1; }
+	@echo "nangate_batch_refuse: all expected results"
+
 # nangate_hstack_area: vedic_16x16's three adders stacked in one column at the
 # left edge, once with hstack (the height shared equally) and once with
 # hstack_area (shared by area).  A3 has two thirds the area of A4 and A5, so
@@ -201,6 +223,65 @@ nangate_unshare:
 	@cmp -s workarea/us1.placed workarea/us1_state.placed || { echo "nangate_unshare: read_hier_state did not give back the --unshare placement"; exit 1; }
 	@grep -q "HR_PL_ALL : 051 : -only vedic_8x8__us1: 1 instance(s)" workarea/unshare_state.log || { echo "nangate_unshare: a copy could not be re-placed alone after read_hier_state"; exit 1; }
 	@echo "nangate_unshare: all expected results"
+
+# nangate_replace_auto: an incremental placement after a resynthesis.  The two
+# lanes sharing a vedic_8x8 placed with --unshare and their state saved (ra0);
+# then, each in a new session from that state, read_hier_state -replace auto
+# and hier_place_all --keep_shapes -replace auto on:
+#   same  the same netlist: nothing placed again, the DEF identical
+#   swap  adder4 with one NAND2 become a NOR2, 27 cells as before -- a count
+#         cannot see it; the fingerprint must: adder4 and its --unshare copy
+#         placed again, and every cell outside their 8 instances unmoved
+#   grow  adder4 with 6 buffers more, +21% area: over the 5% threshold, so
+#         vedic_4x4 (and its copy) is placed again in its box, and nothing
+#         outside its 8 instances moves
+#   grow_old  the same, from a state stripped of fingerprints and areas, as
+#         one written before them: warned, found by count, no climb
+#   grow_list  the explicit list (-replace vedic_4x4,vedic_4x4__us1) still
+#         works as it did: the top placed again with them
+# Every outcome checked on the written DEFs (check_replace_auto.py) and the
+# hash seed pinned, so "unmoved" is byte for byte.  About two minutes.
+COMMA := ,
+RA_RUN = sed -e "s\#@NET@\#$(2)\#g" -e "s\#@STATE@\#$(3)\#g" -e "s\#@REPLACE@\#$(4)\#g" -e "s\#@OUT@\#$(1)\#g" nangate_replace_auto_b.tcl > workarea/$(1).tcl ; \
+  cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f $(1).tcl > $(1).log 2>&1
+RA_EXPECT = grep -q "$(2)" workarea/$(1).log || { echo "nangate_replace_auto: expected \"$(2)\" in workarea/$(1).log"; exit 1; }
+nangate_replace_auto:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	for m in swap grow; do awk -v mode=$$m -f replace_auto/variant.awk workarea/vedic_filter.vg > workarea/ra_vedic_$$m.vg; done
+	cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_replace_auto.tcl > ra0.log 2>&1
+	$(call RA_EXPECT,ra0,WR_HR_ST : 002 : 20 module floorplan(s) of two_lanes written to ra0.state.gz)
+	$(call RA_RUN,ra_same,vedic_filter.vg,ra0.state.gz,auto)
+	$(call RA_EXPECT,ra_same,RD_HR_ST : 016 : -replace auto: nothing changed since ra0.state.gz was written)
+	$(call RA_EXPECT,ra_same,HR_PL_ALL : 016 : 0 module(s) placed)
+	@for f in ra0 ra_same; do grep -h "PLACED\|FIXED" workarea/$$f.def | sort > workarea/$$f.placed; done
+	@cmp -s workarea/ra0.placed workarea/ra_same.placed || { echo "nangate_replace_auto: same: an unchanged netlist did not load as it was saved"; exit 1; }
+	$(call RA_RUN,ra_swap,ra_vedic_swap.vg,ra0.state.gz,auto)
+	$(call RA_EXPECT,ra_swap,RD_HR_ST : 014 : -replace auto: adder4: other cells or blocks$(COMMA) 27 of its own as before)
+	$(call RA_EXPECT,ra_swap,RD_HR_ST : 014 : -replace auto: adder4__us1: other cells or blocks)
+	$(call RA_EXPECT,ra_swap,RD_HR_ST : 015 : -replace auto: 2 module(s) placed again automatically .* the top kept.$(COMMA) from 2 root(s): adder4 adder4__us1$$)
+	$(call RA_EXPECT,ra_swap,HR_PL_ALL : 016 : 2 module(s) placed)
+	$(call RA_EXPECT,ra_swap,LEGAL : 058 : checked: no overlaps)
+	python3 check_replace_auto.py workarea/ra0.def workarea/ra_swap.def '^L[AB]/M/V[5-8]/A0/' --min_moved 9
+	$(call RA_RUN,ra_grow,ra_vedic_grow.vg,ra0.state.gz,auto)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 014 : -replace auto: adder4: 27 -> 33 cells of its own)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 014 : -replace auto: vedic_4x4: the cell area of its block adder4 moved +21.4%)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 014 : -replace auto: vedic_4x4__us1: the cell area of its block adder4__us1 moved)
+	$(call RA_EXPECT,ra_grow,RD_HR_ST : 015 : -replace auto: 10 module(s) placed again automatically (2 changed$(COMMA) 2 added for their blocks' area$(COMMA) 6 under them; the top kept)$(COMMA) from 2 root(s): vedic_4x4 vedic_4x4__us1$$)
+	$(call RA_EXPECT,ra_grow,HR_PL_ALL : 016 : 10 module(s) placed)
+	$(call RA_EXPECT,ra_grow,LEGAL : 058 : checked: no overlaps)
+	python3 check_replace_auto.py workarea/ra0.def workarea/ra_grow.def '^L[AB]/M/V[5-8]/' --min_moved 1000
+	cd workarea ; perl ../replace_auto/strip_state.pl ra0.state.gz ra0_old.state.gz
+	$(call RA_RUN,ra_grow_old,ra_vedic_grow.vg,ra0_old.state.gz,auto)
+	$(call RA_EXPECT,ra_grow_old,WARN-RD_HR_ST : 011 : ra0_old.state.gz holds no cell fingerprints)
+	$(call RA_EXPECT,ra_grow_old,WARN-RD_HR_ST : 012 : ra0_old.state.gz holds no cell areas)
+	$(call RA_EXPECT,ra_grow_old,RD_HR_ST : 015 : -replace auto: 2 module(s) placed again automatically .*from 2 root(s): adder4 adder4__us1$$)
+	python3 check_replace_auto.py workarea/ra0.def workarea/ra_grow_old.def '^L[AB]/M/V[5-8]/A0/' --min_moved 100
+	$(call RA_RUN,ra_grow_list,ra_vedic_grow.vg,ra0.state.gz,vedic_4x4$(COMMA)vedic_4x4__us1)
+	$(call RA_EXPECT,ra_grow_list,RD_HR_ST : 008 : 2 module(s) changed since ra0.state.gz was written are placed again)
+	$(call RA_EXPECT,ra_grow_list,HR_PL_ALL : 016 : 11 module(s) placed)
+	@! grep -q "ERR-" workarea/ra_grow_list.log || { echo "nangate_replace_auto: grow_list: an explicit -replace list was refused"; exit 1; }
+	@echo "nangate_replace_auto: all expected results"
 
 # nangate_jobs: hier_place_all -jobs 4 against the same walk one module at a
 # time, each in its own session with the Perl hash seed pinned, on the two
@@ -582,6 +663,56 @@ nangate_ungroup_escaped:
 	grep -qF 'bt_assign_buf_0 (' workarea/ungroup_esc/ug_buf.v && ! grep -q "^assign" workarea/ungroup_esc/ug_buf.v || { echo "nangate_ungroup_escaped: set_write_assign_as_buffer left an assign"; exit 1; }
 	@echo "nangate_ungroup_escaped: escaped nets survive ungroup, both ways of writing assigns parse"
 
+# The legal notice (UTILS/make_notice), AGPL-3.0 5(d).  Checked: all three
+# tools print it exactly once, just before "MSG : 000", and it is line 1 of a
+# DEF, a netlist and a clones table electron wrote -- files the targets this
+# depends on have already read back (read_def + clone_check, read_verilog +
+# yosys).  On a build without the notice every check here fails.  The
+# startup output goes to <tool>.out, not .log: --cleanlog deletes
+# electron.log* in its directory, the one it is being written to.
+NOTICE = electron, based on efabless/proton. Portions Copyright (c) 2025-2026 Tenstorrent AI ULC. Licensed under AGPL v3; see LICENSE.txt.
+nangate_notice: nangate_clone nangate_escaped
+	mkdir -p workarea/notice && printf "exit\n" > workarea/notice/exit.tcl
+	for t in electron electron_hier electron_proto; do \
+	  ( cd workarea/notice && PATH=/usr/bin:$$PATH $(ELECTRON)/$$t --nogui --cleanlog --nolog -f exit.tcl > $$t.out 2>&1 ); \
+	  [ "$$(grep -cxF '$(NOTICE)' workarea/notice/$$t.out)" -eq 1 ] && grep -A1 -xF '$(NOTICE)' workarea/notice/$$t.out | grep -q "MSG : 000" || { echo "nangate_notice: $$t did not print the notice once at startup"; exit 1; }; \
+	done
+	[ "$$(head -1 workarea/clone/pre.def)" = "# $(NOTICE)" ] || { echo "nangate_notice: line 1 of the written DEF is not the notice"; head -2 workarea/clone/pre.def; exit 1; }
+	[ "$$(head -1 workarea/escaped/esc_repaired.v)" = "// $(NOTICE)" ] || { echo "nangate_notice: line 1 of the written netlist is not the notice"; head -2 workarea/escaped/esc_repaired.v; exit 1; }
+	[ "$$(head -1 workarea/clone/clone_t.clones.tsv)" = "# $(NOTICE)" ] || { echo "nangate_notice: line 1 of the clones table is not the notice"; head -2 workarea/clone/clone_t.clones.tsv; exit 1; }
+	@echo "nangate_notice: printed once by all three tools; line 1 of the DEF, netlist and clones table, each read back"
+
+# Register cloning, phase A (apply_eco CLONE lines, clone_check).  A 23-cell
+# design (clone/clone_t.v) is placed; then, from that DEF, ten ECOs that must
+# each be refused whole -- a register that is not there, an AND gate, a
+# latch, the clock gate, a d0nt_ flop, a clone or net name already taken, D
+# as the output, a load from another net, a RESIZE below the CLONE -- and one
+# that resizes r1 and then clones r0 and r1 onto their own sites with 4 and 3
+# of their loads.  Checked: every refusal, the counts, legalize_flat
+# --incremental moving just the two clones, clone_check passing with the
+# undo compared to the placed DEF (and naming exactly r1 when cells are
+# compared, as r1 was resized), an independent check of the written DEF
+# (pins, loads, undo, overlaps in integer DBU); then r0's clone has its D
+# moved to another net and both clone_check and the DEF check must fail.
+CLONE_REFUSED = no such instance|AND2_X1 is not sequential|DLH_X1 is a latch|CLKGATE_X1 is a clock-gating cell|d0nt_r2: don.t-touch|instance name i0 already taken|net q1 already exists|D is not an output of DFF_X1|n0/A1 is on q1, not on q0|below the CLONE line of r0
+nangate_clone:
+	rm -rf workarea/clone; mkdir -p workarea/clone
+	cd workarea/clone && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../clone/place.tcl > place.log 2>&1
+	test -s workarea/clone/pre.def || { echo "nangate_clone: no placement, see workarea/clone/place.log"; exit 1; }
+	python3 clone/make_ecos.py workarea/clone/pre.def workarea/clone/eco
+	cd workarea/clone && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../clone/apply.tcl > apply.log 2>&1
+	[ "$$(grep -cE 'AP_ECO : 003 : 1 problem.*($(CLONE_REFUSED))' workarea/clone/apply.log)" -eq 10 ] || { echo "nangate_clone: not all ten bad ECOs were refused for their reason"; grep "AP_ECO : 003" workarea/clone/apply.log; exit 1; }
+	grep -qF "AP_ECO : 004 : 0 buffer(s) added, 0 cell(s) slid aside, 1 resized, 2 register(s) cloned (7 load(s) moved onto the clones, recorded in clone_t.clones.tsv), 7 pin(s) moved" workarea/clone/apply.log || { echo "nangate_clone: the good ECO was not applied as written"; grep "AP_ECO : 004" workarea/clone/apply.log; exit 1; }
+	grep -qP '^r1\tr1_cl\tDFFR_X2\t.*\tq1\tq1_cl\t3\tn3/A1 n4/A1 n5/A1$$' workarea/clone/clone_t.clones.tsv || { echo "nangate_clone: r1 was not cloned as the resized cell with its three loads"; cat workarea/clone/clone_t.clones.tsv; exit 1; }
+	grep -q "LEGAL : 054 : --incremental: [0-9]* cell(s) already legal and kept, 2 moved" workarea/clone/apply.log || { echo "nangate_clone: legalize_flat --incremental did not move just the two clones"; grep "LEGAL : 054" workarea/clone/apply.log; exit 1; }
+	[ "$$(grep -c 'CLN_CHK : 011 : PASS: 2 clone(s)' workarea/clone/apply.log)" -eq 2 ] && grep -qF "CLN_CHK : 011 : PASS: 2 clone(s) are copies of their registers, and undoing them gives pre.def (instance names" workarea/clone/apply.log || { echo "nangate_clone: clone_check did not pass the clones"; grep "CLN_CHK" workarea/clone/apply.log; exit 1; }
+	grep -qF "CLN_CHK : 008 : (b) only here:   inst r1 DFFR_X2" workarea/clone/apply.log && grep -qF "CLN_CHK : 010 : FAIL: 2 clone(s), 0 mismatch(es) against the registers, 2 record(s) differ" workarea/clone/apply.log || { echo "nangate_clone: comparing cells did not name exactly the resized r1"; grep "CLN_CHK" workarea/clone/apply.log; exit 1; }
+	grep -qF "CLN_CHK : 006 : (a) r0_cl/D: on d1, r0/D is on d0" workarea/clone/apply.log && grep -qF "CLN_CHK : 010 : FAIL: 2 clone(s), 1 mismatch(es)" workarea/clone/apply.log || { echo "nangate_clone: clone_check did not fail the broken clone"; grep "CLN_CHK" workarea/clone/apply.log; exit 1; }
+	python3 clone/check_clone.py workarea/clone/pre.def workarea/clone/post.def workarea/clone/clone_t.clones.tsv library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef
+	! python3 clone/check_clone.py workarea/clone/pre.def workarea/clone/broken.def workarea/clone/clone_t.clones.tsv library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef > workarea/clone/broken.check 2>&1 || { echo "nangate_clone: the DEF check passed the broken clone"; exit 1; }
+	grep -qF "FAIL: r0_cl/D on d1, r0/D on d0" workarea/clone/broken.check || { cat workarea/clone/broken.check; echo "nangate_clone: the DEF check failed the broken clone for another reason"; exit 1; }
+	@echo "nangate_clone: 10 bad ECOs refused, 2 registers cloned with 7 loads, legal; clone_check and the DEF check pass them and fail the broken one"
+
 # Buffer trees, port-local.  A select fans out to 256 gates inside a child
 # module that is instantiated twice and kept as its own module (-flatten_below
 # 0); -margin 0.1 makes that load need a tree.  The tree must be built inside
@@ -674,7 +805,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_hp_args nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

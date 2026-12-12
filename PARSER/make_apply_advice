@@ -314,20 +314,44 @@ printf("INFO-PAR-AP_ADV : 010 : apply_advice took %d s\n", time() - $t0);
 #     A pin that moves leaves its old net (and the old net's routing, which no
 #     longer describes it).  Flat only, like apply_advice.  Then write_def and
 #     write_sgraph; legalize_flat --incremental --report_only says whether
-#     anything overlaps. -->
+#     anything overlaps.
+#
+#       CLONE reg clone x y orient out_net out_pin          a copy of a register
+#
+#     Register cloning, phase A: the REGISTER only, never the logic feeding
+#     it, so the copy is equivalent by construction -- same cell (the one it
+#     is after any RESIZE earlier in the file), every input pin on exactly the
+#     original's net (clock, D, reset, enable, scan), out_pin on a new net,
+#     every other output left unconnected.  The CONN lines after it move
+#     loads onto out_net, and each must take a pin that is on the register's
+#     out_pin net now: a load from anywhere else would make the clone more
+#     than a copy, and clone_check could not undo it.  Refused: a register
+#     that is not there, not sequential, a latch, a clock gate or don't-touch
+#     (check_dead_logic's set: -keep_pattern / -dont_touch / --no_keep, d0nt_
+#     by default), a clone or net name already taken, an out_pin that is not
+#     an output of the cell or not connected on the register.  Each clone is
+#     written to -clones (default <TOP_MODULE>.clones.tsv): what clone_check
+#     needs to prove it and undo it. -->
 sub apply_eco {
 my $eco = "";
+my $clonesFile = "";
+my @keepArgs = ();
 my $t0 = time();
 my $noOfArguments = @_;
 if ( $noOfArguments < 1 || $_[0] eq '-h' || $_[0] eq '-help' ) {
   print "Usage : apply_eco -eco <prefix.eco.tsv>\n";
-  print "        Applies an ECO Photon decided and placed (MOVE / BUF / CONN / RESIZE lines, DBU) to\n";
+  print "                  [-clones <file>]   where CLONE lines are recorded (default <TOP_MODULE>.clones.tsv)\n";
+  print "                  [-keep_pattern <regex>] [-dont_touch <file>] [--no_keep]   registers CLONE may not copy\n";
+  print "        Applies an ECO Photon decided and placed (MOVE / BUF / CONN / RESIZE / CLONE lines, DBU) to\n";
   print "        the flat database, all or nothing.  No legalizing: the buffers come\n";
   print "        placed.  Flat only: the module definitions are not changed.\n";
   return;
 }
 for(my $i = 0; $i < $noOfArguments; $i++){
   if($_[$i] eq "-eco"){$eco = $_[$i+1];}
+  if($_[$i] eq "-clones"){$clonesFile = $_[$i+1];}
+  if($_[$i] eq "-keep_pattern" || $_[$i] eq "-dont_touch"){push(@keepArgs, $_[$i], $_[$i+1]);}
+  if($_[$i] eq "--no_keep"){push(@keepArgs, $_[$i]);}
 }
 unless ( scalar(keys %CADB) > 0 ) {
   print "ERROR-PAR-AP_ECO : 001 : no flat database; read the netlist, elaborate and read_def the placement first\n";
@@ -337,6 +361,7 @@ open(my $ef, "<", $eco) or do { print "ERROR-PAR-AP_ECO : 002 : cannot read $eco
 my (@bufs, @conns, @moves, @resizes, @bad) = ();
 my %newBuf = ();
 my %newNet = ();
+my (@clones, %resizedTo, %clonedBy) = ();
 while ( my $l = <$ef> ) {
   chomp($l);
   next if ( $l =~ /^\s*(#|$)/ );
@@ -360,8 +385,24 @@ while ( my $l = <$ef> ) {
     push(@conns, [ @f[1 .. 3] ]);
   } elsif ( $f[0] eq "RESIZE" && @f == 4 ) {
     push(@resizes, [ @f[1 .. 3] ]);
+    #<!-- a register and its clone are the same cell: resize the register
+    #     above its CLONE line, never either of them below it -->
+    push(@bad, "RESIZE $f[1]: below the CLONE line of $clonedBy{$f[1]}, the register and its clone would differ") if ( exists $clonedBy{$f[1]} );
+    $resizedTo{$f[1]} = $f[3];
+  } elsif ( $f[0] eq "CLONE" && @f == 8 ) {
+    #<!-- the cell is fixed here, in file order: a RESIZE of the register
+    #     above this line is the cell it is cloned as, one below is not -->
+    my ($reg, $cl, $x, $y, $o, $net, $op) = @f[1 .. 7];
+    my $cell = exists $resizedTo{$reg} ? $resizedTo{$reg} : ( exists $CADB{$reg} ? $CADB{$reg}->dbCadbGetCellref : undef );
+    if ( !defined $cell || !exists $COMP_ALREADY{$reg} ) { push(@bad, "CLONE $reg: no such instance"); next; }
+    if ( exists $CADB{$cl} || exists $COMP_ALREADY{$cl} || exists $newBuf{$cl} ) { push(@bad, "CLONE $reg: instance name $cl already taken"); next; }
+    if ( exists $NETS_ALREADY{$net} || exists $newNet{$net} || exists $PORTS_ALREADY{$TOP_MODULE}{$net} ) { push(@bad, "CLONE $reg: net $net already exists"); next; }
+    if ( $x !~ /^-?\d+$/ || $y !~ /^-?\d+$/ ) { push(@bad, "CLONE $reg: location $x $y is not integer DBU"); next; }
+    $newBuf{$cl} = $cell; $newNet{$net} = 1;
+    $clonedBy{$reg} = $reg; $clonedBy{$cl} = $reg;
+    push(@clones, [ $reg, $cl, $cell, $x, $y, $o, $net, $op ]);
   } else {
-    push(@bad, "line $.: not a BUF or CONN record");
+    push(@bad, "line $.: not a MOVE, BUF, CONN, RESIZE or CLONE record");
   }
 }
 close($ef);
@@ -383,6 +424,27 @@ foreach my $rz ( @resizes ) {
   my @miss = grep { !exists $has{$_} } @pins;
   push(@bad, "RESIZE $inst: $to has no pin $miss[0]") if ( @miss );
 }
+my %cloneOfNet = ();
+if ( @clones ) {
+  my $keep = &check_dead_logic_keep_set(@keepArgs);
+  if ( !defined $keep ) { push(@bad, "CLONE: the don't-touch list could not be read"); $keep = {}; }
+  foreach my $cl ( @clones ) {
+    my ($reg, $c, $cell, $x, $y, $o, $net, $op) = @$cl;
+    my $why = &apply_eco_clone_refusal($reg, $cell, $op, $keep);
+    if ( $why ne "" ) { push(@bad, "CLONE $reg: $why"); next; }
+    $cloneOfNet{$net} = [ $reg, $COMP_ALREADY{$reg}{$op}, $c, $op ];
+  }
+  #<!-- a load moved onto a clone's net must come off the register's own
+  #     output net, as it is before this ECO -->
+  foreach my $c ( @conns ) {
+    my ($net, $inst, $pin) = @$c;
+    next unless ( exists $cloneOfNet{$net} );
+    my ($reg, $regNet, $cName, $cPin) = @{$cloneOfNet{$net}};
+    next if ( $inst eq $cName && $pin eq $cPin );    # the clone's own output, already there
+    my $now = ( exists $COMP_ALREADY{$inst} && defined $COMP_ALREADY{$inst}{$pin} ) ? $COMP_ALREADY{$inst}{$pin} : "(unconnected)";
+    push(@bad, "CONN $net $inst $pin: $inst/$pin is on $now, not on $regNet that the clone of $reg copies") if ( $now ne $regNet );
+  }
+}
 if ( @bad ) {
   print "ERROR-PAR-AP_ECO : 003 : " . scalar(@bad) . " problem(s) in $eco, nothing applied; the first: $bad[0]\n";
   return;
@@ -400,6 +462,7 @@ foreach my $bf ( @bufs ) {
   $NADB{$net} = NetsAttrDB::new();
   $NADB{$net}->dbNadbSetNetType(0);
 }
+foreach my $cl ( @clones ) { &apply_eco_add_clone(@$cl); }
 my ($moved, $same) = (0, 0);
 foreach my $c ( @conns ) {
   my ($net, $inst, $pin) = @$c;
@@ -416,11 +479,103 @@ foreach my $c ( @conns ) {
 }
 foreach my $rz ( @resizes ) { $CADB{$rz->[0]}->dbCadbSetCellref($rz->[2]); }
 &set_inst_box;
-printf("INFO-PAR-AP_ECO : 004 : %d buffer(s) added, %d cell(s) slid aside, %d resized, %d pin(s) moved to another net, %d already there, from %s\n",
-       scalar(@bufs), scalar(@moves), scalar(@resizes), $moved, $same, $eco);
+#<!-- the summary line has a clone count only when there were clones, so an
+#     ECO without CLONE lines logs exactly what it did before -->
+my $clonedText = "";
+if ( @clones ) {
+  $clonesFile = "$TOP_MODULE.clones.tsv" if ( $clonesFile eq "" );
+  my $nLoads = &apply_eco_write_clones($clonesFile, \@clones, \@conns);
+  $clonedText = sprintf(" %d register(s) cloned (%d load(s) moved onto the clones, recorded in %s),", scalar(@clones), $nLoads, $clonesFile);
+}
+printf("INFO-PAR-AP_ECO : 004 : %d buffer(s) added, %d cell(s) slid aside, %d resized,%s %d pin(s) moved to another net, %d already there, from %s\n",
+       scalar(@bufs), scalar(@moves), scalar(@resizes), $clonedText, $moved, $same, $eco);
 print "INFO-PAR-AP_ECO : 005 : flat database only -- the module definitions are unchanged; no hier2flat or elaborate after\n";
 printf("INFO-PAR-AP_ECO : 006 : apply_eco took %d s\n", time() - $t0);
 }# sub apply_eco
+#------------------------------------------------------------------------------------------#
+
+#<!-- Why register $reg may not be cloned as $cell with its output $op, or ""
+#     if it may.  A latch is refused because a copy placed elsewhere sees a
+#     different transparent window on its D (phase A proves only flops); a
+#     clock gate because its output is a clock, not data.  The function comes
+#     from the liberty or the cell-func-map ("flop", "latch", "clockgate"); a
+#     cell neither describes is untyped and refused as not sequential. -->
+sub apply_eco_clone_refusal {
+my ($reg, $cell, $op, $keep) = @_;
+return "cell $cell not in the loaded LEF" unless ( exists $PLDB{$cell} );
+return "don't-touch" if ( exists $keep->{$reg} );
+my $mdb = $PLDB{$cell};
+my $func = lc($mdb->dbMdbGetFunction // "");
+return "$cell is a clock-gating cell" if ( $func =~ m/^(icg|clockgate|clock_gate|clk_gate|clkgate)/ );
+return "$cell is a latch" if ( $func =~ m/latch/ );
+return "$cell is not sequential (" . $mdb->dbMdbGetTypeName . ( $mdb->dbMdbTypeIsKnown ? "" : ", no liberty or cell-func-map typed it" ) . ")"
+  unless ( $mdb->dbMdbIsSequential );
+return "$op is not an output of $cell" unless ( $mdb->dbMdbGetPinDir($op) eq "1" );
+return "$op is not connected on $reg" unless ( defined $COMP_ALREADY{$reg}{$op} && $COMP_ALREADY{$reg}{$op} ne "" );
+return "";
+}# sub apply_eco_clone_refusal
+
+#<!-- Make the clone: placed where the ECO says, every non-output pin the
+#     register has connected on the same net, $op alone on the new net.  An
+#     input net that gains the clone as a sink loses its routing, which does
+#     not reach the clone (special nets keep theirs). -->
+sub apply_eco_add_clone {
+my ($reg, $cl, $cell, $x, $y, $o, $net, $op) = @_;
+$CADB{$cl} = CompAttDB::new();
+$CADB{$cl}->dbCadbSetCellref($cell);
+$CADB{$cl}->dbCadbSetLoc($x, $y);
+$CADB{$cl}->dbCadbSetStatus("PLACED");
+$CADB{$cl}->dbCadbSetOrient($o);
+foreach my $pin ( sort keys %{$COMP_ALREADY{$reg}} ) {
+  my $in = $COMP_ALREADY{$reg}{$pin};
+  next unless ( defined $in && $in ne "" );
+  my $dir = $PLDB{$cell}->dbMdbGetPinDir($pin);
+  next if ( $dir eq "" || $dir eq "1" );
+  $COMP_ALREADY{$cl}{$pin} = $in;
+  next unless ( exists $NETS_ALREADY{$in} );
+  #<!-- a net lists one pin per instance: the clone is listed by the pin the
+  #     register is listed by, so the two read the same in a written DEF -->
+  my $regPin = $NETS_ALREADY{$in}{$reg};
+  $NETS_ALREADY{$in}{$cl} = $pin if ( !exists $NETS_ALREADY{$in}{$cl} || ( defined $regPin && $regPin eq $pin ) );
+  my $type = exists $NADB{$in} ? $NADB{$in}->dbNadbGetNetType : 0;
+  delete $NETS_ROUTING_ALREADY{$in} unless ( $type );
+}
+$COMP_ALREADY{$cl}{$op} = $net;
+$NETS_ALREADY{$net}{$cl} = $op;
+$NADB{$net} = NetsAttrDB::new();
+$NADB{$net}->dbNadbSetNetType(0);
+}# sub apply_eco_add_clone
+
+#<!-- The clones file clone_check reads: one line per clone, the register's
+#     own output net (reg_net) that undoing it returns the loads to, and the
+#     loads the ECO's CONN lines moved onto the clone as inst/pin, space
+#     separated (a DEF name holds no space; a flat name may hold "/", the pin
+#     is after the last one).  x/y are the DBU the ECO placed it at, before
+#     any legalizing.  Returns the number of loads. -->
+sub apply_eco_write_clones {
+my ($file, $clones, $conns) = @_;
+my %loads = ();
+foreach my $c ( @$conns ) {
+  my ($net, $inst, $pin) = @$c;
+  push(@{$loads{$net}}, "$inst/$pin") if ( defined $COMP_ALREADY{$inst}{$pin} && $COMP_ALREADY{$inst}{$pin} eq $net );
+}
+my $n = 0;
+my $fh;
+unless ( open($fh, ">", $file) ) { print "WARN-PAR-AP_ECO : 007 : cannot write $file : $!; the clones are applied but not recorded\n"; return 0; }
+#<!-- the legal notice (UTILS/make_notice) first; clone_check skips "#" lines -->
+print $fh "# " . &dbfElectronNotice() . "\n";
+print $fh "# apply_eco clones; x_dbu/y_dbu as the ECO placed them, " . $GLOBAL->dbfGlobalGetDBU . " DBU per micron\n";
+print $fh join("\t", qw(original clone cell x_dbu y_dbu orient out_pin reg_net out_net loads load_pins)) . "\n";
+foreach my $cl ( @$clones ) {
+  my ($reg, $c, $cell, $x, $y, $o, $net, $op) = @$cl;
+  my @l = grep { $_ ne "$c/$op" } sort @{$loads{$net} || []};
+  my %u = (); @l = grep { !$u{$_}++ } @l;
+  $n += @l;
+  print $fh join("\t", $reg, $c, $CADB{$c}->dbCadbGetCellref, $x, $y, $o, $op, $COMP_ALREADY{$reg}{$op}, $net, scalar(@l), join(" ", @l)) . "\n";
+}
+close($fh);
+return $n;
+}# sub apply_eco_write_clones
 #------------------------------------------------------------------------------------------#
 
 #<!-- a buffer's (input, output) signal pins from the LEF, or () if it has

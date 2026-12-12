@@ -160,6 +160,26 @@ if(exists $p2cmdArgs->{$cmd}){
 
 }#sub source
 #---------------------------------------------------------------#
+#<!-- A command that refuses its arguments and places nothing used to return
+#     to the script, and a batch run (electron --nogui -f place.tcl) carried
+#     on: a hierarchical placement refused a -block_targets file naming a
+#     module not in the design, and write_def, legalize_flat ("2691738
+#     instance(s) have no location"), the timing graph, repeater insertion and
+#     STA all ran on an unplaced 2.7M-instance tile and wrote a WNS/TNS that
+#     looked like a result -- 20 minutes and believable garbage.
+#     $ELECTRON_BATCH_SCRIPT is set only while the -f / -init script given on
+#     the command line runs with no GUI and no daemon (UTILS/*.nopath).  There
+#     a command that calls this stops the tool with exit status 1, so make
+#     stops too.  At the prompt, in the GUI, or a script sourced from either,
+#     it returns and the command returns as it always did.
+#     Usage: return &dbfBatchRefused("cmd");  after the command's own ERR. -->
+sub dbfBatchRefused {
+my ($cmd) = @_;
+return unless ( $ELECTRON_BATCH_SCRIPT );
+print "ERR-SRC-BATCH : 001 : $cmd refused its arguments and did nothing; stopping the batch run $INIT_FILE here (exit 1) rather than run the rest of it on that\n";
+exit 1;
+}#sub dbfBatchRefused
+#---------------------------------------------------------------#
 sub return_toolshell {
 #  goto EXEC_TOOL_PROMPT ;
 print "$PROMPT \> ";
