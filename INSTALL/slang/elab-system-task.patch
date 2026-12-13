@@ -1,0 +1,26 @@
+diff --git a/src/slang_frontend.cc b/src/slang_frontend.cc
+index a43eb34..c227ef2 100644
+--- a/src/slang_frontend.cc
++++ b/src/slang_frontend.cc
+@@ -3043,6 +3043,21 @@ public:
+ 		}
+ 	}
+ 
++	// An elaboration-time $info or $warning at module item level, inside a
++	// generate block or not, has nothing to build: slang has already
++	// evaluated it and printed its message as a note or a warning.  It used
++	// to fall through to the handler below and stop the whole elaboration.
++	// $error and $fatal are not dropped here -- slang reports them as errors
++	// and the netlist is never built; should one ever reach this visitor it
++	// still ends below, as an error.
++	void handle(const ast::ElabSystemTaskSymbol &sym)
++	{
++		if (sym.taskKind == ast::ElabSystemTaskKind::Info ||
++				sym.taskKind == ast::ElabSystemTaskKind::Warning)
++			return;
++		unimplemented(sym);
++	}
++
+ 	void handle(const ast::Symbol &sym)
+ 	{
+ 		unimplemented(sym);
