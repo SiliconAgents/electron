@@ -154,11 +154,48 @@ if($norows == 1 ){
 }else {
   @rows = $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}->dbFlplanGetRows;
   print WRITE "\n\n";
+  #<!-- rows cut around add_endcap's block enclosures (dbfDefCutRow); the
+  #     floorplan itself keeps whole rows, so placement is unchanged -->
+  my $nCut = 0;
+  my @baseOut = ();
   foreach my $l (@rows) {
     @sl = split(/\s+/,$l);
-    print WRITE "ROW $sl[0] $sl[1] $sl[2] $sl[3] $sl[4] DO $sl[5] BY $sl[6] STEP $sl[7] $sl[8] \;\n";
+    my $txt = "ROW $sl[0] $sl[1] $sl[2] $sl[3] $sl[4] DO $sl[5] BY $sl[6] STEP $sl[7] $sl[8] \;";
+    my @c = @PHYS_KEEPOUTS ? &dbfDefCutRow($txt) : ( $txt );
+    $nCut += @c - 1 if ( @PHYS_KEEPOUTS );
+    print WRITE "$_\n" foreach ( @c );
+    push(@baseOut, @c);
   }# foreach row
-  foreach my $l ( &dbfDefMultiRowLines($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}) ) { print WRITE "$l\n"; }
+  #<!-- "flipped-site-rows" on the family's floorplan: a site whose rows lie
+  #     on every row, orientation flipped (N <-> FS) -- the foundry tool makes
+  #     them for the cells built on it.  One family's inner corners are, and
+  #     with the rows cut around blocks nothing else was under them: 8 of 8
+  #     on "techSites not matching their cells" and the wrong row
+  #     orientation.  Written beside the base rows, after them; the floorplan
+  #     and placement are not changed. -->
+  if ( ref($FAMILY_FLOORPLAN{'flipped-site-rows'}) eq 'ARRAY' ) {
+    foreach my $fs ( @{$FAMILY_FLOORPLAN{'flipped-site-rows'}} ) {
+      my $size = ( exists $TECHNOLOGY_PHYSICAL{$fs} && ( $TECHNOLOGY_PHYSICAL{$fs}{TYPE} // "" ) eq "SITE" ) ? $TECHNOLOGY_PHYSICAL{$fs}{SIZE} : $CELL_LEF_SITES{$fs}{SIZE};
+      unless ( defined $size && $size ne "" ) { print "WARN-PAR-DEF : 067 : no LEF defines SITE '$fs' (flipped-site-rows), its rows not written\n"; next; }
+      my $sw = int( (split(/\s+/, $size))[0] * $dbu + 0.5 );
+      next unless ( $sw > 0 );
+      my $k = 0;
+      foreach my $b ( @baseOut ) {
+        my @f = ( $b =~ /^ROW\s+\S+\s+\S+\s+(-?\d+)\s+(-?\d+)\s+(\S+)\s+DO\s+(\d+)\s+BY\s+1\s+STEP\s+(\d+)/ );
+        next unless ( @f );
+        my $n = int( $f[3] * $f[4] / $sw );
+        next if ( $n < 1 );
+        my $o = ( $f[2] eq "N" ) ? "FS" : ( $f[2] eq "FS" ? "N" : $f[2] );
+        print WRITE "ROW ${fs}_ROW_$k $fs $f[0] $f[1] $o DO $n BY 1 STEP $sw 0 \;\n";
+        $k++;
+      }
+      print "INFO-PAR-DEF : 068 : $k row(s) of site $fs, every row's orientation flipped\n";
+    }
+  }
+  foreach my $l ( &dbfDefMultiRowLines($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"}}) ) {
+    print WRITE "$_\n" foreach ( @PHYS_KEEPOUTS ? &dbfDefCutRow($l) : ( $l ) );
+  }
+  print "INFO-PAR-DEF : 066 : rows cut around " . scalar(@PHYS_KEEPOUTS) . " block enclosure(s): $nCut more row segment(s)\n" if ( @PHYS_KEEPOUTS );
   #print join " \;\n", @rows; print "\n";
   print WRITE "\n\n";
 }#else
@@ -191,6 +228,9 @@ if(%DEF_TRACKS_ALREADY){
         my $max_pitch = $PTDB{$layerName}->dbTechGetLayerRoutePitch ;
         my $step_dbu = $max_pitch*$dbu;
         my $start = $PTDB{$layerName}->dbTechGetLayerRouteOffset * $dbu; 
+        my @pat = &dbfDefFamilyTrackPattern($layerName, "Y", $dieArea[1], $dieArea[3]);
+        if ( @pat ) { print WRITE "$_\n" foreach ( @pat ); next; }
+        $start = &dbfDefFamilyTrackStart($layerName, 1, $step_dbu, $dieArea[1], $start);
         #my $tracks = int(($DIE_ALREADY{dieArea}[3]-$DIE_ALREADY{dieArea}[1])/$step_dbu);
         my $tracks = int(($dieArea[3]-$dieArea[1])/$step_dbu);
         #my $new_metal_layer = &metal_layer_name_changed($layerName);
@@ -208,6 +248,9 @@ if(%DEF_TRACKS_ALREADY){
         my $max_pitch = $PTDB{$layerName}->dbTechGetLayerRoutePitch ;
         my $step_dbu = $max_pitch*$dbu;
         my $start2 = $PTDB{$layerName}->dbTechGetLayerRouteOffset * $dbu;
+        my @pat = &dbfDefFamilyTrackPattern($layerName, "X", $dieArea[0], $dieArea[2]);
+        if ( @pat ) { print WRITE "$_\n" foreach ( @pat ); next; }
+        $start2 = &dbfDefFamilyTrackStart($layerName, 0, $step_dbu, $dieArea[0], $start2);
         #my $tracks2 = int(($DIE_ALREADY{dieArea}[2]-$DIE_ALREADY{dieArea}[0])/$step_dbu);
         my $tracks2 = int(($dieArea[2]-$dieArea[0])/$step_dbu);
         #my $new_metal_layer = &metal_layer_name_changed($layerName);
@@ -278,11 +321,18 @@ print WRITE "END PINS\n";
 if ( $OUTPUT_BLKG == 1 || $DEFAULT == 1 ) {
 my $nOld = keys %{$PSEUDO_BLKG_ALREADY{$TOP_MODULE}};
 my $nPl = @PLACEMENT_BLOCKAGES;
-if ( $nOld + $nPl > 0 ) {
-print WRITE "BLOCKAGES " . ( $nOld + $nPl ) . " \;\n";
+#<!-- and add_endcap's block enclosures (DBU already): the rows are cut
+#     there, and a reader that merges the cut rows back still keeps out -->
+my $nKo = @PHYS_KEEPOUTS;
+if ( $nOld + $nPl + $nKo > 0 ) {
+print WRITE "BLOCKAGES " . ( $nOld + $nPl + $nKo ) . " \;\n";
 get_blockage($TOP_MODULE) if ( $nOld );
 foreach my $b ( @PLACEMENT_BLOCKAGES ) {
   my @r = &dbfDefBlockageDBU($b, $dbu);
+  print WRITE "- PLACEMENT\n  RECT ( $r[0] $r[1] ) ( $r[2] $r[3] ) \;\n";
+}
+foreach my $b ( @PHYS_KEEPOUTS ) {
+  my @r = map { &dbfDefRoundDBU($_) } @$b[0 .. 3];
   print WRITE "- PLACEMENT\n  RECT ( $r[0] $r[1] ) ( $r[2] $r[3] ) \;\n";
 }
 print WRITE "END BLOCKAGES\n";
@@ -374,6 +424,96 @@ my $type = $PSEUDO_BLKG_ALREADY{$moduleName}{$blkgName}->dbaTstgenGetPseudoBlkgT
 #     outward, so a blockage never ends up smaller than it was set -- a cell
 #     legal against the microns stays legal against the DBU.  The 1e-6
 #     keeps 12.5 um at 4000 DBU from rounding out to the next unit. -->
+#<!-- One ROW line ("ROW name site x y orient DO n BY 1 STEP s 0 ;") less
+#     add_endcap's block enclosures (@PHYS_KEEPOUTS, DBU): the parts left,
+#     each a whole number of steps, named name, name_1, ...  The floorplan
+#     keeps whole rows and the enclosures as placement blockages; a tool
+#     reading the DEF sees the core from the rows.  With whole rows under a
+#     block a foundry floorplan checker measured no block-to-core spacing at
+#     all (0 violations where the same block with cut rows had 5).  A row is
+#     cut where its height, the row's site's, overlaps the enclosure; the
+#     enclosures sit on the row grid, so whole rows are taken. -->
+#<!-- A track start from the cell family's floorplan rules: "tracks"
+#     {layer: offset-um} puts the layer's tracks at the core edge + offset +
+#     n x pitch (x for a vertical layer, y for a horizontal one), the first
+#     one at or past the die edge.  The tech LEF's OFFSET is from the die's
+#     origin: with the core inset from the die, a foundry checker wanted M1
+#     at the core edge + half a pitch + n x pitch and got the die's grid,
+#     and its M0 track sets need the M0 grid on the core's bottom edge,
+#     which a margin that is not a whole number of M0 pitches misses.  The
+#     core edge is the rows'.  $old when the layer is not
+#     named. -->
+#<!-- A layer whose tracks are not one pitch: "tracks" {layer: {"period-um":
+#     p, "pattern-um": {mask: [offsets]}}} -- one TRACKS line per offset,
+#     every p, from the core edge, each with its mask.  One family's M0 has
+#     six tracks a row, two colours of three at uneven offsets, and a
+#     foundry floorplan checker tests them by colour: one uniform grid
+#     marked MASK 1 failed its first-colour rule.  () when the layer has none. -->
+sub dbfDefFamilyTrackPattern {
+my ($layer, $axis, $die0, $die1) = @_;
+return () unless ( ref($FAMILY_FLOORPLAN{tracks}) eq 'HASH' && ref($FAMILY_FLOORPLAN{tracks}{$layer}) eq 'HASH' );
+my $T = $FAMILY_FLOORPLAN{tracks}{$layer};
+return () unless ( ref($T->{'pattern-um'}) eq 'HASH' && ( $T->{'period-um'} || 0 ) > 0 );
+my $R = FreeRows::flatRows();
+return () unless ( $R );
+my $u = $GLOBAL->dbfGlobalGetDBU;
+my $core0;
+if ( $axis eq "Y" ) { $core0 = $R->{Y}[0]; }
+else { foreach my $y ( @{$R->{Y}} ) { $core0 = $R->{X0}{$y} if ( ! defined $core0 || $R->{X0}{$y} < $core0 ); } }
+my $p = &dbfDefRoundDBU($T->{'period-um'} * $u);
+my @out = ();
+foreach my $mask ( sort keys %{$T->{'pattern-um'}} ) {
+  foreach my $off ( @{$T->{'pattern-um'}{$mask}} ) {
+    my $t = $core0 + $off * $u;
+    $t -= POSIX::floor( ( $t - $die0 ) / $p + 1e-9 ) * $p;
+    $t = &dbfDefRoundDBU($t);
+    my $n = int( ( $die1 - $t ) / $p ) + 1;
+    push(@out, [ $t, &dbfDefTracksText($axis, $t, $n, $p, $mask, 0, $layer) ]);
+  }
+}
+return map { $_->[1] } sort { $a->[0] <=> $b->[0] } @out;
+}# sub dbfDefFamilyTrackPattern
+
+sub dbfDefFamilyTrackStart {
+my ($layer, $isY, $step, $die0, $old) = @_;
+return $old unless ( ref($FAMILY_FLOORPLAN{tracks}) eq 'HASH' && defined $FAMILY_FLOORPLAN{tracks}{$layer} && $step > 0 );
+my $v = $FAMILY_FLOORPLAN{tracks}{$layer};
+$v = $v->{'offset-um'} if ( ref($v) eq 'HASH' );
+return $old unless ( defined $v && ! ref($v) );
+my $R = FreeRows::flatRows();
+return $old unless ( $R );
+my $core0;
+if ( $isY ) { $core0 = $R->{Y}[0]; }
+else { foreach my $y ( @{$R->{Y}} ) { $core0 = $R->{X0}{$y} if ( ! defined $core0 || $R->{X0}{$y} < $core0 ); } }
+my $t = $core0 + $v * $GLOBAL->dbfGlobalGetDBU;
+$t -= POSIX::floor( ( $t - $die0 ) / $step + 1e-9 ) * $step;
+return &dbfDefRoundDBU($t);
+}# sub dbfDefFamilyTrackStart
+
+sub dbfDefCutRow {
+my ($l) = @_;
+my @f = ( $l =~ /^ROW\s+(\S+)\s+(\S+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(\S+)\s+DO\s+(\d+)\s+BY\s+(\d+)\s+STEP\s+([\d.]+)\s+([\d.]+)/ );
+return ( $l ) unless ( @f && $f[7] > 0 && $f[6] == 1 );
+my ($name, $site, $x0, $y, $o, $do, $by, $st, $sy) = @f;
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+my $size = ( exists $TECHNOLOGY_PHYSICAL{$site} && ( $TECHNOLOGY_PHYSICAL{$site}{TYPE} // "" ) eq "SITE" ) ? $TECHNOLOGY_PHYSICAL{$site}{SIZE} : $CELL_LEF_SITES{$site}{SIZE};
+my $h = ( defined $size && $size ne "" ) ? (split(/\s+/, $size))[1] * $dbu : $GLOBAL->dbGlobalGetRowHeight * $dbu;
+my @seg = ( [ $x0, $x0 + $do * $st ] );
+foreach my $k ( sort { $a->[0] <=> $b->[0] } @PHYS_KEEPOUTS ) {
+  next unless ( $k->[1] < $y + $h - 1e-6 && $y < $k->[3] - 1e-6 );
+  @seg = map { my ($p, $q) = @$_; ( $k->[2] <= $p || $k->[0] >= $q ) ? ( [ $p, $q ] ) : ( grep { $_->[1] > $_->[0] } ( [ $p, $k->[0] ], [ $k->[2], $q ] ) ) } @seg;
+}
+return ( $l ) if ( @seg == 1 && $seg[0][0] == $x0 && $seg[0][1] == $x0 + $do * $st );
+my @out = ();
+foreach my $g ( @seg ) {
+  my $s = $x0 + POSIX::ceil( ( $g->[0] - $x0 ) / $st - 1e-9 ) * $st;
+  my $n = int( ( $g->[1] - $s ) / $st + 1e-9 );
+  next if ( $n < 1 );
+  push(@out, "ROW " . ( @out ? "${name}_" . scalar(@out) : $name ) . " $site $s $y $o DO $n BY 1 STEP $st $sy ;");
+}
+return @out;
+}# sub dbfDefCutRow
+
 sub dbfDefBlockageDBU {
 my ($b, $dbu) = @_;
 my $fl = sub { my $v = $_[0] * $dbu; my $i = int($v); $i-- if ( $i > $v + 1e-6 ); return $i; };
@@ -568,6 +708,18 @@ foreach $pinName ( keys %{$PORTS_ALREADY{$moduleName}} ) {
                                                        }#foreach
 }# sub dbgGetPortsDB
 
+#<!-- "+ SOURCE DIST " for a cell the netlist does not have -- a boundary,
+#     tap, wall or fill cell (%FP_PHYSICAL_ONLY) -- else "".  Without it a
+#     place-and-route tool reading the DEF against the netlist drops the
+#     component: one dropped all 2,561 boundary and tap cells of a test
+#     block ("not found in the database and was ignored"), and a floorplan
+#     checker then judged the die and rows alone.  DEF 5.8's attribute; the
+#     component keeps its line after it. -->
+sub dbfDefSourceDist {
+  my ($inst) = @_;
+  return ( exists $FP_PHYSICAL_ONLY{$inst} ) ? "\+ SOURCE DIST " : "";
+}#sub dbfDefSourceDist
+
 sub get_componentDb {
 #<!-- optional: the instances to write (write_def --floorplan_only) -->
 my ($only) = @_;
@@ -580,6 +732,7 @@ foreach $instance ( $only ? @$only : keys %COMP_ALREADY ) {
            my @loc = $CADB{$instance}->dbCadbGetLoc; 
            my $status = $CADB{$instance}->dbCadbGetStatus; 
            my $orient = $CADB{$instance}->dbCadbGetOrient;
+           print WRITE &dbfDefSourceDist($instance);
               if ( $status eq "PLACED" || $status eq "FIXED" ) {
                 print WRITE "\+ $status \( " . &dbfDefRoundDBU($loc[0]) . " " .
                             &dbfDefRoundDBU($loc[1]) . " \) $orient ";
@@ -599,6 +752,7 @@ foreach my $instance ( keys %CADB ) {
   my @loc = $CADB{$instance}->dbCadbGetLoc; 
   my $status = $CADB{$instance}->dbCadbGetStatus; 
   my $orient = $CADB{$instance}->dbCadbGetOrient;
+  print WRITE &dbfDefSourceDist($instance);
   if ( $status eq "PLACED" || $status eq "FIXED" ) {
     print WRITE "\+ $status \( " . &dbfDefRoundDBU($loc[0]) . " " .
                 &dbfDefRoundDBU($loc[1]) . " \) $orient ";
@@ -1466,6 +1620,11 @@ if( $line =~ /-/){
   $COMP_ALREADY{$instance} = \%{$instance};
   }
   print "DBG-PAR-DEF : 008 : $instance : $cellref " if ($DEBUG == 21);
+  #<!-- "+ SOURCE DIST": a cell the netlist does not have (write_def marks
+  #     boundary, tap and fill cells so).  Read back it is physical-only
+  #     again, so a second write_def marks it, and add_endcap,
+  #     add_wellties and delete_physical_cells know it for their own. -->
+  $FP_PHYSICAL_ONLY{$instance} = 1 if ( $line =~ /\+\s*SOURCE\s+DIST\b/ );
 
 ##########################################################
 ####     getting the location of component            ####
@@ -7902,6 +8061,11 @@ sub write_flat_floorplan {
 sub dbfFlplanAddRow {
   my ( $fp, $rowdata ) = @_;
   my $site = (split(/\s+/, $rowdata))[1];
+  #<!-- a "flipped-site-rows" site's rows are not kept: write_def makes them
+  #     from the base rows.  Kept as base rows they doubled on the next
+  #     write, and a merge by y took the first one's orientation -- a DEF
+  #     from the foundry tool lists its flipped row first at every y. -->
+  return if ( ref($FAMILY_FLOORPLAN{'flipped-site-rows'}) eq 'ARRAY' && grep { $_ eq $site } @{$FAMILY_FLOORPLAN{'flipped-site-rows'}} );
   if ( %ROW_START_SITE && exists $ROW_START_SITE{$site} ) { $fp->dbFlplanAddSiteRows($rowdata); }
   else { $fp->dbFlplanAddRows($rowdata); }
 }#sub dbfFlplanAddRow

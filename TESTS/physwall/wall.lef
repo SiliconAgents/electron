@@ -1,0 +1,103 @@
+# Stand-ins for nangate_physwall: the two-row cells of a family whose rows
+# need wall columns (a full-height column of wall cells every pitch, so that
+# no diffusion runs longer than that along a row) and well taps in their top
+# and bottom boundary rows; and a hard block to cut the rows.  All two-row
+# cells on tall.lef's site that starts on N rows.  Physical only.
+VERSION 5.5 ;
+NAMESCASESENSITIVE ON ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+# a one-row site whose rows lie on every row with the orientation flipped
+SITE extSite
+  SYMMETRY X Y ;
+  CLASS CORE ;
+  SIZE 0.19 BY 1.4 ;
+END extSite
+
+MACRO PCWALLTAP
+  CLASS CORE WELLTAP ;
+  FOREIGN PCWALLTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 0.57 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.57 2.8 ;
+  END
+END PCWALLTAP
+
+MACRO PCWALLFILL
+  CLASS CORE ;
+  FOREIGN PCWALLFILL 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 0.57 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.57 2.8 ;
+  END
+END PCWALLFILL
+
+MACRO PCWALLWIDE
+  CLASS CORE ;
+  FOREIGN PCWALLWIDE 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 0.76 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.76 2.8 ;
+  END
+END PCWALLWIDE
+
+MACRO PCROWWALL
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCROWWALL 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 0.76 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 0.76 2.8 ;
+  END
+END PCROWWALL
+
+MACRO PCROWTAP
+  CLASS CORE ENDCAP PRE ;
+  FOREIGN PCROWTAP 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SITE tallStartN ;
+  SIZE 1.14 BY 2.8 ;
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 1.14 2.8 ;
+  END
+END PCROWTAP
+
+MACRO BLK
+  CLASS BLOCK ;
+  FOREIGN BLK 0.0 0.0 ;
+  ORIGIN 0 0 ;
+  SYMMETRY X Y ;
+  SIZE 8.0 BY 6.0 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 0 2.9 0.2 3.1 ;
+    END
+  END A
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 8.0 6.0 ;
+  END
+END BLK
+
+END LIBRARY

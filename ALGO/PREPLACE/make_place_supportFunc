@@ -1061,8 +1061,14 @@ sub dbfPhysSegments {
   #     built rows and corners around two such cells on one block that
   #     overlapped each other.  It is returned instead ($fixed: per row y, its
   #     [x0, x1) list) for add_endcap to keep clear of.  Taps (no $boundary)
-  #     step around them as around anything else. -->
-  my ($boundary) = @_;
+  #     step around them as around anything else.
+  #     $noPhys: the physical-only cells (add_endcap's and add_wellties' own)
+  #     are not obstacles -- the row regions as the floorplan made them, which
+  #     add_wellties needs to count a region's rows from its first one: with
+  #     them, a bottom boundary row full of boundary cells has no segment and
+  #     the region would seem to start a row higher.  The obstacle boxes are
+  #     returned last, for their corners. -->
+  my ($boundary, $noPhys) = @_;
   my %fixed = ();
   my $R = FreeRows::flatRows();
   return () unless ( $R );
@@ -1082,9 +1088,23 @@ sub dbfPhysSegments {
   #     enclosure. -->
   my $B = ( ref($PHYS_CELLS{boundary}) eq 'HASH' ) ? $PHYS_CELLS{boundary} : {};
   my $encS = ( ref($B->{'sram-enclosure-um'}) eq 'HASH' ) ? $B->{'sram-enclosure-um'} : undef;
-  my $encM = ( defined $B->{'macro-enclosure-um'} && ! ref($B->{'macro-enclosure-um'}) ) ? $B->{'macro-enclosure-um'} : undef;
+  #<!-- macro-enclosure-um: one number, or {x, y} (a foundry's block
+  #     enclosure differs in x and y); else the family floorplan's.  A block
+  #     that is not an SRAM keeps at least the floorplan's macro-spacing-um
+  #     {x, y} as well: the enclosure is the keep-out's grid, the spacing the
+  #     floorplan checker's minimum from block to core, and the two can
+  #     differ (the spacing a few sites wider).  SRAMs may abut, so they keep
+  #     only theirs. -->
+  my $FF = \%FAMILY_FLOORPLAN;
+  my $pairOf = sub { my $v = $_[0]; return undef unless ( defined $v );
+    return ref($v) eq 'HASH' ? [ $v->{x} || 0, $v->{y} || 0 ] : ( ref($v) ? undef : [ $v, $v ] ); };
+  my $encM = $pairOf->($B->{'macro-enclosure-um'}) || $pairOf->($FF->{'macro-enclosure-um'});
+  my $spM = $pairOf->($FF->{'macro-spacing-um'});
+  if ( $spM ) { $encM = [ 0, 0 ] unless ( $encM ); foreach my $i ( 0, 1 ) { $encM->[$i] = $spM->[$i] if ( $spM->[$i] > $encM->[$i] ); } }
   my @sramRe = map { my $g = $_; $g =~ s/([.+^\$()\[\]{}|\\])/\\$1/g; $g =~ s/\*/.*/g; $g =~ s/\?/./g; qr/^$g$/ } @{ $B->{'sram-match'} || [] };
   my ($rbot, $rtop) = ( ref($B->{'region-rows'}) eq 'HASH' ) ? ( $B->{'region-rows'}{bottom}, $B->{'region-rows'}{top} ) : ( undef, undef );
+  #<!-- or the family floorplan's row pairs: every region first-row first -->
+  if ( ! defined $rbot && $FF->{'row-pair'} ) { $rbot = $FF->{'first-row'} || "N"; $rtop = ( $rbot eq "N" ) ? "FS" : "N"; }
   my ($sx, $rowH, $yo) = ( $R->{siteX}, $R->{rowH}, $R->{Y}[0] );
   my @keep = ();
   my $keepout = sub {
@@ -1099,6 +1119,7 @@ sub dbfPhysSegments {
   };
   my @box = ();
   foreach my $inst ( sort keys %CADB ) {
+    next if ( $noPhys && exists $FP_PHYSICAL_ONLY{$inst} );
     my $ref = $CADB{$inst}->dbCadbGetCellref;
     next unless ( defined $ref && exists $PLDB{$ref} );
     my $st = $CADB{$inst}->dbCadbGetStatus;
@@ -1119,7 +1140,7 @@ sub dbfPhysSegments {
     if ( ! $core ) {
       my $isSram = scalar( grep { $ref =~ $_ } @sramRe ) ? 1 : 0;
       if ( $isSram && $encS ) { @b = $keepout->(@b, $encS->{x} || 0, $encS->{y} || 0); push(@keep, [ @b ]); }
-      elsif ( defined $encM ) { @b = $keepout->(@b, $encM, $encM); push(@keep, [ @b ]); }
+      elsif ( defined $encM ) { @b = $keepout->(@b, @$encM); push(@keep, [ @b ]); }
       elsif ( $haloOn ) { @b = &dbfMacroHaloBox(@b, $xo, $R->{siteX}, $R->{Y}[0], $R->{rowH}); }
     }
     if ( $boundary && $netlistCore ) {
@@ -1143,7 +1164,7 @@ sub dbfPhysSegments {
     }
   }
   $fr->build(1);
-  return ($R, $fr, $xo, \@keep, \%fixed);
+  return ($R, $fr, $xo, \@keep, \%fixed, \@box);
 }#sub dbfPhysSegments
 
 #<!-- one physical cell, FIXED, as read_floorplan_def adds them -->
@@ -1180,6 +1201,62 @@ sub dbfPhysSize {
   my @s = $PLDB{$ref}->dbMdbGetSize;
   return ( int($s[0] * $dbu + 0.5), int($s[1] * $dbu / $rowH + 0.5) );
 }#sub dbfPhysSize
+
+#<!-- the wall columns of the boundary recipe's "wall": the left x (DBU) of
+#     each column's core-tap-row cell, first-um from the core's left edge xo
+#     and then every pitch-um, each on the site grid; and that cell's width.
+#     () without a wall recipe or with a cell no LEF has. -->
+sub dbfWallColumns {
+  my ($xo, $xmax, $sx, $rowH) = @_;
+  my $B = $PHYS_CELLS{boundary};
+  return () unless ( ref($B) eq 'HASH' && ref($B->{wall}) eq 'HASH' );
+  my $W = $B->{wall};
+  my $c = &dbfPhysCellName($W->{'core-tap-row'});
+  return () unless ( defined $c );
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my ($pitch, $first) = ( ( $W->{'pitch-um'} || 0 ) * $dbu, ( $W->{'first-um'} || 0 ) * $dbu );
+  return () unless ( $pitch > 0 );
+  my ($w0) = &dbfPhysSize($c, $rowH);
+  my @x = ();
+  for ( my $k = 0 ; ; $k++ ) {
+    my $x = $xo + ( $sx > 0 ? int( ( $first + $k * $pitch ) / $sx + 0.5 ) * $sx : int( $first + $k * $pitch + 0.5 ) );
+    last if ( $x + $w0 > $xmax );
+    push(@x, $x);
+  }
+  return ( \@x, $w0 );
+}#sub dbfWallColumns
+
+#<!-- The x (DBU) of one phase's tap columns, restarted at every wall.  The
+#     foundry tool's own result on the test block does this: the wall's tap
+#     cell stands in for the phase-0 tap there (centred on it, rounded up to
+#     the site grid: $delta sites from the wall's left edge), and the
+#     pattern continues from it -- next N-well tap half a pitch after the
+#     wall, next P-well tap a pitch.  Keeping one global pitch across the
+#     walls left same-type taps a few sites further apart than the pitch,
+#     and the foundry checker found a one-site untapped sliver at each of 236
+#     such places.  Up to the first wall, the plain pattern from xo + offset.
+#     Sites: offset, pitch, shift (p x row-shift), delta; DBU: xo, xmax. -->
+sub dbfTapColumnXs {
+  my ($xo, $xmax, $sx, $offset, $pitch, $pshift, $walls, $delta) = @_;
+  #<!-- the phase-0 tap the wall stands for replaces a phase-0 column less
+  #     than half a pitch before it: kept, the two P-well taps 2 sites apart
+  #     on the test design left the N-well stripe between them a 0.57 um
+  #     piece no N-well tap fits in -->
+  my @wl = sort { $a <=> $b } @{$walls || []};
+  my @out = ();
+  my $keep = sub { my ($x, $j) = @_;
+    return 1 if ( $pshift != 0 || $j >= @wl );
+    return ( $wl[$j] + $delta * $sx - $x >= $pitch * $sx / 2 ) ? 1 : 0; };
+  my $end = @wl ? $wl[0] : $xmax;
+  for ( my $x = $xo + ( $offset + $pshift ) * $sx ; $x < $end ; $x += $pitch * $sx ) { push(@out, $x) if ( $keep->($x, 0) ); }
+  for ( my $j = 0 ; $j < @wl ; $j++ ) {
+    my $e = ( $j + 1 < @wl ) ? $wl[$j + 1] : $xmax;
+    my $b = $wl[$j] + ( $delta + $pshift ) * $sx;
+    my $k = POSIX::ceil( ( $wl[$j] - $b ) / ( $pitch * $sx ) );
+    for ( my $x = $b + $k * $pitch * $sx ; $x < $e ; $x += $pitch * $sx ) { push(@out, $x) if ( $keep->($x, $j + 1) ); }
+  }
+  return @out;
+}#sub dbfTapColumnXs
 
 ##############################################################################################
 ##################################### add endcap command ###################################
@@ -1239,7 +1316,7 @@ sub add_endcap {
   my $old = &dbfPhysRemove('^ENDCAP_');
   print "INFO-ALG-AD_EC : 006 : $old endcap(s) from an earlier add_endcap taken out first\n" if ( $old );
   @PHYS_KEEPOUTS = ();
-  my ($R, $fr, $xo, $keep, $fixed) = &dbfPhysSegments(1);
+  my ($R, $fr, $xo, $keep, $fixed, $obst) = &dbfPhysSegments(1);
   unless ( $R ) { print "ERR-ALG-AD_EC : 007 : no floorplan rows (set_floorplan or read_floorplan_def first)\n"; return; }
   #<!-- the enclosures, from now on placement blockages for every placer
   #     (dbfPlacementBlockageBoxes returns them) -->
@@ -1288,6 +1365,131 @@ sub add_endcap {
     &dbfPhysAdd($nm, $ref, $x, $y, $o);
     return 1;
   };
+  #<!-- Wall columns and boundary-row taps, for a family whose diffusion may
+  #     not run longer than a pitch along a row ("wall": a full-height column
+  #     of wall cells every pitch-um, the first first-um from the core's left
+  #     edge) and whose top and bottom boundary rows need well taps of their
+  #     own ("top-bottom-tap": a cell rows tall in the boundary row and the
+  #     row next to it, in the core tap pattern's columns).  Without them one
+  #     foundry's checker found 400 over-long diffusion runs and 8 untapped
+  #     boundary-row wells on a 240-row test block.  Both are placed before
+  #     the boundary rows are filled, and the fill goes around them.  %occ is
+  #     what is already put in each row, for cells placed among others. -->
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my $Bc = ( $cell eq "" && ref($PHYS_CELLS{boundary}) eq 'HASH' ) ? $PHYS_CELLS{boundary} : {};
+  my $bot = ( ref($Bc->{'region-rows'}) eq 'HASH' && $Bc->{'region-rows'}{bottom} ) ? $Bc->{'region-rows'}{bottom} : "N";
+  my %occ = ();
+  my $occupy = sub { my ($ref, $x, $q) = @_; my ($cw, $ch) = &dbfPhysSize($ref, $rowH); $ch = 1 if ( $ch < 1 );
+    push(@{$occ{$q + $_}}, [ $x, $x + $cw ]) foreach ( 0 .. $ch - 1 ); };
+  my $taken = sub { my ($q, $x0, $x1) = @_;
+    foreach my $iv ( @{$occ{$q} || []} ) { return 1 if ( $iv->[0] < $x1 && $x0 < $iv->[1] ); } return 0; };
+  #<!-- [x0, x1) inside one free segment of row q, $m clear of both its ends:
+  #     the room an end cell or a corner takes there later -->
+  my $inSeg = sub { my ($q, $x0, $x1, $m) = @_; $m ||= 0;
+    foreach my $g ( @{$fr->{GAP}[$q] || []} ) { return 1 if ( $g->[0] + $m <= $x0 && $x1 <= $g->[1] - $m ); } return 0; };
+  my $wEnd = 0; foreach my $v ( values %w ) { $wEnd = $v if ( $v > $wEnd ); }
+  my $xmaxR; foreach my $y ( @$Y ) { $xmaxR = $R->{X1}{$y} if ( ! defined $xmaxR || $R->{X1}{$y} > $xmaxR ); }
+  my (%WL, @wallC, @wallL);
+  my $wallD = 0;
+  if ( ref($Bc->{wall}) eq 'HASH' ) {
+    my $W = $Bc->{wall};
+    foreach my $role ( "core-tap-row", "core-other-rows", "core-fallback", "boundary-row" ) {
+      next unless ( defined $W->{$role} && $W->{$role} ne "" );
+      my $c = &dbfPhysCellName($W->{$role});
+      unless ( defined $c ) { print "ERR-ALG-AD_EC : 015 : wall $role cell $W->{$role} is not in any LEF read\n"; return; }
+      my ($cw, $ch) = &dbfPhysSize($c, $rowH); $ch = 1 if ( $ch < 1 );
+      $WL{$role} = [ $c, $cw, $ch ];
+    }
+    my $pitch = ( $W->{'pitch-um'} || 0 ) * $dbu;
+    unless ( $pitch > 0 && $WL{'core-tap-row'} ) { print "ERR-ALG-AD_EC : 016 : the wall recipe needs pitch-um and a core-tap-row cell\n"; return; }
+    $wallD = ( $W->{'to-convex-corner-um'} || 0 ) * $dbu;
+    my ($wl, $w0) = &dbfWallColumns($xo, $xmaxR, $sx, $rowH);
+    @wallL = @{$wl || []};
+    @wallC = map { $_ + $w0 / 2 } @wallL;   #<!-- the column's centre: every wall cell is centred on it -->
+  }
+  #<!-- a wall cell keeps to-convex-corner-um from every corner of a block's
+  #     keep-out, a blockage and the core -->
+  my @cornerPts = ();
+  if ( $wallD > 0 ) {
+    foreach my $b ( @{$obst || []} ) { push(@cornerPts, [ $b->[0], $b->[1] ], [ $b->[2], $b->[1] ], [ $b->[0], $b->[3] ], [ $b->[2], $b->[3] ]); }
+    my $yt = $Y->[-1] + $rowH;
+    push(@cornerPts, [ $xo, $Y->[0] ], [ $xmaxR, $Y->[0] ], [ $xo, $yt ], [ $xmaxR, $yt ]);
+  }
+  my $nearCorner = sub { my ($x0, $y0, $x1, $y1) = @_;
+    foreach my $p ( @cornerPts ) { return 1 if ( $p->[0] > $x0 - $wallD && $p->[0] < $x1 + $wallD && $p->[1] > $y0 - $wallD && $p->[1] < $y1 + $wallD ); }
+    return 0; };
+  #<!-- where a wall cell of width cw over rows q0 .. q0+ch-1 goes, near x:
+  #     x itself, else the nearest place along the row that is free, clear of
+  #     the row's ends ($inSeg, for rows other than $own) and to-convex-corner
+  #     away from every corner.  Leaving the cell out by a block's corner
+  #     instead would leave the full rows over and under the block with two
+  #     pitches of diffusion between walls; shifted, the run stays a pitch
+  #     plus the shift.  undef when nothing within the spacing, an end cell
+  #     and its own width fits. -->
+  my $wallFit = sub {
+    my ($x, $cw, $ch, $q0, $own, $lo, $hi) = @_;
+    #<!-- far enough to clear a corner, and the end cell beside it (on the
+    #     test design a 2.09 um corner cell kept every place within 1.57 um
+    #     taken, and the rows over the block went two pitches without a wall) -->
+    my $lim = ( $wallD > 0 && $sx > 0 ) ? POSIX::ceil( ( $wallD + $wEnd + $cw ) / $sx ) : 0;
+    for ( my $d = 0 ; $d <= $lim ; $d++ ) {
+      foreach my $xx ( $d == 0 ? ( $x ) : ( $x + $d * $sx, $x - $d * $sx ) ) {
+        next if ( defined $lo && ( $xx < $lo || $xx + $cw > $hi ) );
+        my $ok = 1;
+        for ( my $j = 0 ; $ok && $j < $ch ; $j++ ) {
+          my $q = $q0 + $j;
+          $ok = 0 if ( $taken->($q, $xx, $xx + $cw) || ( ( ! defined $own || $q != $own ) && ! $inSeg->($q, $xx, $xx + $cw, $wEnd) ) );
+        }
+        next unless ( $ok );
+        next if ( $nearCorner->($xx, $Y->[$q0], $xx + $cw, $Y->[$q0] + $ch * $rowH) );
+        return $xx;
+      }
+    }
+    return undef;
+  };
+  #<!-- a wall cell's place within the shift range of a row end: left out.
+  #     The row end breaks the diffusion there already, and a wall cell
+  #     shifted up against an end tap -- both tap the P-well -- left the
+  #     N-well stripe between them a one-site piece with no tap of its own,
+  #     beside the block on the test design.  [a, b): the row's own segment
+  #     when it is given (a boundary run), else each row's from the free rows -->
+  my $nearEnd = sub {
+    my ($x, $cw, $q0, $ch, $a, $b) = @_;
+    my $m = $wallD + $wEnd + $cw;
+    for ( my $j = 0 ; $j < $ch ; $j++ ) {
+      my ($s, $e) = ( $a, $b );
+      unless ( defined $s && $j == 0 ) {
+        ($s, $e) = ( undef, undef );
+        foreach my $g ( @{$fr->{GAP}[$q0 + $j] || []} ) { if ( $g->[0] <= $x && $x + $cw <= $g->[1] ) { ($s, $e) = @$g; last; } }
+        return 1 unless ( defined $s );
+      }
+      return 1 if ( $x - $s < $m || $e - ( $x + $cw ) < $m );
+    }
+    return 0;
+  };
+  my ($TBT, @tbtX);
+  if ( ref($Bc->{'top-bottom-tap'}) eq 'HASH' && defined $Bc->{'top-bottom-tap'}{cell} ) {
+    my $V = $Bc->{'top-bottom-tap'};
+    my $c = &dbfPhysCellName($V->{cell});
+    unless ( defined $c ) { print "ERR-ALG-AD_EC : 017 : top-bottom-tap cell $V->{cell} is not in any LEF read\n"; return; }
+    my ($cw, $ch) = &dbfPhysSize($c, $rowH); $ch = 1 if ( $ch < 1 );
+    $TBT = [ $c, $cw, $ch ];
+    my $T = ( ref($PHYS_CELLS{tap}) eq 'HASH' ) ? $PHYS_CELLS{tap} : {};
+    my $pS = $V->{'pitch-sites'} || $T->{'pitch-sites'} || 0;
+    my $oS = defined $V->{'offset-sites'} ? $V->{'offset-sites'} : ( $T->{'offset-sites'} || 0 );
+    unless ( $pS > 0 && $sx > 0 ) { print "ERR-ALG-AD_EC : 018 : top-bottom-tap needs pitch-sites (its own or the tap recipe's)\n"; return; }
+    #<!-- the columns of the core taps on a region's first rows, each cell
+    #     centred on that tap's column -->
+    #<!-- restarted at the walls as the core taps are (dbfTapColumnXs) -->
+    my $tw = $cw;
+    if ( ref($T->{cells}) eq 'HASH' && defined $T->{cells}{$bot} ) {
+      my $tc = &dbfPhysCellName($T->{cells}{$bot});
+      ($tw) = &dbfPhysSize($tc, $rowH) if ( defined $tc );
+    }
+    my $delta = ( @wallL && $sx > 0 ) ? POSIX::ceil( ( $WL{'core-tap-row'}[1] - $tw ) / 2 / $sx ) : 0;
+    foreach my $x ( &dbfTapColumnXs($xo, $xmaxR, $sx, $oS, $pS, 0, \@wallL, $delta) ) { push(@tbtX, $down->($x + $tw / 2 - $cw / 2)); }
+  }
+  my ($nWallB, $nWallC, $nWallSkip, $nTbt, $nTbtSkip, $nTbtEnd) = (0, 0, 0, 0, 0, 0);
   #<!-- Top and bottom boundary rows, and corners.  A row region's bottom row
   #     is the free part of a row with no free row under it, its top row the
   #     free part with none over it: along the die's edges, under and over
@@ -1320,6 +1522,7 @@ sub add_endcap {
           unless ( defined $c ) { print "ERR-ALG-AD_EC : 012 : $kind $pos corner cell $v->{cell} is not in any LEF read\n"; return; }
           my ($cw, $ch) = &dbfPhysSize($c, $rowH); $ch = 1 if ( $ch < 1 );
           $corner{"$kind $pos"} = [ $c, $v->{orient}, $cw, $ch ];
+          $wEnd = $cw if ( $cw > $wEnd );
         }
       }
     }
@@ -1340,14 +1543,29 @@ sub add_endcap {
       }
       return @out;
     };
+    #<!-- sorted on x0; here, because the run loop below has a lexical $a
+    #     and $b that a sort block inside it would compare instead -->
+    my $byX = sub { return sort { $a->[0] <=> $b->[0] } @_; };
     my $nb = sub { my ($r, $d) = @_; my $q = $r + $d;
       return [] if ( $q < 0 || $q >= $n || $Y->[$q] != $Y->[$r] + $d * $rowH ); return $free{$q}; };
     my $put = sub {
       my ($nm, $c, $x, $q, $or) = @_;
       return 0 if ( $q < 0 || $q >= $n );
       $add->($nm, $c, $x, $Y->[$q], ( defined $or && $or ne "" ) ? $or : $R->{O}{$Y->[$q]}) or return 0;
+      $occupy->($c, $x, $q);
       $byCell{$c}++; $added++;
       return 1;
+    };
+    my $fillRun = sub {   #<!-- [fa, fb) of row r: widest cells first, the rest at its right end -->
+      my ($r, $fa, $fb) = @_;
+      my $x = $fa;
+      foreach my $f ( @fill ) {
+        while ( $x + $f->[1] <= $fb ) {
+          $put->("ENDCAP_ROW_${r}_$x", $f->[0], $x, $r, undef);
+          $x += $f->[1]; $nRowCells++;
+          last if ( $f->[1] != $fill[0][1] && $x + $f->[1] > $fb );
+        }
+      }
     };
     for ( my $r = 0 ; $r < $n ; $r++ ) {
       foreach my $side ( "bottom", "top" ) {
@@ -1384,14 +1602,82 @@ sub add_endcap {
               else { if ( $end eq "left" ) { $covR{$q}{$run->[0]} = 1; } else { $covL{$q}{$run->[1]} = 1; } }
             }
           }
-          #<!-- the row itself, widest cells first, the rest at its right end -->
-          my $x = $fa;
-          foreach my $f ( @fill ) {
-            while ( $x + $f->[1] <= $fb ) {
-              $put->("ENDCAP_ROW_${r}_$x", $f->[0], $x, $r, undef);
-              $x += $f->[1]; $nRowCells++;
-              last if ( $f->[1] != $fill[0][1] && $x + $f->[1] > $fb );
+          #<!-- the run's wall and tap cells first: rows tall, in the boundary
+          #     row and the one(s) inside it (up from a bottom row, down from a
+          #     top row), in the boundary row's orientation; a tap that would
+          #     overlap a wall is left out -- the wall cell taps the well too -->
+          if ( @wallC || $TBT ) {
+            my @cand = ();
+            if ( $WL{'boundary-row'} ) { my $wc = $WL{'boundary-row'}; push(@cand, [ $wc->[0], $down->($_ - $wc->[1] / 2), $wc->[1], $wc->[2], 1 ]) foreach ( @wallC ); }
+            if ( $TBT ) { push(@cand, [ $TBT->[0], $_, $TBT->[1], $TBT->[2], 0 ]) foreach ( @tbtX ); }
+            my @got = ();
+            foreach my $cd ( @cand ) {
+              my ($c, $x, $cw, $ch, $isWall) = @$cd;
+              next unless ( $x >= $fa && $x + $cw <= $fb );
+              my $q0 = ( $side eq "bottom" ) ? $r : $r - ( $ch - 1 );
+              next if ( $isWall && ( $q0 < 0 || $nearEnd->($x, $cw, ( $side eq "bottom" ? $r : $q0 ), $ch, ( $side eq "bottom" ? ( $fa, $fb ) : ( undef, undef ) )) ) );
+              next if ( $isWall && $side ne "bottom" && ( $x - $fa < $wallD + $wEnd + $cw || $fb - $x - $cw < $wallD + $wEnd + $cw ) );
+              my $ok = ( $q0 >= 0 && $tall->($q0, $ch) ) ? 1 : 0;
+              if ( $ok && $isWall ) {
+                my $xx = $wallFit->($x, $cw, $ch, $q0, $r, $fa, $fb);
+                if ( defined $xx ) { $x = $xx; } else { $ok = 0; }
+              }
+              for ( my $j = 0 ; $ok && ! $isWall && $j < $ch ; $j++ ) {
+                my $q = $q0 + $j;
+                $ok = 0 if ( $taken->($q, $x, $x + $cw) || ( $q != $r && ! $inSeg->($q, $x, $x + $cw, $wEnd) ) );
+              }
+              unless ( $ok ) { if ( $isWall ) { $nWallSkip++; } else { $nTbtSkip++; } next; }
+              $put->(( $isWall ? "ENDCAP_WALL_" : "ENDCAP_TBTAP_" ) . "${q0}_$x", $c, $x, $q0, $R->{O}{$Y->[$r]}) or next;
+              if ( $isWall ) { $nWallB++; } else { $nTbt++; }
+              push(@got, [ $x, $x + $cw ]);
             }
+            #<!-- the run's ends: a tap within distance-um of each, unless the
+            #     corner there taps the same well ("tap" on the corner).  The
+            #     column taps alone left the end of the run under a block, at
+            #     an N-well inner corner, 0.46 um short of a P-well tap, and
+            #     the hole fill cannot reach a boundary row: it is full. -->
+            my $D = ( ref($PHYS_CELLS{tap}) eq 'HASH' ) ? ( $PHYS_CELLS{tap}{'distance-um'} || 0 ) * $dbu : 0;
+            if ( $TBT && $D > 0 ) {
+              my ($c, $cw, $ch) = @$TBT;
+              my $q0 = ( $side eq "bottom" ) ? $r : $r - ( $ch - 1 );
+              my $t = ( $q0 >= 0 && $R->{O}{$Y->[$q0]} eq "N" ) ? "P" : "N";
+              foreach my $end ( "left", "right" ) {
+                my $convex = ( $end eq "left" ) ? $convexL : $convexR;
+                my $C = ( ref($Cn) eq 'HASH' && ref($Cn->{$convex ? "outer" : "inner"}) eq 'HASH' ) ? $Cn->{$convex ? "outer" : "inner"}{"$side-$end"} : undef;
+                next if ( $corner{( $convex ? "outer" : "inner" ) . " $side-$end"} && ref($C) eq 'HASH' && defined $C->{tap} && $C->{tap} eq $t );
+                next if ( grep { $end eq "left" ? $_->[0] - $fa <= $D : $fb - $_->[1] <= $D } @got );
+                next unless ( $q0 >= 0 && $tall->($q0, $ch) );
+                for ( my $d = 0 ; $d * $sx <= $D ; $d++ ) {
+                  my $x = ( $end eq "left" ) ? $fa + $d * $sx : $fb - $cw - $d * $sx;
+                  last if ( $x < $fa || $x + $cw > $fb );
+                  my $ok = 1;
+                  for ( my $j = 0 ; $ok && $j < $ch ; $j++ ) {
+                    my $q = $q0 + $j;
+                    $ok = 0 if ( $taken->($q, $x, $x + $cw) || ( $q != $r && ! $inSeg->($q, $x, $x + $cw, $wEnd) ) );
+                  }
+                  next unless ( $ok );
+                  if ( $put->("ENDCAP_TBTAP_${q0}_$x", $c, $x, $q0, $R->{O}{$Y->[$r]}) ) { $nTbt++; $nTbtEnd++; push(@got, [ $x, $x + $cw ]); }
+                  last;
+                }
+              }
+            }
+          }
+          #<!-- the row itself, widest cells first, the rest at its right end;
+          #     around what is already in it when there are walls or taps, on
+          #     the widest cell's grid from the run's start: each gap beside a
+          #     tap or wall cell filled with narrower cells up to the next grid
+          #     point, as the foundry tool's own result on the test block does -->
+          if ( @wallC || $TBT ) {
+            my $gw = $fill[0][1];
+            foreach my $pt ( $minus->([ [ $fa, $fb ] ], [ $byX->(@{$occ{$r} || []}) ]) ) {
+              my ($s, $e) = @$pt;
+              my $g = ( $gw > 0 ) ? $fa + POSIX::ceil( ( $s - $fa ) / $gw ) * $gw : $s;
+              $g = $e if ( $g > $e );
+              $fillRun->($r, $s, $g) if ( $g > $s );
+              $fillRun->($r, $g, $e) if ( $e > $g );
+            }
+          } else {
+            $fillRun->($r, $fa, $fb);
           }
           #<!-- a row's own ends are the corners' now -->
           $covL{$r}{$run->[0]} = 1 if ( $convexL );
@@ -1400,6 +1686,62 @@ sub add_endcap {
       }
     }
     print "INFO-ALG-AD_EC : 013 : $nRowCells top/bottom boundary row cell(s) and $nCorner corner(s) FIXED\n";
+  }
+  #<!-- The wall columns' core rows.  Down each column, every run of rows
+  #     whose segments hold it is one row region there; its rows are counted
+  #     in groups of "group-rows" (else end-pattern-rows, else 4) from the
+  #     region's first row of the bottom orientation -- a region above a block
+  #     restarts the count, as the tap pattern does.  The pair starting on
+  #     group row 0 (the tap pattern's own pair) takes core-tap-row, the pair
+  #     above it core-other-rows; core-fallback where the one due does not
+  #     fit.  The boundary rows already hold theirs.  A pair left without a
+  #     wall cell inside a region is reported. -->
+  if ( @wallC ) {
+    my $grpW = $Bc->{wall}{'group-rows'} || $Bc->{'end-pattern-rows'} || 4;
+    my $tapH = $WL{'core-tap-row'}[2];
+    my $w0 = $WL{'core-tap-row'}[1];
+    foreach my $cx ( @wallC ) {
+      #<!-- the column is its core-tap-row cell's span; the widest cell's
+      #     reached 0.1 um into a block's keep-out beside a column on the test
+      #     design and split a region the rows beside the block continue -->
+      my ($sL, $sR) = ( $down->($cx - $w0 / 2), $up->($cx + $w0 / 2) );
+      my $r = 0;
+      while ( $r < $n ) {
+        unless ( $inSeg->($r, $sL, $sR) ) { $r++; next; }
+        my $ra = $r;
+        while ( $r + 1 < $n && $Y->[$r + 1] == $Y->[$r] + $rowH && $inSeg->($r + 1, $sL, $sR) ) { $r++; }
+        my $rb = $r; $r++;
+        my $anc = ( $R->{O}{$Y->[$ra]} eq $bot ) ? $ra : $ra + 1;
+        my $q = $ra;
+        while ( $q <= $rb ) {
+          my $p = ( ( $q - $anc ) % $grpW + $grpW ) % $grpW;
+          my @try = ( $p == 0 ) ? ( "core-tap-row", "core-fallback" ) : ( $p == $tapH ? ( "core-other-rows", "core-fallback" ) : () );
+          my ($done, $atEnd) = (0, 0);
+          foreach my $role ( @try ) {
+            next unless ( $WL{$role} );
+            my ($c, $cw, $ch) = @{$WL{$role}};
+            next if ( $q + $ch - 1 > $rb );
+            my $x = $down->($cx - $cw / 2);
+            if ( $nearEnd->($x, $cw, $q, $ch) ) { $atEnd = 1; next; }
+            $x = $wallFit->($x, $cw, $ch, $q, undef);
+            next unless ( defined $x );
+            next unless ( $add->("ENDCAP_WALL_${q}_$x", $c, $x, $Y->[$q], $R->{O}{$Y->[$q]}) );
+            $occupy->($c, $x, $q); $byCell{$c}++; $added++; $nWallC++;
+            $q += $ch; $done = 1;
+            last;
+          }
+          next if ( $done );
+          $nWallSkip++ if ( @try && ! $atEnd && $q > $ra + 1 && $q < $rb - 1 );
+          $q++;
+        }
+      }
+    }
+    print "INFO-ALG-AD_EC : 019 : " . scalar(@wallC) . " wall column(s): $nWallC core and $nWallB boundary-row wall cell(s) FIXED\n";
+    print "WARN-ALG-AD_EC : 020 : $nWallSkip wall place(s) left empty: blocked, or no place within " . ( $wallD / $dbu ) . " um, an end cell and its own width clear of a corner\n" if ( $nWallSkip );
+  }
+  if ( $TBT ) {
+    print "INFO-ALG-AD_EC : 021 : $nTbt boundary-row tap(s) FIXED" . ( $nTbtEnd ? ", $nTbtEnd of them at a run's end no tap reached" : "" ) .
+          ( $nTbtSkip ? ", $nTbtSkip column(s) with no room for one (a wall there, or too near a row end)" : "" ) . "\n";
   }
   for ( my $r = 0 ; $r < $n ; $r++ ) {
     my $y = $Y->[$r]; my $o = $R->{O}{$y};
@@ -1457,7 +1799,17 @@ sub add_endcap {
 #     the first N row), from "offset-sites" past the die's left edge.  Where a
 #     tap's place is not free (an endcap, a block, a blockage) it goes to the
 #     nearest free place within half a pitch, or is reported missing.  Run add_endcap first: its cells are then in the way
-#     and the taps step around them. -->
+#     and the taps step around them.
+#
+#     "rows-in-phase" (e.g. [0, 1]) with "phase-rows" (e.g. 4): taps only on
+#     the rows at those phases, counted from each row region's own first row
+#     (a region above or beside a block restarts the count), the row at phase
+#     p shifted p x row-shift-sites.  For a family whose two-row taps bridge
+#     the two well stripes of their type above and below -- wells are stripes
+#     centred on the rails, each shared by two rows -- a tap on every row of
+#     an orientation taps every stripe twice: 1,547 taps on a test block
+#     where the foundry tool put 636.  The holes are then found per well
+#     stripe, not per row; see below. -->
 sub add_wellties {
   use Benchmark;
   my $t0 = new Benchmark;
@@ -1511,9 +1863,113 @@ sub add_wellties {
     $orient = $T->{orient};
     unless ( $pitch > 0 ) { print "ERR-ALG-AD_WT : 008 : the tap recipe has no pitch-sites\n"; return; }
   }
+  my @inPhase = ( $cell eq "" && ref($PHYS_CELLS{tap}) eq 'HASH' && ref($PHYS_CELLS{tap}{'rows-in-phase'}) eq 'ARRAY' ) ?
+                @{$PHYS_CELLS{tap}{'rows-in-phase'}} : ();
+  my $phaseMode = scalar(@inPhase) ? 1 : 0;
   my $Y = $R->{Y}; my $n = scalar(@$Y);
   my $xmax; foreach my $y ( @$Y ) { $xmax = $R->{X1}{$y} if ( ! defined $xmax || $R->{X1}{$y} > $xmax ); }
   my $rN0 = 0; for ( my $r = 0 ; $r < $n ; $r++ ) { if ( $R->{O}{$Y->[$r]} eq "N" ) { $rN0 = $r; last; } }
+  my $rhI = int($rowH + 0.5);
+  #<!-- Phase mode: each row region's first row, per row and x.  A row's
+  #     stretch continues the region of the row under it where that row is
+  #     free there, else starts one; the regions are the floorplan's
+  #     (dbfPhysSegments ignoring the boundary cells), and a region whose
+  #     first row is not of the bottom orientation counts from the next. -->
+  my (@anc, $anchorAt, %type, %orientOf, @tapRow, $tapOf);
+  my ($nOnWall, $wallL, $delta) = (0, [], 0);
+  if ( $phaseMode ) {
+    my ($R0, $fr0) = &dbfPhysSegments(0, 1);
+    $R->{_reg} = $fr0->{GAP};
+    my $B = $PHYS_CELLS{boundary};
+    my $bot = ( ref($B) eq 'HASH' && ref($B->{'region-rows'}) eq 'HASH' && $B->{'region-rows'}{bottom} ) ? $B->{'region-rows'}{bottom} : $R->{O}{$Y->[$rN0]};
+    #<!-- the wall columns, where the pattern restarts (dbfTapColumnXs) -->
+    my ($wl, $ww) = &dbfWallColumns($xo, $xmax, $sx, $rowH);
+    if ( $wl && @$wl && defined $c{$bot} && $sx > 0 ) {
+      $wallL = $wl;
+      my ($tw) = &dbfPhysSize($c{$bot}, $rowH);
+      $delta = POSIX::ceil( ( $ww - $tw ) / 2 / $sx );
+    }
+    for ( my $r = 0 ; $r < $n ; $r++ ) {
+      my $prev = ( $r > 0 && $Y->[$r] == $Y->[$r - 1] + $rhI ) ? $anc[$r - 1] : [];
+      my $first = ( $R->{O}{$Y->[$r]} eq $bot ) ? $r : $r + 1;
+      my @out = ();
+      foreach my $g ( @{$fr0->{GAP}[$r]} ) {
+        my ($x, $e) = @$g;
+        foreach my $p ( @$prev ) {
+          next if ( $p->[1] <= $x );
+          last if ( $p->[0] >= $e );
+          push(@out, [ $x, $p->[0], $first ]) if ( $p->[0] > $x );
+          my $hi = ( $p->[1] < $e ) ? $p->[1] : $e;
+          push(@out, [ ( $p->[0] > $x ? $p->[0] : $x ), $hi, $p->[2] ]);
+          $x = $hi;
+        }
+        push(@out, [ $x, $e, $first ]) if ( $x < $e );
+      }
+      $anc[$r] = \@out;
+    }
+    $anchorAt = sub { my ($r, $x) = @_;
+      foreach my $iv ( @{$anc[$r]} ) { return $iv->[2] if ( $iv->[0] <= $x && $x < $iv->[1] ); }
+      return $rN0; };
+    #<!-- the well type each tapping cell taps: the core taps (the one
+    #     starting on N rows a P-well tap, as below), the end taps by their
+    #     starts-on, a corner by its "tap" key; the boundary-row taps and the
+    #     wall's tap cells -- placed from the rows where the tap pattern
+    #     starts -- by the orientation of the row they start on, or "tap" -->
+    %orientOf = ( P => "N", N => "FS" );
+    %type = ( $c{N} => "P", $c{FS} => "N" ) if ( defined $c{N} && defined $c{FS} );
+    my %byRow = ();
+    if ( ref($B) eq 'HASH' ) {
+      foreach my $role ( "left-tap", "right-tap" ) {
+        my $v = $B->{$role};
+        next unless ( ref($v) eq 'HASH' && defined $v->{'starts-on'} );
+        my $x = &dbfPhysCellName($v->{cell});
+        $type{$x} = ( $v->{'starts-on'} eq "N" ) ? "P" : "N" if ( defined $x );
+      }
+      if ( ref($B->{corners}) eq 'HASH' ) {
+        foreach my $kind ( values %{$B->{corners}} ) {
+          next unless ( ref($kind) eq 'HASH' );
+          foreach my $v ( values %$kind ) {
+            next unless ( ref($v) eq 'HASH' && defined $v->{tap} && defined $v->{cell} );
+            my $x = &dbfPhysCellName($v->{cell});
+            $type{$x} = $v->{tap} if ( defined $x );
+          }
+        }
+      }
+      my @rt = ();
+      push(@rt, $B->{'top-bottom-tap'}) if ( ref($B->{'top-bottom-tap'}) eq 'HASH' );
+      if ( ref($B->{wall}) eq 'HASH' ) { push(@rt, { cell => $B->{wall}{'core-tap-row'} }, { cell => $B->{wall}{'boundary-row'} }); }
+      foreach my $v ( @rt ) {
+        my $x = &dbfPhysCellName($v->{cell});
+        next unless ( defined $x );
+        if ( defined $v->{tap} ) { $type{$x} = $v->{tap}; } else { $byRow{$x} = 1; }
+      }
+    }
+    my %rIdx; for ( my $r = 0 ; $r < $n ; $r++ ) { $rIdx{$Y->[$r]} = $r; }
+    #<!-- a placed tapping cell: [x0, x1, y0, y1, type], or () -->
+    $tapOf = sub {
+      my ($inst) = @_;
+      return () unless ( exists $CADB{$inst} );
+      my $ref = $CADB{$inst}->dbCadbGetCellref;
+      return () unless ( defined $ref && exists $PLDB{$ref} );
+      my @l = $CADB{$inst}->dbCadbGetLoc;
+      my $t = $type{$ref};
+      $t = ( $R->{O}{$l[1]} eq $orientOf{P} ? "P" : "N" ) if ( ! defined $t && $byRow{$ref} && exists $rIdx{$l[1]} );
+      return () unless ( defined $t );
+      my @s = $PLDB{$ref}->dbMdbGetSize;
+      my $o = $CADB{$inst}->dbCadbGetOrient;
+      my ($w, $h) = ( int($s[0] * $dbu + 0.5), int($s[1] * $dbu + 0.5) );
+      ($w, $h) = ($h, $w) if ( defined $o && $o =~ m/^F?[EW]$/ );
+      return ( $l[0], $l[0] + $w, $l[1], $l[1] + $h, $t );
+    };
+    #<!-- the boundary cells' taps, per row they cover: a pattern tap whose
+    #     place one of the same well type already holds is not needed -->
+    @tapRow = map { [] } 0 .. $n - 1;
+    foreach my $inst ( keys %FP_PHYSICAL_ONLY ) {
+      my @t = $tapOf->($inst);
+      next unless ( @t );
+      for ( my $r = &FreeRows::rowAt($fr, $t[2]) ; $r < $n && $Y->[$r] < $t[3] ; $r++ ) { push(@{$tapRow[$r]}, [ @t ]) if ( $Y->[$r] >= $t[2] ); }
+    }
+  }
   #<!-- how far a blocked tap may move along its row: the recipe's
   #     "move-sites", else the widest tap cell -- out of the way of whatever
   #     took its place, no further.  Letting it move half a pitch (or half a
@@ -1545,8 +2001,23 @@ sub add_wellties {
     my $consec = 1;
     for ( my $j = 1 ; $j < $k ; $j++ ) { $consec = 0 unless ( $Y->[$r + $j] == $y + $j * $rowH ); }
     next unless ( $consec );
-    my $p = ( ( $r - $rN0 ) % $phase + $phase ) % $phase;
-    for ( my $xs = $xo + ( $offset + $p * $shift ) * $sx ; $xs + $w <= $xmax ; $xs += $pitch * $sx ) {
+    my @ps = $phaseMode ? @inPhase : ( ( ( $r - $rN0 ) % $phase + $phase ) % $phase );
+    foreach my $p ( @ps ) {
+    my @xsl = ();
+    if ( $phaseMode ) { @xsl = grep { $_ + $w <= $xmax } &dbfTapColumnXs($xo, $xmax, $sx, $offset, $pitch, $p * $shift, $wallL, $delta); }
+    else { for ( my $xs = $xo + ( $offset + $p * $shift ) * $sx ; $xs + $w <= $xmax ; $xs += $pitch * $sx ) { push(@xsl, $xs); } }
+    foreach my $xs ( @xsl ) {
+      if ( $phaseMode ) {
+        my $a = $anchorAt->($r, $xs + $w / 2);
+        next unless ( ( ( $r - $a ) % $phase + $phase ) % $phase == $p );
+        unless ( $free->($r, $xs, $w, $k) ) {
+          my ($lo, $hi, $t, $on) = ( $xs - $lim * $sx, $xs + $w + $lim * $sx, $type{$ref}, 0 );
+          for ( my $j = 0 ; ! $on && $j < $k ; $j++ ) {
+            foreach my $tp ( @{$tapRow[$r + $j]} ) { if ( $tp->[4] eq $t && $tp->[0] < $hi && $lo < $tp->[1] ) { $on = 1; last; } }
+          }
+          if ( $on ) { $nOnWall++; next; }
+        }
+      }
       my $at;
       for ( my $d = 0 ; $d <= $lim && ! defined $at ; $d++ ) {
         foreach my $x ( $d == 0 ? ( $xs ) : ( $xs + $d * $sx, $xs - $d * $sx ) ) {
@@ -1566,6 +2037,7 @@ sub add_wellties {
       $fr->take($r, $at, $w, $k);
       $byCell{$ref}++; $added++;
     }
+    }
   }
   #<!-- The rule, not the pattern, is what has to hold: every site within
   #     "distance-um" across and "range-y-um" up or down of a tap of each well
@@ -1581,7 +2053,7 @@ sub add_wellties {
   my $T = $PHYS_CELLS{tap};
   my $Rx = ( $cell eq "" && ref($T) eq 'HASH' ) ? ( $T->{'distance-um'} || 0 ) * $dbu : 0;
   my $Ry = ( $cell eq "" && ref($T) eq 'HASH' ) ? ( $T->{'range-y-um'} || 0 ) * $dbu : 0;
-  if ( $Rx > 0 && defined $c{N} && defined $c{FS} ) {
+  if ( ! $phaseMode && $Rx > 0 && defined $c{N} && defined $c{FS} ) {
     my %type = ( $c{N} => "P", $c{FS} => "N" );
     my %orientOf = ( P => "N", N => "FS" );
     my $B = $PHYS_CELLS{boundary};
@@ -1677,6 +2149,142 @@ sub add_wellties {
       }
     }
   }
+  #<!-- Phase mode: the holes per well STRIPE, not per row.  A stripe lies
+  #     on a rail, half in the row under it and half in the row over it, and
+  #     its type follows from the rows (the rail under an N row is a P-well
+  #     one, as the P-well tap starting on that row says).  A tap reaches the
+  #     stripes of its type on the rails its box touches, give or take
+  #     range-y-um; a tap's body across a stripe of the other type cuts that
+  #     stripe in two, and each piece then needs a tap of its own -- "no tap
+  #     before the row end" otherwise.  The baseline hole fill, per row, put
+  #     a P-well tap 0.5 um inside the row ends at the die's bottom corners
+  #     and left the 0.43 um N-well piece between it and the end untapped (4
+  #     of a foundry checker's violations on the test block).  So per stripe
+  #     piece: the sites no tap of its type in the same piece reaches within
+  #     distance-um, and for each such hole a tap of that type, in the piece,
+  #     where cutting the other stripe(s) it crosses leaves no piece without a
+  #     tap.  The extents are the row regions, boundary cells included. -->
+  if ( $phaseMode && $Rx > 0 && defined $c{N} && defined $c{FS} ) {
+    my %rowOf; for ( my $r = 0 ; $r < $n ; $r++ ) { $rowOf{$Y->[$r]} = $r; }
+    my %rl = (); foreach my $y ( @$Y ) { $rl{$y} = 1; $rl{$y + $rhI} = 1; }
+    my @rails = sort { $a <=> $b } keys %rl;
+    my %rType = ();
+    foreach my $y ( @rails ) {
+      $rType{$y} = exists $rowOf{$y} ? ( $R->{O}{$y} eq $orientOf{P} ? "P" : "N" ) : ( $R->{O}{$y - $rhI} eq $orientOf{P} ? "N" : "P" );
+    }
+    my $merge = sub { my @iv = sort { $a->[0] <=> $b->[0] } @_; my @m = ();
+      foreach my $v ( @iv ) { if ( @m && $v->[0] <= $m[-1][1] ) { $m[-1][1] = $v->[1] if ( $v->[1] > $m[-1][1] ); } else { push(@m, [ @$v ]); } }
+      return @m; };
+    my $minusIv = sub { my ($A, $Bl) = @_; my @out = ();
+      foreach my $iv ( @$A ) {
+        my $x = $iv->[0];
+        foreach my $c ( @$Bl ) {
+          next if ( $c->[1] <= $x );
+          last if ( $c->[0] >= $iv->[1] );
+          push(@out, [ $x, $c->[0] ]) if ( $c->[0] > $x );
+          $x = $c->[1] if ( $c->[1] > $x );
+        }
+        push(@out, [ $x, $iv->[1] ]) if ( $x < $iv->[1] );
+      }
+      return @out; };
+    my %ext = ();
+    foreach my $y ( @rails ) {
+      my @g = ();
+      push(@g, map { [ @$_ ] } @{$R->{_reg}[$rowOf{$y}]}) if ( exists $rowOf{$y} );
+      push(@g, map { [ @$_ ] } @{$R->{_reg}[$rowOf{$y - $rhI}]}) if ( exists $rowOf{$y - $rhI} );
+      $ext{$y} = [ $merge->(@g) ];
+    }
+    my $railsIn = sub {   #<!-- the rails in [lo, hi], by bisection -->
+      my ($lo, $hi) = @_;
+      my ($a, $b) = (0, scalar(@rails));
+      while ( $a < $b ) { my $m = int( ( $a + $b ) / 2 ); if ( $rails[$m] < $lo ) { $a = $m + 1; } else { $b = $m; } }
+      my @out = ();
+      for ( my $i = $a ; $i < @rails && $rails[$i] <= $hi ; $i++ ) { push(@out, $rails[$i]); }
+      return @out; };
+    my (%cover, %cut) = ();
+    my $index = sub {   #<!-- a tap [x0, x1, y0, y1, t] into the stripes it reaches or cuts -->
+      my ($x0, $x1, $y0, $y1, $t) = @_;
+      foreach my $y ( $railsIn->($y0 - $Ry, $y1 + $Ry) ) {
+        if ( $rType{$y} eq $t ) { push(@{$cover{$y}}, [ $x0, $x1 ]); }
+        elsif ( $y > $y0 && $y < $y1 ) { push(@{$cut{$y}}, [ $x0, $x1 ]); }
+      }
+    };
+    foreach my $inst ( keys %FP_PHYSICAL_ONLY ) { my @t = $tapOf->($inst); $index->(@t) if ( @t ); }
+    my $pieces = sub { my ($y) = @_; return $minusIv->($ext{$y}, [ sort { $a->[0] <=> $b->[0] } @{$cut{$y} || []} ]); };
+    my $tapIn = sub { my ($y, $a, $b) = @_;   #<!-- a tap of the stripe's type with its body in [a, b) -->
+      foreach my $v ( @{$cover{$y} || []} ) { return 1 if ( $v->[0] >= $a && $v->[1] <= $b ); } return 0; };
+    #<!-- the stripe's holes: [piece, [h0, h1]] -->
+    my $holesOf = sub {
+      my ($y) = @_;
+      my @out = ();
+      foreach my $pc ( $pieces->($y) ) {
+        my @iv = map { [ ( $_->[0] - $Rx > $pc->[0] ? $_->[0] - $Rx : $pc->[0] ), ( $_->[1] + $Rx < $pc->[1] ? $_->[1] + $Rx : $pc->[1] ) ] }
+                 grep { $_->[0] < $pc->[1] && $_->[1] > $pc->[0] } @{$cover{$y} || []};
+        push(@out, [ $pc, $_ ]) foreach ( $minusIv->([ $pc ], [ $merge->(@iv) ]) );
+      }
+      return @out;
+    };
+    my %dead = ();
+    for ( my $pass = 0 ; $pass < 4 ; $pass++ ) {
+      my $addedNow = 0;
+      foreach my $y ( @rails ) {
+        my $t = $rType{$y};
+        my $ref = $c{$orientOf{$t}};
+        my ($w, $k) = &dbfPhysSize($ref, $rowH); $k = 1 if ( $k < 1 );
+        my $guard = 0;
+        while ( $guard++ < 1000 ) {
+          my ($h) = grep { ! $dead{"$y $_->[1][0]"} } $holesOf->($y);
+          last unless ( $h );
+          my ($pc, $hv) = @$h;
+          #<!-- aim to cover the hole from its left end, all of it if it is short -->
+          my $tc = ( $hv->[1] - $hv->[0] <= 2 * $Rx ) ? ( $hv->[0] + $hv->[1] ) / 2 : $hv->[0] + $Rx;
+          my ($best, $bd);
+          my $ry = exists $rowOf{$y} ? $rowOf{$y} : $rowOf{$y - $rhI} + 1;
+          for ( my $q = ( $ry - $k - 1 < 0 ? 0 : $ry - $k - 1 ) ; $q <= $ry + 1 && $q + $k - 1 < $n ; $q++ ) {
+            next unless ( $R->{O}{$Y->[$q]} eq $orientOf{$t} );
+            my ($y0, $y1) = ( $Y->[$q], $Y->[$q] + $k * $rhI );
+            next unless ( $y >= $y0 - $Ry && $y <= $y1 + $Ry );
+            my $ok = 1; for ( my $j = 1 ; $j < $k ; $j++ ) { $ok = 0 unless ( $Y->[$q + $j] == $y0 + $j * $rhI ); }
+            next unless ( $ok );
+            my @across = grep { $_ > $y0 && $_ < $y1 && $rType{$_} ne $t } $railsIn->($y0, $y1);
+            my $x0 = $xo + POSIX::floor( ( $tc - $w / 2 - $xo ) / $sx ) * $sx;
+            for ( my $d = 0 ; $d * $sx <= $Rx ; $d++ ) {
+              foreach my $x ( $d == 0 ? ( $x0 ) : ( $x0 + $d * $sx, $x0 - $d * $sx ) ) {
+                next unless ( $x >= $pc->[0] && $x + $w <= $pc->[1] );
+                next unless ( $x - $Rx < $hv->[1] && $x + $w + $Rx > $hv->[0] );
+                next unless ( $free->($q, $x, $w, $k) );
+                #<!-- the stripes it crosses: each side of it still tapped -->
+                my $split = 1;
+                foreach my $ya ( @across ) {
+                  my ($p) = grep { $_->[0] <= $x && $x + $w <= $_->[1] } $pieces->($ya);
+                  next unless ( $p );
+                  $split = 0 if ( ( $x > $p->[0] && ! $tapIn->($ya, $p->[0], $x) ) || ( $x + $w < $p->[1] && ! $tapIn->($ya, $x + $w, $p->[1]) ) );
+                  last unless ( $split );
+                }
+                next unless ( $split );
+                my $dist = abs( $x + $w / 2 - $tc ) + abs( $q - $ry ) * $sx;
+                ($best, $bd) = ( [ $q, $x ], $dist ) if ( ! defined $bd || $dist < $bd );
+              }
+              last if ( defined $bd );
+            }
+          }
+          unless ( defined $best ) { $dead{"$y $hv->[0]"} = 1; next; }
+          my ($q, $x) = @$best;
+          my $nm = "WELLTAP_${q}_$x";
+          &dbfPhysAdd($nm, $ref, $x, $Y->[$q], ( defined $orient && $orient ne "" ) ? $orient : $R->{O}{$Y->[$q]});
+          $fr->take($q, $x, $w, $k);
+          $index->($tapOf->($nm));
+          $byCell{$ref}++; $added++; $extra++; $addedNow++;
+        }
+      }
+      last unless ( $addedNow );
+    }
+    #<!-- what is left: holes, and pieces with no tap of their own -->
+    foreach my $y ( @rails ) {
+      foreach my $h ( $holesOf->($y) ) { $holes++; }
+    }
+  }
+  print "INFO-ALG-AD_WT : 014 : $nOnWall tap place(s) already held by a boundary or wall cell that taps the same well\n" if ( $nOnWall );
   print "INFO-ALG-AD_WT : 009 : $added well tap(s) FIXED in $n row(s), every $pitch site(s)" .
         ( $shift ? ", each row shifted $shift site(s), repeating every $phase row(s)" : "" ) . ": " .
         join(", ", map { "$byCell{$_} $_" } sort keys %byCell) . "\n";

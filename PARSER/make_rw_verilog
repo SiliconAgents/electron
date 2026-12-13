@@ -1240,7 +1240,15 @@ if ($INPUT_VERILOG_FILE =~ /\.gz$/i) {
 #print "progBarMax = $progBarMax\n";
 #my $progress = Term::ProgressBar->new($progBarMax);
 
-while(<READ_INPUT_VERILOG>) {
+#<!-- One declaration per statement is what the port and wire parsing below
+#     assumes ("input and output lines will have only one pin / bus entry"),
+#     and a statement is read up to a line ending in ";".  So a line holding
+#     several -- "input a; output z; inout t1, t2;" -- reached it as one, and
+#     the stub of a 2-macro test block came out with ports named "inout",
+#     "t2;", "output" and "z;".  Such a line is split at its semicolons and the
+#     pieces are read one by one from @pendVerilog. -->
+my @pendVerilog = ();
+while ( defined( $_ = ( @pendVerilog ? shift(@pendVerilog) : <READ_INPUT_VERILOG> ) ) ) {
 
 #---------------- printing the line number ----------------#
 $count = $count + 1;
@@ -1300,6 +1308,11 @@ if(($start_reading == 1)&&($end_reading == 0)){
   }
 }
 
+if ( $line eq "" && $_ !~ /\\/ && $_ =~ /^\s*(?:input|output|inout|wire|reg)\b/ && $_ =~ /;\s*\S/ ) {
+  my @st = split(/(?<=;)/, $_);
+  $_ = shift(@st);
+  unshift(@pendVerilog, grep { /\S/ } @st);
+}
 if($_ =~ /\`define/){next; }
 if($_ =~ /\`include/){next; }
 if($_ =~ (/\`timescale/) || (/\`reset_all/) || (/\`ifdef/) ||(/\`else/) || (/\`endif/)||(/\`celldefine/) ||(/\`endcelldefine/)||(/\`default_nettype/)||(/\`unconnected_drive pull1/)||(/\`unconnected_drive pull0/)||(/\`nounconnected_drive/)||(/\`delay_mode_zero/)||(/\`delay_mode_unit/)||(/\`delay_mode_path/)||(/\`delay_mode_distributed/)||(/\`uselib\s*file/)){next; }

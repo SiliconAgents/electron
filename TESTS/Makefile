@@ -826,7 +826,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1115,6 +1115,59 @@ nangate_rowstart:
 	grep "LEGAL : 054" workarea/rowstart_inc.log | tail -1 | grep -q "already legal and kept, 0 moved" || { echo "nangate_rowstart: --incremental left cells to move"; grep "LEGAL : 05[45]" workarea/rowstart_inc.log; exit 1; }
 	python3 rowstart/check_rowstart.py workarea/rowstart.inc.def $(NG_LEF) rowstart/tall.lef --rule tallStartN=N,tallStartFS=FS
 	@echo "nangate_rowstart: $$(grep -oE '[0-9]+ multi-row cell\(s\) were on a row of the wrong orientation' workarea/rowstart_inc.log) -- moved back; legal"
+
+# A cell family whose rows need wall columns, well taps in their top and
+# bottom boundary rows and taps on alternate row pairs, on a floorplan electron
+# makes by the family's rules (physwall/physwall.config, made-up values for
+# nangate; physwall/wall.lef's stand-ins and a hard block).  set_floorplan:
+# die on the die grid (the right margin grows 1.9 -> 2.09 um to reach it),
+# core min + n x grid, 26 rows from N; the block's keep-out widened to the
+# family's macro spacing and to whole row pairs, so the region above it starts
+# on row 14 -- 2 mod 4 -- and its taps count from there.  A wall column runs
+# 0.1 um beside the block: shifted clear of its corners, left out at row ends.
+# check_floorplan.py and check_physwall.py check the DEF without electron: die
+# and core grids, margins, row pairs, block spacing; overlaps, the wall
+# columns and their group rows, no row stretch over a pitch between walls,
+# boundary-row taps, and every well stripe piece tapped.  On the released
+# tools both fail (die 60.1 um wide, off the grid; a corner on the block).
+# The DEFs as another tool needs them: the rows cut around the block's
+# enclosure (whole rows under it hid a block-to-core spacing from a foundry
+# floorplan checker), the enclosure a PLACEMENT blockage, every boundary,
+# tap and wall cell "+ SOURCE DIST" (without it a place-and-route tool
+# drops them), and the metal1/metal2 tracks at the core edge + the family's
+# "tracks" offsets.  physwall_rt.tcl reads the floorplan DEF back with
+# read_def and writes it again: components and rows the same, record by record.
+nangate_physwall:
+	mkdir -p workarea
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../physwall/physwall.tcl > physwall.log 2>&1
+	grep -q "INFO-PAR-FLP : 009 : family floorplan: die 60.4200 x 42.0000 um, core 56.4300 x 36.4000 um, margins left 1.9000 right 2.0900 bottom 2.8000 top 2.8000, 26 rows from N" workarea/physwall.log || { echo "nangate_physwall: set_floorplan did not make the family's floorplan, see workarea/physwall.log"; exit 1; }
+	grep -q "INFO-ALG-AD_EC : 019 : 3 wall column(s)" workarea/physwall.log || { echo "nangate_physwall: no wall columns, see workarea/physwall.log"; exit 1; }
+	grep -q "INFO-ALG-AD_EC : 021 : [1-9][0-9]* boundary-row tap(s) FIXED" workarea/physwall.log || { echo "nangate_physwall: no boundary-row taps, see workarea/physwall.log"; exit 1; }
+	if grep -E "WARN-ALG-AD_EC : 020|WARN-ALG-AD_WT : 013|ERR" workarea/physwall.log; then echo "nangate_physwall: wall places or well stripes left empty"; exit 1; fi
+	python3 physwall/check_floorplan.py workarea/physwall.fp.def physwall/physwall.config ng45 NCSU_FreePDK_45nm $(NG_LEF) rowstart/tall.lef physcells/phys.lef physwall/wall.lef
+	python3 physwall/check_physwall.py workarea/physwall.fp.def physwall/physwall.config ng45 NCSU_FreePDK_45nm $(NG_LEF) rowstart/tall.lef physcells/phys.lef physwall/wall.lef
+	grep -q "INFO-PAR-DEF : 066 : rows cut around 1 block enclosure(s): 8 more row segment(s)" workarea/physwall.log || { echo "nangate_physwall: the rows were not cut around the block"; exit 1; }
+	python3 physwall/check_floorplan.py workarea/physwall.def physwall/physwall.config ng45 NCSU_FreePDK_45nm $(NG_LEF) rowstart/tall.lef physcells/phys.lef physwall/wall.lef
+	python3 physwall/check_physwall.py workarea/physwall.def physwall/physwall.config ng45 NCSU_FreePDK_45nm $(NG_LEF) rowstart/tall.lef physcells/phys.lef physwall/wall.lef
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../physwall/physwall_rt.tcl > physwall_rt.log 2>&1
+	for d in physwall.fp.def physwall.rt.def; do awk '/^COMPONENTS/{c=1} /^END COMPONENTS/{c=0} c' workarea/$$d | tr '\n' ' ' | sed 's/ ;/;\n/g; s/^ *//' | sort > workarea/$$d.comps; grep "^ROW" workarea/$$d | sort > workarea/$$d.rows; done
+	cmp -s workarea/physwall.fp.def.comps workarea/physwall.rt.def.comps || { echo "nangate_physwall: read back and written again, the components differ"; diff workarea/physwall.fp.def.comps workarea/physwall.rt.def.comps | head; exit 1; }
+	cmp -s workarea/physwall.fp.def.rows workarea/physwall.rt.def.rows || { echo "nangate_physwall: read back and written again, the rows differ"; exit 1; }
+	test "$$(grep -c 'SOURCE DIST' workarea/physwall.rt.def)" -gt 200 || { echo "nangate_physwall: the read-back DEF lost its SOURCE DIST marks"; exit 1; }
+	@echo "nangate_physwall: $$(grep -o '[0-9]* wall column(s): .*' workarea/physwall.log), $$(grep -o '[0-9]* well tap(s) FIXED' workarea/physwall.log); floorplan, taps, cut rows, tracks and read-back checked"
+
+# Ports and wires declared several to a line ("input a; input b; output z;
+# inout t1, t2;").  read_verilog read a statement up to a line ending in ";"
+# and its port parsing takes one declaration per statement, so such a line
+# gave ports named "inout", "b;", "wire[0]" -- 30 of them on this module,
+# against its 9.  The DEF's PINS and the written netlist's port declarations
+# must be exactly the declared ones, with their directions.
+nangate_portline:
+	mkdir -p workarea
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../portline/portline.tcl > portline.log 2>&1
+	test "$$(sed -n '/^PINS/,/^END PINS/p' workarea/portline.def | awk '/^- /{print $$2":"$$8}' | sort | tr '\n' ' ')" = "a:input b:input bus[0]:output bus[1]:output bus[2]:output bus[3]:output t1:inout t2:inout z:output " || { echo "nangate_portline: wrong PINS:"; sed -n '/^PINS/,/^END PINS/p' workarea/portline.def; exit 1; }
+	test "$$(grep -E '^(input|output|inout) ' workarea/portline.out.v | sort | tr '\n' ' ')" = "inout t1; inout t2; input a; input b; output [3:0] bus; output z; " || { echo "nangate_portline: wrong port declarations in the written netlist"; grep -E '^(input|output|inout) ' workarea/portline.out.v; exit 1; }
+	@echo "nangate_portline: 9 pins, as declared, from declarations several to a line"
 
 # The rows of multi-row sites, held by the floorplan.  rowstart.config is the
 # nangate entry with one cell family whose row-start names tall.lef's two

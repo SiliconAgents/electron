@@ -37,7 +37,7 @@ rowys = sorted(rows)
 rowh = rowys[1] - rowys[0]
 comp = re.search(r"^COMPONENTS.*?^END COMPONENTS", text, re.M | re.S).group(0)
 cells = []
-for m in re.finditer(r"^\s*- (\S+) (\S+)\s*\n?\s*\+ (?:PLACED|FIXED) \( (-?\d+) (-?\d+) \) (\S+)", comp, re.M):
+for m in re.finditer(r"^\s*- (\S+) (\S+)\s*\n?\s*(?:\+ SOURCE \S+\s+)?\+ (?:PLACED|FIXED) \( (-?\d+) (-?\d+) \) (\S+)", comp, re.M):
     cells.append((m.group(1), m.group(2), int(m.group(3)), int(m.group(4))))
 
 bad = collections.Counter(); occ = collections.defaultdict(list); ruled = right = 0
@@ -70,7 +70,7 @@ if shift_out:
         if size.get(ref, (0, 0))[1] * dbu > rowh and site.get(ref) in rule:
             return m.group(0).replace(f"( {m.group(3)} {m.group(4)} )", f"( {m.group(3)} {int(m.group(4)) + rowh} )")
         return m.group(0)
-    newcomp = re.sub(r"^\s*- (\S+) (\S+)\s*\n?\s*\+ (?:PLACED|FIXED) \( (-?\d+) (-?\d+) \) (\S+)", sh, comp, flags=re.M)
+    newcomp = re.sub(r"^\s*- (\S+) (\S+)\s*\n?\s*(?:\+ SOURCE \S+\s+)?\+ (?:PLACED|FIXED) \( (-?\d+) (-?\d+) \) (\S+)", sh, comp, flags=re.M)
     open(shift_out, "w").write(text.replace(comp, newcomp))
     print(f"check_rowstart: wrote {shift_out} with the {ruled} ruled cell(s) one row up")
 sys.exit(1 if over or bad else 0)
