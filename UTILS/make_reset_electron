@@ -63,6 +63,8 @@ $ROW_SITE_NAME     = "";
 @CELL_FAMILY_MATCH = ();
 %ROW_START_SITE    = ();
 %PHYS_CELLS        = ();
+%FAMILY_FLOORPLAN  = ();
+%FAMILY_CORE       = ();
 @PHYS_KEEPOUTS     = ();
 }#sub delete_technology_physical
 #-----------------------------------------------------------------------------------------------------------------------------------------#

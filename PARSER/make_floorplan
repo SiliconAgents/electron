@@ -27,7 +27,9 @@ for(my $xx = 0; $xx < $noOfArguments; $xx++){
          if($_[$xx] eq -ASPECT_RATIO) { $ASPECT_RATIO = $_[$xx + 1];}
          if($_[$xx] eq -IO2KORL) { $IO2KORL = $_[$xx + 1];}
          if($_[$xx] eq -IO2KORR) { $IO2KORR = $_[$xx + 1];}
-         if($_[$xx] eq -IO2KORU) { $IO2KORU = $_[$xx + 1];}
+         #<!-- the top margin: -IO2KORU used to set $IO2KORU, which nothing
+         #     reads -- every use is $IO2KORT -- so a top margin was never applied -->
+         if($_[$xx] eq -IO2KORU || $_[$xx] eq -IO2KORT) { $IO2KORT = $_[$xx + 1];}
          if($_[$xx] eq -IO2KORB) { $IO2KORB = $_[$xx + 1];}
          if($_[$xx] eq -HEIGHT) { $HEIGHT = $_[$xx + 1];}
          if($_[$xx] eq -WIDTH) { $WIDTH = $_[$xx + 1];}
@@ -114,6 +116,18 @@ if ( exists $MODULE_ALREADY{$partitionName} ) {
   $MODULE_ALREADY{$partitionName}->dbVNOMSetFloorplanID($flplanID);
 }
 
+#<!-- A cell family with floorplan rules (read_config_file -cell_family, the
+#     family's "floorplan"): its core margins are the margins where
+#     set_floorplan_parameters gave none.  The die, the core and the rows are
+#     then snapped to its grids below (dbfFamilyFloorplan). -->
+my $famFp = ( %FAMILY_FLOORPLAN ) ? 1 : 0;
+if ( $famFp && ref($FAMILY_FLOORPLAN{'core-margin-um'}) eq 'HASH' ) {
+  my $M = $FAMILY_FLOORPLAN{'core-margin-um'};
+  $IO2KORL = $M->{left}   || 0 unless ( $IO2KORL > 0 );
+  $IO2KORR = $M->{right}  || 0 unless ( $IO2KORR > 0 );
+  $IO2KORB = $M->{bottom} || 0 unless ( $IO2KORB > 0 );
+  $IO2KORT = $M->{top}    || 0 unless ( $IO2KORT > 0 );
+}
 if($HEIGHT == 0 && $WIDTH == 0) {
                                 $area = get_area_II;
 				$area_modified = $area*100/$UTILIZATION;
@@ -131,7 +145,8 @@ if($HEIGHT == 0 && $WIDTH == 0) {
 								  $ASPECT_RATIO = $HEIGHT/$WIDTH;
                                                                 } else {
                                                                   $WIDTH = $HEIGHT/$ASPECT_RATIO;
-								  $x_size = $WIDTH -$IO2KORL -IO2KORR;
+								  #<!-- was "-IO2KORR", a bare string that is 0 as a number: the right margin dropped -->
+								  $x_size = $WIDTH -$IO2KORL -$IO2KORR;
                                                                   $area = get_area_II;
 								  $area_modified = $x_size*$y_size;
 								  $UTILIZATION = $area*100/$area_modified; 
@@ -146,7 +161,8 @@ if($HEIGHT == 0 && $WIDTH == 0) {
 								  $ASPECT_RATIO = $HEIGHT/$WIDTH;
                                                                 } else {
                                                                   $HEIGHT = $WIDTH*$ASPECT_RATIO;
-                                                                  $y_size = $HEIGHT -$IO2KORT -IO2KORB;
+                                                                  #<!-- was "-IO2KORB", a bare string: the bottom margin dropped -->
+                                                                  $y_size = $HEIGHT -$IO2KORT -$IO2KORB;
                                                                   $area = get_area_II;
                                                                   $area_modified = $x_size*$y_size;
                                                                   $UTILIZATION = $area*100/$area_modified;
@@ -229,6 +245,7 @@ elsif($get_height != -1 && $SITE_WIDTH > 0 && $SITE_HEIGHT > 0){
   }
 }
 #---------------------------------------------------------------------------------------------------------------------#
+&dbfFamilyFloorplan($partitionName, $flplanName) if ( $famFp );
 ########################### generate the Rows for the floorplan ##########################################
 &dbgGenerateRows($partitionName);
 &dbgReportOffRowCells if ( $ROW_SITE_PINNED );
@@ -239,6 +256,67 @@ my $td = timediff($t1, $t0);
 print "command $cmd took:",timestr($td),"\n";
 
 } #sub set_floorplan
+
+#<!-- The die, the core and the rows by the cell family's floorplan rules
+#     ("floorplan" on the family; all microns):
+#       core-grid-um {x, y}   core size step (default: the site, a row pair)
+#       core-min-um {x, y}    smallest core; a core is min + n x step
+#       core-margin-um {left, right, bottom, top}   die edge to core
+#       margin-step-um {x, y} what the right/top margin grows by to put the
+#                             die on die-grid-um
+#       die-grid-um {x, y}    the die's size step
+#       row-pair, first-row   rows in N/FS pairs, the bottom one first-row
+#     Before this, set_floorplan put rows from the die's origin, as many as
+#     int(height / row) -- an odd count as often as not -- with no margin:
+#     a row region ending on the wrong orientation, which one foundry's
+#     boundary cells cannot close.  The core box is kept for dbgGenerateRows. -->
+sub dbfFamilyFloorplan {
+  my ($part, $flplanName) = @_;
+  my $F = \%FAMILY_FLOORPLAN;
+  my $u = $DEF_DATABASE_UNIT;
+  my $I = sub { my $v = ( $_[0] || 0 ) * $u; return int($v + ( $v < 0 ? -0.5 : 0.5 )); };
+  my $xy = sub { my ($k, $a) = @_; my $v = $F->{$k};
+    return ( ref($v) eq 'HASH' ) ? ( $v->{$a} || 0 ) : ( ( defined $v && ! ref($v) ) ? $v : 0 ); };
+  my $rowH = $I->($GLOBAL->dbGlobalGetRowHeight);
+  my $siteW = 0;
+  if ( $ROW_SITE_NAME ne "" ) {
+    my $size = ( exists $TECHNOLOGY_PHYSICAL{$ROW_SITE_NAME} && $TECHNOLOGY_PHYSICAL{$ROW_SITE_NAME}{TYPE} eq "SITE" ) ?
+               $TECHNOLOGY_PHYSICAL{$ROW_SITE_NAME}{SIZE} : $CELL_LEF_SITES{$ROW_SITE_NAME}{SIZE};
+    $siteW = $I->((split(/\s+/, $size))[0]) if ( defined $size && $size ne "" );
+  }
+  my $pair = $F->{'row-pair'} ? 2 : 1;
+  my ($gx, $gy) = ( $I->($xy->('core-grid-um', 'x')) || $siteW, $I->($xy->('core-grid-um', 'y')) || $pair * $rowH );
+  my ($nx, $ny) = ( $I->($xy->('core-min-um', 'x')), $I->($xy->('core-min-um', 'y')) );
+  my $snap = sub { my ($v, $min, $g) = @_;
+    return ( $v > $min ? $v : $min ) unless ( $g > 0 );
+    return $min if ( $v <= $min );
+    return $min + POSIX::ceil( ( $v - $min ) / $g - 1e-9 ) * $g; };
+  my $cx = $snap->($I->($x_size), $nx, $gx);
+  my $cy = $snap->($I->($y_size), $ny, $gy);
+  if ( $rowH > 0 && $cy % ( $pair * $rowH ) ) {
+    print "WARN-PAR-FLP : 010 : core height " . ( $cy / $u ) . " um is not a whole number of " . ( $pair * $rowH / $u ) . " um row " . ( $pair > 1 ? "pairs" : "s" ) . " -- check core-grid-um / core-min-um\n";
+  }
+  my ($L, $R, $B, $T) = map { $I->($_) } ( $IO2KORL, $IO2KORR, $IO2KORB, $IO2KORT );
+  my ($dgx, $dgy) = ( $I->($xy->('die-grid-um', 'x')), $I->($xy->('die-grid-um', 'y')) );
+  my ($msx, $msy) = ( $I->($xy->('margin-step-um', 'x')) || $gx, $I->($xy->('margin-step-um', 'y')) || $gy );
+  my ($W, $H) = ( $L + $cx + $R, $B + $cy + $T );
+  for ( my $k = 0 ; $dgx > 0 && $msx > 0 && $W % $dgx && $k < 10000 ; $k++ ) { $R += $msx; $W += $msx; }
+  for ( my $k = 0 ; $dgy > 0 && $msy > 0 && $H % $dgy && $k < 10000 ; $k++ ) { $T += $msy; $H += $msy; }
+  print "WARN-PAR-FLP : 011 : the die is not on the family's die grid: margin-step-um cannot reach it\n" if ( ( $dgx > 0 && $W % $dgx ) || ( $dgy > 0 && $H % $dgy ) );
+  my ($x0, $y0) = ( 0, 0 );
+  if ( $dieIsCentre ) { ($x0, $y0) = ( -int($W / 2), -int($H / 2) ); print "WARN-PAR-FLP : 012 : a die centred on the origin is on the family's grids relative to its lower-left corner only\n"; }
+  ($DIE_ALREADY{dieArea}[0], $DIE_ALREADY{dieArea}[1], $DIE_ALREADY{dieArea}[2], $DIE_ALREADY{dieArea}[3]) = ( $x0, $y0, $x0 + $W, $y0 + $H );
+  my $fp = $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{$flplanName}};
+  $fp->dbFlplanSetSize($x0, $y0, $x0 + $W, $y0 + $H);
+  $FAMILY_CORE{$part} = [ $x0 + $L, $y0 + $B, $x0 + $L + $cx, $y0 + $B + $cy ];
+  ($WIDTH, $HEIGHT) = ( $W, $H );
+  my $area = get_area_II;
+  $UTILIZATION = $area * 100 * $u * $u / ( $cx * $cy ) if ( $cx > 0 && $cy > 0 );
+  $fp->dbFlplanSetUtilization($UTILIZATION);
+  $fp->dbFlplanSetAspectRatio($H / $W) if ( $W > 0 );
+  printf("INFO-PAR-FLP : 009 : family floorplan: die %.4f x %.4f um, core %.4f x %.4f um, margins left %.4f right %.4f bottom %.4f top %.4f, %d rows from %s, utilization %.2f%%\n",
+         $W / $u, $H / $u, $cx / $u, $cy / $u, $L / $u, $R / $u, $B / $u, $T / $u, ( $rowH > 0 ? int($cy / $rowH) : 0 ), ( $F->{'first-row'} || "N" ), $UTILIZATION);
+}#sub dbfFamilyFloorplan
 
 sub set_chip_height_width_x_y_grid
 {
@@ -336,6 +414,25 @@ $guiMuDieury = $dieSize[3]/$DBSCALEFACTOR;
                   }
                   $height = $GLOBAL->dbGlobalGetRowHeight;
                   print "DBG-PAR : 003 : height = $height  width = $min_width\n" if ($DEBUG == 20);
+                  #<!-- the family's floorplan (dbfFamilyFloorplan): rows fill its
+                  #     core exactly, from the core's corner, first-row first -->
+                  if ( %FAMILY_FLOORPLAN && exists $FAMILY_CORE{$moduleName} ) {
+                     my ($cx0, $cy0, $cx1, $cy1) = @{$FAMILY_CORE{$moduleName}};
+                     my $rh = int($height * $DEF_DATABASE_UNIT + 0.5);
+                     my $st = int($min_width * $DEF_DATABASE_UNIT + 0.5);
+                     my $nr = ( $rh > 0 ) ? int( ( $cy1 - $cy0 ) / $rh ) : 0;
+                     $DO = ( $st > 0 ) ? int( ( $cx1 - $cx0 ) / $st ) : 0;
+                     $STEP = $st;
+                     my $first = $FAMILY_FLOORPLAN{'first-row'} || "N";
+                     my $other = ( $first eq "N" ) ? "FS" : "N";
+                     for ( my $xx = 0 ; $xx < $nr ; $xx++ ) {
+                        my $rowdata = "CORE_ROW_$xx $min_width_site  $cx0 " . ( $cy0 + $xx * $rh ) . " " . ( $xx % 2 ? $other : $first ) . " $DO 1 $STEP 0 ";
+                        $FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$moduleName/_self_"}}->dbFlplanAddRows($rowdata);
+                     }
+                     print "INFO-PAR-FLP : 013 : $nr rows of $DO sites from ( $cx0 $cy0 ), the family's core\n";
+                     &dbfFlplanMakeSiteRows($FLOORPLAN_ALREADY{$FLOORPLAN_LOOKUP{"$moduleName/_self_"}});
+                     return;
+                  }
                   my $numberOfRows = int(($guiMuDieury - $guiMuDielly)/$height);
                   print "INFO-PAR : 004 : no of rows = $numberOfRows\n";
 #--------------------------- find DO and STEP -------------------#

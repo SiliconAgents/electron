@@ -68,6 +68,8 @@ my $config = parse_config($config_file);
     $ROW_SITE_NAME     = "";
     %ROW_START_SITE    = ();
     %PHYS_CELLS        = ();
+    %FAMILY_FLOORPLAN  = ();
+    %FAMILY_CORE       = ();
     my $families = [];
     my $group = &dbfConfigFileGroup($config, $foundry, $tech_node, $layer);
     $LIBCFG_CELL_STUBS = &dbfConfigCellStubs($group);
@@ -318,6 +320,14 @@ my $config = parse_config($config_file);
                   join(", ", grep { ref($PHYS_CELLS{$_}) eq 'HASH' && ( $_ eq "boundary" || $_ eq "tap" ) } sort keys %PHYS_CELLS) .
                   ( $PHYS_CELLS{'name-suffix'} ? " (names <base>$PHYS_CELLS{'name-suffix'}" . ( $PHYS_CELLS{vt} || "" ) . ")" : "" ) . "\n";
         }
+        #<!-- the family's floorplan rules: die and core grids, core margins,
+        #     the row pairs, macro spacing -- what set_floorplan builds the
+        #     die, the core and the rows by, and add_endcap the keep-outs -->
+        if ( @$families && ref($families->[0]{floorplan}) eq 'HASH' ) {
+            %FAMILY_FLOORPLAN = %{$families->[0]{floorplan}};
+            print "INFO-PAR-CONFIG : 020 : floorplan rules of family $families->[0]{name}: " .
+                  join(", ", grep { ! m/^_/ } sort keys %FAMILY_FLOORPLAN) . "\n";
+        }
         print "INFO-PAR-CONFIG : 011 : rows fixed: " .
               ( $pin_site ne "" ? "site $pin_site, " : "" ) . "height $h um ($from)\n";
     }
@@ -417,7 +427,8 @@ sub dbfConfigCellFamilies {
         push(@families, { name => $name, match => $fam->{match},
                           site => $fam->{site}, height => $fam->{'row-height'},
                           row_start => $fam->{'row-start'},
-                          physical_cells => $fam->{'physical-cells'} });
+                          physical_cells => $fam->{'physical-cells'},
+                          floorplan => $fam->{floorplan} });
     }
     return \@families;
 }
