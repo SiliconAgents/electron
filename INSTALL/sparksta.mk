@@ -106,8 +106,13 @@ SPARKSTA_VT_CAP ?=
 SPARKSTA_ROUNDS ?= 5
 SPARKSTA_ADVISE_MEM ?= 64g
 _sparksta_comma := ,
+# SPARKSTA_MAX_SLEW=<ns>: the slew limit Photon's electrical check ("photon:
+# drv:" lines after timing) holds every pin to, where the library gives none
+# (PHOTON_MAX_SLEW).  SPARKSTA_EXTRAPOLATE=1: loads and slews past a table's
+# last index are extrapolated instead of clamped (PHOTON_EXTRAPOLATE).  Both
+# off unless set; both need a Photon that has the check.
 # what Photon reads from its environment, in front of each spark-shell
-_sparksta_env = $(if $(SPARKSTA_CLOCK_SLEW),PHOTON_CLOCK_SLEW=$(SPARKSTA_CLOCK_SLEW) )$(if $(SPARKSTA_CELL_FUNCS),PHOTON_CELL_FUNCS=$(abspath $(SPARKSTA_CELL_FUNCS)) )
+_sparksta_env = $(if $(SPARKSTA_CLOCK_SLEW),PHOTON_CLOCK_SLEW=$(SPARKSTA_CLOCK_SLEW) )$(if $(SPARKSTA_CELL_FUNCS),PHOTON_CELL_FUNCS=$(abspath $(SPARKSTA_CELL_FUNCS)) )$(if $(SPARKSTA_MAX_SLEW),PHOTON_MAX_SLEW=$(SPARKSTA_MAX_SLEW) )$(if $(filter 1,$(SPARKSTA_EXTRAPOLATE)),PHOTON_EXTRAPOLATE=1 )
 
 # Already inside the image (TESTS run there: "make app" first) spark-shell is
 # simply on PATH, and apptainer is not; outside it, go in.
@@ -298,6 +303,11 @@ endef
 # TNS -16.3k before legalization and -52.6k after, 744k cells moved.
 # SPARKSTA_TREE_MODE (prim | cluster) is passed as treeMode = "...".  Both need
 # a Photon that has them; off unless set.
+# SPARKSTA_DRV_BUDGET=<fraction> (repeatPlace drvBudget): build a tree on every
+# data net loaded past that fraction of what the best cell of its driver's
+# class can carry, whatever its slack.  Off unless set.  On a 3.1M-cell
+# imported netlist, 0.5: WNS -0.618 -> -0.314 ns, TNS -5,966 -> -2,155 ns,
+# pins over the slew limit 155k -> 3.6k, less area.
 # SPARKSTA_ROOM=none is the ceiling: no room limit for sizing (with
 # SPARKSTA_TALL_PS, one-row cells may become taller ones too) and every tree
 # buffer at its target point -- what timing the placement could reach, and,
@@ -312,7 +322,7 @@ define SPARKSTA_REPEAT
 	 test -f "$(PYSPARK)/scala/build/photon.jar" || { echo "sparksta: no $(PYSPARK)/scala/build/photon.jar -- build it there first"; exit 1; }; \
 	 mkdir -p $(dir $(5)); rm -f $(5).eco.tsv; \
 	 cat $(PYSPARK)/scala/photon.sca $(PYSPARK)/scala/wireplan.sca $(PYSPARK)/scala/size.sca $(PYSPARK)/scala/repeat.sca > $(5).repeat.sca; \
-	 echo 'repeatPlace("$(abspath $(1))", "$(2)", "$(3)", "$(abspath $(5))", $(4), "$(abspath $(SPARKSTA_CELLS))", vts = "$(SPARKSTA_VTS)", seqVts = "$(SPARKSTA_SEQ_VTS)", vtCap = "$(SPARKSTA_VT_CAP)", maxFanout = $(or $(SPARKSTA_MAX_FANOUT),16), sizeRounds = $(or $(SPARKSTA_SIZE_ROUNDS),5)$(if $(SPARKSTA_ROOM),$(_sparksta_comma) room = "$(SPARKSTA_ROOM)")$(if $(SPARKSTA_TALL_PS),$(_sparksta_comma) tallNs = $(SPARKSTA_TALL_PS) / 1000.0)$(if $(SPARKSTA_FANOUT),$(_sparksta_comma) fanoutAbove = $(SPARKSTA_FANOUT))$(if $(SPARKSTA_REPEAT_SHIFT),$(_sparksta_comma) shift = true)$(if $(SPARKSTA_REFUSALS),$(_sparksta_comma) refusals = true)$(if $(SPARKSTA_DETOUR),$(_sparksta_comma) detourUm = $(SPARKSTA_DETOUR)$(if $(SPARKSTA_DETOUR_SWEEPS),$(_sparksta_comma) detourSweeps = $(SPARKSTA_DETOUR_SWEEPS))$(if $(SPARKSTA_DETOUR_MARGIN),$(_sparksta_comma) detourMargin = $(SPARKSTA_DETOUR_MARGIN)))$(if $(SPARKSTA_TREE_CRIT_PS),$(_sparksta_comma) critMargin = $(SPARKSTA_TREE_CRIT_PS) / 1000.0)$(if $(SPARKSTA_TREE_MODE),$(_sparksta_comma) treeMode = "$(strip $(SPARKSTA_TREE_MODE))")$(if $(strip $(SPARKSTA_STRATEGY)),$(_sparksta_comma) strategy = "$(strip $(SPARKSTA_STRATEGY))")$(if $(SPARKSTA_RELOCATE),$(_sparksta_comma) relocate = $(SPARKSTA_RELOCATE)$(if $(filter 0,$(SPARKSTA_RELOCATE_APPLY)),$(_sparksta_comma) relocateApply = false)$(if $(SPARKSTA_RELOCATE_MIN_PS),$(_sparksta_comma) relocateMinNs = $(SPARKSTA_RELOCATE_MIN_PS) / 1000.0))$(if $(filter 1,$(SPARKSTA_REPEAT_DRIVER)),$(_sparksta_comma) driverAware = true$(if $(SPARKSTA_REPEAT_DRIVER_MIN_PS),$(_sparksta_comma) driverMinPs = $(SPARKSTA_REPEAT_DRIVER_MIN_PS)))$(if $(SPARKSTA_WIRE_MODEL),$(_sparksta_comma) wireModel = "$(abspath $(SPARKSTA_WIRE_MODEL))")$(if $(word 2,$(SPARKSTA_WIRE_RC)),$(_sparksta_comma) wireResPerUm = $(word 1,$(SPARKSTA_WIRE_RC))$(_sparksta_comma) wireCapPerUm = $(word 2,$(SPARKSTA_WIRE_RC)))$(if $(SPARKSTA_SDC),$(_sparksta_comma) sdc = SdcParser.parse("$(abspath $(SPARKSTA_SDC))"))$(if $(strip $(SPARKSTA_CASE)),$(_sparksta_comma) cases = "$(strip $(SPARKSTA_CASE))"))' >> $(5).repeat.sca; \
+	 echo 'repeatPlace("$(abspath $(1))", "$(2)", "$(3)", "$(abspath $(5))", $(4), "$(abspath $(SPARKSTA_CELLS))", vts = "$(SPARKSTA_VTS)", seqVts = "$(SPARKSTA_SEQ_VTS)", vtCap = "$(SPARKSTA_VT_CAP)", maxFanout = $(or $(SPARKSTA_MAX_FANOUT),16), sizeRounds = $(or $(SPARKSTA_SIZE_ROUNDS),5)$(if $(SPARKSTA_ROOM),$(_sparksta_comma) room = "$(SPARKSTA_ROOM)")$(if $(SPARKSTA_TALL_PS),$(_sparksta_comma) tallNs = $(SPARKSTA_TALL_PS) / 1000.0)$(if $(SPARKSTA_FANOUT),$(_sparksta_comma) fanoutAbove = $(SPARKSTA_FANOUT))$(if $(SPARKSTA_REPEAT_SHIFT),$(_sparksta_comma) shift = true)$(if $(SPARKSTA_REFUSALS),$(_sparksta_comma) refusals = true)$(if $(SPARKSTA_DETOUR),$(_sparksta_comma) detourUm = $(SPARKSTA_DETOUR)$(if $(SPARKSTA_DETOUR_SWEEPS),$(_sparksta_comma) detourSweeps = $(SPARKSTA_DETOUR_SWEEPS))$(if $(SPARKSTA_DETOUR_MARGIN),$(_sparksta_comma) detourMargin = $(SPARKSTA_DETOUR_MARGIN)))$(if $(SPARKSTA_TREE_CRIT_PS),$(_sparksta_comma) critMargin = $(SPARKSTA_TREE_CRIT_PS) / 1000.0)$(if $(SPARKSTA_TREE_MODE),$(_sparksta_comma) treeMode = "$(strip $(SPARKSTA_TREE_MODE))")$(if $(strip $(SPARKSTA_STRATEGY)),$(_sparksta_comma) strategy = "$(strip $(SPARKSTA_STRATEGY))")$(if $(SPARKSTA_RELOCATE),$(_sparksta_comma) relocate = $(SPARKSTA_RELOCATE)$(if $(filter 0,$(SPARKSTA_RELOCATE_APPLY)),$(_sparksta_comma) relocateApply = false)$(if $(SPARKSTA_RELOCATE_MIN_PS),$(_sparksta_comma) relocateMinNs = $(SPARKSTA_RELOCATE_MIN_PS) / 1000.0))$(if $(filter 1,$(SPARKSTA_REPEAT_DRIVER)),$(_sparksta_comma) driverAware = true$(if $(SPARKSTA_REPEAT_DRIVER_MIN_PS),$(_sparksta_comma) driverMinPs = $(SPARKSTA_REPEAT_DRIVER_MIN_PS)))$(if $(SPARKSTA_WIRE_MODEL),$(_sparksta_comma) wireModel = "$(abspath $(SPARKSTA_WIRE_MODEL))")$(if $(word 2,$(SPARKSTA_WIRE_RC)),$(_sparksta_comma) wireResPerUm = $(word 1,$(SPARKSTA_WIRE_RC))$(_sparksta_comma) wireCapPerUm = $(word 2,$(SPARKSTA_WIRE_RC)))$(if $(SPARKSTA_SDC),$(_sparksta_comma) sdc = SdcParser.parse("$(abspath $(SPARKSTA_SDC))"))$(if $(strip $(SPARKSTA_CASE)),$(_sparksta_comma) cases = "$(strip $(SPARKSTA_CASE))")$(if $(SPARKSTA_DRV_BUDGET),$(_sparksta_comma) drvBudget = $(SPARKSTA_DRV_BUDGET)))' >> $(5).repeat.sca; \
 	 echo 'System.exit(0)' >> $(5).repeat.sca
 	@if [ -n "$(PYSPARK)" ]; then $(SPARKSTA_EXEC) \
 	   "$(_sparksta_env)spark-shell --master '$(SPARKSTA_MASTER)' --driver-memory $(SPARKSTA_ADVISE_MEM) --conf spark.ui.showConsoleProgress=false \
