@@ -58,6 +58,18 @@
 # reset, and positive-polarity resets on part selects; a list that tests two
 # different resets is still refused.
 #
+# elab-system-task.patch: an elaboration-time $info or $warning at module item
+# level -- a generate-if that reports which configuration it took -- stopped
+# elaboration with "Feature unimplemented ... AST kind ElabSystemTask": the
+# netlist builder has no handler for the symbol and falls through to its
+# catch-all.  slang has already evaluated the task and printed the message (a
+# note for $info, a warning for $warning), so the patch drops those two and
+# nothing else; the netlist is byte-identical to the same RTL without the task
+# lines.  $error and $fatal are left alone: slang reports them as errors and
+# the build fails before the netlist is built ("Build failed: 1 error"), and an
+# untaken generate branch's $fatal is never elaborated.  Upstream has no
+# handler either (checked at 14669ea, 2026-12-08).
+#
 # One upstream change is NOT backwards compatible: --ignore-unknown-modules is
 # gone, and an instantiated module with no definition is an error.
 # hier_synthesis probes for that and stops passing it.
@@ -134,6 +146,16 @@ open(sys.argv[1], "w").write(f"module top (input [{n-1}:0] s, output reg [8:0] y
 EOF
 timeout 60 yosys -q -m build/slang.so -p "read_slang $work/onehot.sv --top top" \
   || { echo "build_plugin: the plugin built but a 384-way one-hot case took over a minute" >&2; exit 1; }
+
+# ...and an elaboration-time $info in a generate-if is a message, not an error.
+cat > "$work/elabtask.sv" <<'EOF'
+module top #(parameter W = 4) (input [W-1:0] a, output [W-1:0] y);
+  if (W > 2) begin : g $info("W=%0d", W); end
+  assign y = ~a;
+endmodule
+EOF
+yosys -q -m build/slang.so -p "read_slang $work/elabtask.sv --top top" \
+  || { echo "build_plugin: the plugin built but refuses an elaboration-time \$info" >&2; exit 1; }
 
 cp build/slang.so "$out/slang.so.part"
 mv "$out/slang.so.part" "$out/slang.so"

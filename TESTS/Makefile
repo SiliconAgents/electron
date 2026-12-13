@@ -826,7 +826,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1037,6 +1037,43 @@ nangate_aldff:
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../aldff/read_always.tcl > read_always.log 2>&1
 	grep -q "ERROR-PAR-VERI : 018 : line 4 of" workarea/read_always.log || { echo "nangate_aldff: read_verilog did not report the always block"; exit 1; }
 	@echo "nangate_aldff: async-load flops mapped to set/clear flops, read back whole; an always block in a netlist is an error naming its line"
+
+# Elaboration-time system tasks at module item level (elabtask/elabtask.sv):
+# $info and $warning in a generate-if, nested two deep, and in the top module
+# outside any generate.  The plugin used to stop at the first one with
+# "Feature unimplemented ... AST kind ElabSystemTask"; patched
+# (INSTALL/slang/elab-system-task.patch) they are messages and build nothing.
+# notask.sv is the same file with those lines blanked, so line numbers match:
+# the elaborated RTLIL (source file names aside) and the gate netlist must be
+# identical to it.  A $fatal in an untaken branch is never elaborated; one in
+# a taken branch (elabtask/fatal.sv) must still fail with no netlist.
+# The hs_* directories go first: hier_synthesis does not re-elaborate when
+# <out>/design.il exists, so a stale one passes this test on any plugin.
+# Control: ELECTRON_SLANG_PLUGIN=<a plugin without the patch> fails it.
+nangate_elabtask:
+	mkdir -p workarea
+	rm -rf workarea/hs_elabtask workarea/hs_notask workarea/hs_fatal workarea/elabtask.vg.gz workarea/notask.vg.gz workarea/fatal.vg.gz
+	sed -E 's/^\s*\$$(info|warning)\(.*\);\s*$$//' elabtask/elabtask.sv > workarea/notask.sv
+	! cmp -s elabtask/elabtask.sv workarea/notask.sv || { echo "nangate_elabtask: no task line was blanked"; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../elabtask/elabtask.tcl > elabtask.log 2>&1
+	! grep -q "ElabSystemTask" workarea/hs_elabtask/elaborate.log || { echo "nangate_elabtask: the plugin refused an elaboration-time task"; grep -m1 "unimplemented" workarea/hs_elabtask/elaborate.log; exit 1; }
+	grep -qF 'note: $$info encountered: elab_leaf: W=4, inverting' workarea/hs_elabtask/elaborate.log || { echo "nangate_elabtask: the generate-if \$$info is not in the log"; exit 1; }
+	grep -qF 'warning: $$warning encountered: elab_leaf: nested warning, W=4' workarea/hs_elabtask/elaborate.log || { echo "nangate_elabtask: the nested \$$warning is not in the log"; exit 1; }
+	grep -qF 'note: $$info encountered: elab_leaf: W=6, plain' workarea/hs_elabtask/elaborate.log || { echo "nangate_elabtask: the else-branch \$$info is not in the log"; exit 1; }
+	grep -qF 'note: $$info encountered: elabtask: top-level info' workarea/hs_elabtask/elaborate.log || { echo "nangate_elabtask: the top-level \$$info is not in the log"; exit 1; }
+	! grep -q "too wide" workarea/hs_elabtask/elaborate.log || { echo "nangate_elabtask: the untaken branch's \$$fatal was elaborated"; exit 1; }
+	grep -q "Instance count : 10" workarea/elabtask.log || { echo "nangate_elabtask: the netlist did not read back whole"; grep "Instance count\|ERROR" workarea/elabtask.log; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../elabtask/notask.tcl > notask.log 2>&1
+	sed -E 's#"[^"]*\.sv:#"SRC:#' workarea/hs_elabtask/design.il > workarea/elabtask.il.cmp
+	sed -E 's#"[^"]*\.sv:#"SRC:#' workarea/hs_notask/design.il > workarea/notask.il.cmp
+	cmp workarea/elabtask.il.cmp workarea/notask.il.cmp || { echo "nangate_elabtask: the elaborated RTLIL differs from the design without the task lines"; exit 1; }
+	zcat workarea/elabtask.vg.gz > workarea/elabtask.vg.cmp; zcat workarea/notask.vg.gz > workarea/notask.vg.cmp
+	cmp workarea/elabtask.vg.cmp workarea/notask.vg.cmp || { echo "nangate_elabtask: the netlist differs from the design without the task lines"; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../elabtask/fatal.tcl > fatal.log 2>&1; true
+	test ! -f workarea/fatal.vg.gz || { echo "nangate_elabtask: a netlist was written past a \$$fatal"; exit 1; }
+	grep -qF 'error: $$fatal encountered: elab_leaf: W=4 is refused' workarea/hs_fatal/elaborate.log || { echo "nangate_elabtask: the \$$fatal was not reported as an error"; tail -5 workarea/hs_fatal/elaborate.log; exit 1; }
+	grep -q "HR_SYN : 044" workarea/fatal.log || { echo "nangate_elabtask: hier_synthesis did not stop at the failed elaboration"; exit 1; }
+	@echo "nangate_elabtask: \$$info/\$$warning logged and dropped, RTLIL and netlist identical without them; a taken \$$fatal fails elaboration"
 
 # An instantiated module with no definition and no stub (a memory macro or a
 # custom cell nobody wrote a stub for).  yosys-slang's --ignore-unknown-modules
