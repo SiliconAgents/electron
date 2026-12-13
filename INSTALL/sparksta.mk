@@ -143,6 +143,12 @@ SPARKSTA_WIRE_MODEL_OF = $(shell ELECTRON_HOME=$(ELECTRON) python3 $(ELECTRON)/3
 # a netlist before placement.  SPARKSTA_DEPTH_BUDGET=<n> also counts the
 # endpoints deeper than n levels, per module.  Buffers and inverters are
 # told by SPARKSTA_CELLS's classes when it is set.
+# SPARKSTA_RPT=<file> also writes a path report there (photon rpt=), the
+# worst SPARKSTA_NPATHS endpoints (rptPaths=, Photon's default 100).
+# SPARKSTA_RPT_FORMAT=pt writes it in report_timing layout, to read beside a
+# commercial timer's report; empty keeps Photon's default (opensta).
+# SPARKSTA_RPT_FLATTEN=1 flattens the default-format report (rptFlatten=);
+# the pt layout ignores it.  All four need Photon 70e0756 or later.
 define SPARKSTA
 	@if [ -z "$(PYSPARK)" ]; then echo "sparksta: set PYSPARK=<pyspark_cad checkout> to time $(1)"; exit 0; fi; \
 	 test -f "$(1)" || { echo "sparksta: $(1) does not exist -- run the synthesis or placement first"; exit 1; }; \
@@ -150,7 +156,7 @@ define SPARKSTA
 	 test -f "$(PYSPARK)/scala/build/photon.jar" || { echo "sparksta: no $(PYSPARK)/scala/build/photon.jar -- build it there first"; exit 1; }; \
 	 mkdir -p $(dir $(5)); rm -f $(5) $(5).gz; \
 	 cat $(PYSPARK)/scala/photon.sca > $(5).sca; \
-	 echo 'photon("$(abspath $(1))", "$(2)", "$(3)", "$(abspath $(5))", period=$(4)$(if $(SPARKSTA_SPEF),$(_sparksta_comma) spef="$(abspath $(SPARKSTA_SPEF))")$(if $(word 2,$(SPARKSTA_WIRE_RC)),$(_sparksta_comma) wireResPerUm=$(word 1,$(SPARKSTA_WIRE_RC))$(_sparksta_comma) wireCapPerUm=$(word 2,$(SPARKSTA_WIRE_RC)))$(if $(SPARKSTA_WIRE_MODEL),$(_sparksta_comma) wireModel="$(abspath $(SPARKSTA_WIRE_MODEL))")$(if $(SPARKSTA_DEPTH),$(_sparksta_comma) depth="$(abspath $(patsubst %.seg.tsv,%,$(5)))"$(if $(SPARKSTA_CELLS),$(_sparksta_comma) depthCells="$(abspath $(SPARKSTA_CELLS))")$(_sparksta_comma) depthBudget=$(or $(SPARKSTA_DEPTH_BUDGET),0))$(if $(filter 0,$(SPARKSTA_STICKY_REPEAT)),$(_sparksta_comma) stickyRepeat=false)$(if $(SPARKSTA_CLOCK),$(_sparksta_comma) clock="$(if $(filter ideal propagated,$(SPARKSTA_CLOCK)),$(SPARKSTA_CLOCK),$(abspath $(SPARKSTA_CLOCK)))")$(if $(SPARKSTA_CLOCK_LATE),$(_sparksta_comma) clockLate=$(SPARKSTA_CLOCK_LATE))$(if $(SPARKSTA_CLOCK_EARLY),$(_sparksta_comma) clockEarly=$(SPARKSTA_CLOCK_EARLY))$(if $(SPARKSTA_SDC),$(_sparksta_comma) sdc=SdcParser.parse("$(abspath $(SPARKSTA_SDC))"))$(if $(strip $(SPARKSTA_CASE)),$(_sparksta_comma) cases="$(strip $(SPARKSTA_CASE))"))' >> $(5).sca; \
+	 echo 'photon("$(abspath $(1))", "$(2)", "$(3)", "$(abspath $(5))", period=$(4)$(if $(SPARKSTA_SPEF),$(_sparksta_comma) spef="$(abspath $(SPARKSTA_SPEF))")$(if $(word 2,$(SPARKSTA_WIRE_RC)),$(_sparksta_comma) wireResPerUm=$(word 1,$(SPARKSTA_WIRE_RC))$(_sparksta_comma) wireCapPerUm=$(word 2,$(SPARKSTA_WIRE_RC)))$(if $(SPARKSTA_WIRE_MODEL),$(_sparksta_comma) wireModel="$(abspath $(SPARKSTA_WIRE_MODEL))")$(if $(SPARKSTA_DEPTH),$(_sparksta_comma) depth="$(abspath $(patsubst %.seg.tsv,%,$(5)))"$(if $(SPARKSTA_CELLS),$(_sparksta_comma) depthCells="$(abspath $(SPARKSTA_CELLS))")$(_sparksta_comma) depthBudget=$(or $(SPARKSTA_DEPTH_BUDGET),0))$(if $(filter 0,$(SPARKSTA_STICKY_REPEAT)),$(_sparksta_comma) stickyRepeat=false)$(if $(SPARKSTA_CLOCK),$(_sparksta_comma) clock="$(if $(filter ideal propagated,$(SPARKSTA_CLOCK)),$(SPARKSTA_CLOCK),$(abspath $(SPARKSTA_CLOCK)))")$(if $(SPARKSTA_CLOCK_LATE),$(_sparksta_comma) clockLate=$(SPARKSTA_CLOCK_LATE))$(if $(SPARKSTA_CLOCK_EARLY),$(_sparksta_comma) clockEarly=$(SPARKSTA_CLOCK_EARLY))$(if $(SPARKSTA_SDC),$(_sparksta_comma) sdc=SdcParser.parse("$(abspath $(SPARKSTA_SDC))"))$(if $(strip $(SPARKSTA_CASE)),$(_sparksta_comma) cases="$(strip $(SPARKSTA_CASE))")$(if $(SPARKSTA_RPT),$(_sparksta_comma) rpt="$(abspath $(SPARKSTA_RPT))")$(if $(SPARKSTA_RPT_FLATTEN),$(_sparksta_comma) rptFlatten=true)$(if $(SPARKSTA_RPT_FORMAT),$(_sparksta_comma) rptFormat="$(SPARKSTA_RPT_FORMAT)")$(if $(SPARKSTA_NPATHS),$(_sparksta_comma) rptPaths=$(SPARKSTA_NPATHS)))' >> $(5).sca; \
 	 echo 'System.exit(0)' >> $(5).sca
 	@if [ -n "$(PYSPARK)" ]; then $(call SPARKSTA_SPARK,$(abspath $(5)).sca) | tee $(5).log | grep -E '^photon|^  |rror|xception'; \
 	 test -s "$(5)" -o -s "$(5).gz" || { echo "sparksta: no $(5)[.gz], see $(5).log"; exit 1; }; fi
