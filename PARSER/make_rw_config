@@ -69,6 +69,7 @@ my $config = parse_config($config_file);
     %ROW_START_SITE    = ();
     %PHYS_CELLS        = ();
     %FAMILY_FLOORPLAN  = ();
+    %FAMILY_KLAYOUT    = ();
     %FAMILY_CORE       = ();
     my $families = [];
     my $group = &dbfConfigFileGroup($config, $foundry, $tech_node, $layer);
@@ -328,6 +329,12 @@ my $config = parse_config($config_file);
             print "INFO-PAR-CONFIG : 020 : floorplan rules of family $families->[0]{name}: " .
                   join(", ", grep { ! m/^_/ } sort keys %FAMILY_FLOORPLAN) . "\n";
         }
+        #<!-- the family's KLayout node files (write_klayout -lyt/-lyp, made
+        #     once per node and family): an overlay-only write_klayout opens
+        #     with them -->
+        if ( @$families && ref($families->[0]{klayout}) eq 'HASH' ) {
+            %FAMILY_KLAYOUT = %{$families->[0]{klayout}};
+        }
         print "INFO-PAR-CONFIG : 011 : rows fixed: " .
               ( $pin_site ne "" ? "site $pin_site, " : "" ) . "height $h um ($from)\n";
     }
@@ -428,7 +435,8 @@ sub dbfConfigCellFamilies {
                           site => $fam->{site}, height => $fam->{'row-height'},
                           row_start => $fam->{'row-start'},
                           physical_cells => $fam->{'physical-cells'},
-                          floorplan => $fam->{floorplan} });
+                          floorplan => $fam->{floorplan},
+                          klayout => $fam->{klayout} });
     }
     return \@families;
 }
