@@ -17,7 +17,8 @@ usage: check_klayout.py <lyt> <lyp> <overlay.gds> <def[.gz]> <config> <family>
         overlay GDS has is an @2 source; the die outline hollow (I1), the
         placement blockage hatched (neither solid nor hollow); no group node
         sets a colour or a pattern (KLayout would paint its members alike);
-        the first ten metals in ten different colours; the config's display
+        the first ten metals in ten different colours; boundary, corner, tap
+        and wall solid, transparent, in four colours; the config's display
         block applied: *.LABEL hidden, metal1 / via1 / metal2 in group "lower";
         cell interiors hidden (.OBS, .LEFPIN, .LEFLABEL), the DEF's routing,
         pins and blockages visible; a track entry for every routing layer.
@@ -255,6 +256,15 @@ for e in leaves:
     shown = n.endswith((".PIN", ".BLK")) or n in routing or n in ("die and cell outlines", "placement blockage")
     if inner and vis != "false": err("lyp: cell interior %s visible" % n)
     if shown and vis != "true": err("lyp: %s hidden" % n)
+# physical-cell roles: solid and transparent, each its own colour
+rc = {}
+for k in ("boundary", "corner", "tap", "wall"):
+    e = src.get((OV[k], "2"))
+    if e is None or e.findtext("dither-pattern") != "I0" or e.findtext("transparent") != "true":
+        err("lyp: role %s is not solid and transparent" % k)
+    else:
+        rc[k] = e.findtext("frame-color")
+if len(set(rc.values())) != len(rc): err("lyp: two physical-cell roles share a colour: %s" % rc)
 for i, l in enumerate(routing):
     if ((9130, i), "2") not in src: err("lyp: no track entry for %s" % l)
 

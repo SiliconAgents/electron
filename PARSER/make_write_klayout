@@ -102,7 +102,10 @@ $KL_SIF_DEFAULT = "/tools_vendor/FOSS/klayout/0.30.5/klayout.sif";
 #     hatched, I7 / I11 the same sparse and strong, I12 cross hatched, I15
 #     cross hatched sparse and strong.  The light ones (I5, I9, I13) come out
 #     grey on black and are not used.  Line styles I0 solid, I1 dotted, I2
-#     dashed. -->
+#     dashed.  The physical-cell roles are solid and transparent: hatched,
+#     a boundary cell and a tap both read as grey hatching at normal zoom;
+#     solid they are teal and green, and "transparent" lets the routing
+#     over them show through. -->
 @KL_METAL_HUES = ( "#4a6cff", "#ff3a3a", "#30d030", "#ffd700", "#ff48ff", "#00e0e0",
                    "#ff8c00", "#9a6cff", "#ff6eb4", "#b4ff50", "#40a0ff", "#c8c8c8" );
 %KL_ROLE_STYLE = (
@@ -111,10 +114,10 @@ $KL_SIF_DEFAULT = "/tools_vendor/FOSS/klayout/0.30.5/klayout.sif";
   regions   => { name => "regions",                color => "#50a0e0", dither => "I11", width => 1, line => "I2" },
   stdcell   => { name => "std-cell outline",       color => "#5a82b4", dither => "I1", width => 1 },
   block     => { name => "block outline",          color => "#e6c35a", dither => "I1", width => 2 },
-  boundary  => { name => "boundary / end-cap",     color => "#20b4b4", dither => "I4", width => 1 },
-  corner    => { name => "corner",                 color => "#e040e0", dither => "I0", width => 1 },
-  tap       => { name => "tap",                    color => "#40d040", dither => "I12", width => 1 },
-  wall      => { name => "wall",                   color => "#e0c000", dither => "I8", width => 1 },
+  boundary  => { name => "boundary / end-cap",     color => "#20b4b4", dither => "I0", width => 1, transparent => 1 },
+  corner    => { name => "corner",                 color => "#e040e0", dither => "I0", width => 1, transparent => 1 },
+  tap       => { name => "tap",                    color => "#40d040", dither => "I0", width => 1, transparent => 1 },
+  wall      => { name => "wall",                   color => "#e0c000", dither => "I0", width => 1, transparent => 1 },
   fill      => { name => "filler / decap",         color => "#7878c8", dither => "I3", width => 1 },
   row_n     => { name => "rows N/FN",              color => "#646464", dither => "I1", width => 1, line => "I1" },
   row_s     => { name => "rows FS/S",              color => "#505050", dither => "I1", width => 1, line => "I2" },
@@ -235,8 +238,15 @@ sub dbfKlOpenCommand {
     }
     close($fh);
   }
-  my $binds = join("", map { " --bind $_" } sort keys %root);
-  return "apptainer exec$binds $sif klayout -nn $lyt -l $lyp -s " . join(" ", @files);
+  #<!-- a clean environment, X passed in by hand: the host's environment
+  #     leaking into the container keeps Qt from loading its X platform
+  #     plugin, and KLayout never opens.  The same set the tile kit's viewer
+  #     uses; $DISPLAY and $XAUTHORITY are left for the shell, so the line
+  #     can be pasted as it is -->
+  my $binds = join(",", "/tmp/.X11-unix", sort keys %root);
+  return "apptainer exec --cleanenv --env DISPLAY=\$DISPLAY --env XAUTHORITY=\${XAUTHORITY:-\$HOME/.Xauthority}" .
+         " --env QT_X11_NO_MITSHM=1 --env QT_XCB_GL_INTEGRATION=none --env HOME=/tmp" .
+         " --bind $binds $sif klayout -nn $lyt -l $lyp -s " . join(" ", @files);
 }
 
 #<!-- a whole file, undef when it cannot be read -->
@@ -256,11 +266,17 @@ sub dbfKlWriteTileLyt {
   require Cwd;
   my $txt = &dbfKlSlurp($nodeLyt);
   if ( ! defined $txt || $txt !~ m{</lef-files>} ) { print "ERROR-PAR-WR_KL : 025 : $nodeLyt is not a node .lyt from write_klayout\n"; return 0; }
-  my @add = ();
+  #<!-- by real path, against the node's own LEFs too: a tile's macro LEFs
+  #     can include one the node already lists (a memory), and KLayout would
+  #     read its macros twice -->
+  my %have = map { ( Cwd::abs_path($_) || $_ ) => 1 } ( $txt =~ m{<lef-files>([^<]*)</lef-files>}g );
+  my ($dup, @add) = (0);
   foreach my $l ( split(/[,\s]+/, $extra) ) {
     next if ( $l eq "" );
     if ( ! -r $l ) { print "ERROR-PAR-WR_KL : 026 : cannot read $l\n"; return 0; }
-    push(@add, Cwd::abs_path($l));
+    my $p = Cwd::abs_path($l);
+    if ( $have{$p}++ ) { $dup++; next; }
+    push(@add, $p);
   }
   my $ins = join("", map { my $p = $_; $p =~ s/&/&amp;/g; $p =~ s/</&lt;/g; "   <lef-files>$p</lef-files>\n" } @add);
   $txt =~ s{(.*</lef-files>\n)}{$1$ins}s;
@@ -269,7 +285,8 @@ sub dbfKlWriteTileLyt {
   open(my $out, '>', $file) or do { print "ERROR-PAR-WR_KL : 027 : cannot write $file\n"; return 0; };
   print $out $txt;
   close($out);
-  printf("INFO-PAR-WR_KL : 028 : %s: %s plus %d LEF(s)\n", $file, $nodeLyt, scalar(@add));
+  printf("INFO-PAR-WR_KL : 028 : %s: %s plus %d LEF(s)%s\n", $file, $nodeLyt, scalar(@add),
+         $dup ? ", $dup already listed and left out" : "");
   return 1;
 }
 
@@ -319,7 +336,7 @@ sub dbfKlProps {
   $s .= "$ind<line-style>" . ( $e->{line} || "I0" ) . "</line-style>\n";
   $s .= "$ind<valid>true</valid>\n";
   $s .= "$ind<visible>" . ( $e->{hidden} ? "false" : "true" ) . "</visible>\n";
-  $s .= "$ind<transparent>false</transparent>\n";
+  $s .= "$ind<transparent>" . ( $e->{transparent} ? "true" : "false" ) . "</transparent>\n";
   $s .= "$ind<width>" . ( $e->{width} || 1 ) . "</width>\n";
   $s .= "$ind<marked>false</marked>\n$ind<xfill>false</xfill>\n$ind<animation>0</animation>\n";
   my $n = $e->{name}; $n =~ s/&/&amp;/g; $n =~ s/</&lt;/g; $n =~ s/>/&gt;/g;
@@ -433,14 +450,16 @@ sub dbfKlWriteLyt {
   require Cwd;
   my @lefs = ();
   my %seen = ();
+  #<!-- every file read_lef read, whatever its name: read_lef records each
+  #     as [file, -tech mode] (a CDL read records [file] alone).  This took
+  #     names matching .lef before, and a node whose tech LEF is a .tlef got
+  #     a .lyt with no technology in it.  KLayout 0.30.5 reads a .tlef and a
+  #     gzipped LEF from lef-files as they are (checked). -->
   foreach my $f ( $GLOBAL->dbfGlobalGetFileName ) {
-    my $p = ref($f) ? $f->[0] : $f;
-    #<!-- a read_lef --file_list registers the list, not its LEFs: said,
-    #     not dropped silently -- KLayout would draw those cells empty -->
-    if ( ! defined $p || $p !~ m/\.lef(\.gz)?$/i || ! -r $p ) {
-      print "WARN-PAR-WR_KL : 018 : $p is not a readable .lef, left out of $file\n" if ( defined $p && $p ne "" );
-      next;
-    }
+    next unless ( ref($f) eq 'ARRAY' && @$f == 2 && defined $f->[1] );
+    my $p = $f->[0];
+    next unless ( defined $p && $p ne "" );
+    if ( ! -r $p ) { print "WARN-PAR-WR_KL : 018 : $p, read by read_lef, is not there now: left out of $file\n"; next; }
     $p = Cwd::abs_path($p);
     push(@lefs, $p) unless ( $seen{$p}++ );
   }

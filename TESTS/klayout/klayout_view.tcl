@@ -5,5 +5,5 @@ read_config_file -config klayout.config -foundary nangate -technode 45nm -layer 
 read_lef -lef ../rowstart/tall.lef
 read_lef -lef ../physcells/phys.lef
 read_lef -lef ../physwall/wall.lef
-write_klayout -def klayout.filled.def.gz -overlay klayout.overlay.gds --tracks -extra_lef ../fixed_fp/testram.lef -tile_lyt klayout.tile.lyt
+write_klayout -def klayout.filled.def.gz -overlay klayout.overlay.gds --tracks -extra_lef ../fixed_fp/testram.lef,../physwall/wall.lef -tile_lyt klayout.tile.lyt
 exit

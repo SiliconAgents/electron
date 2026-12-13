@@ -1241,7 +1241,9 @@ nangate_fill: nangate_physcells
 # reader's layer numbers, LEF pins apart from DEF pins) and the palette (.lyp,
 # cell interiors hidden).  Per design, an overlay GDS of what KLayout's DEF
 # reader leaves out: cell outlines by role, rows, tracks; and a tile .lyt
-# adding the tile's macro LEF.  On nangate_physwall's floorplan (every
+# adding the tile's macro LEF (and not again one the node has).  The node's
+# tech LEF is a .tlef (the Nangate LEF's technology half): before, a .lyt
+# left it out.  On nangate_physwall's floorplan (every
 # physical-cell role, rows cut around a block), placed and filled by
 # def_fill; the config gets a "display" block and the "klayout" key.  The
 # node and overlay steps read only the config and the LEFs; the overlay step
@@ -1253,23 +1255,26 @@ nangate_fill: nangate_physcells
 # exist.
 nangate_klayout:
 	mkdir -p workarea/klayout_node
-	python3 -c "import json; c = json.load(open('physwall/physwall.config')); g = c['nangate']['node'][0]['files'][0]; g['display'] = {'hide': ['*.LABEL'], 'group': {'lower': ['metal1', 'via1', 'metal2']}}; g['cell-families']['ng45']['klayout'] = {'lyt': '\$$ELECTRON_HOME/TESTS/workarea/klayout_node/ng45.lyt', 'lyp': '\$$ELECTRON_HOME/TESTS/workarea/klayout_node/ng45.lyp'}; json.dump(c, open('workarea/klayout.config', 'w'), indent=1)"
+	awk '/^MACRO/{exit} {print} END{print "END LIBRARY"}' $(NG_LEF) > workarea/klayout_node/ng45.tlef
+	python3 -c "import json; c = json.load(open('physwall/physwall.config')); g = c['nangate']['node'][0]['files'][0]; g['tech'] = '\$$ELECTRON_HOME/TESTS/workarea/klayout_node/ng45.tlef'; g['display'] = {'hide': ['*.LABEL'], 'group': {'lower': ['metal1', 'via1', 'metal2']}}; g['cell-families']['ng45']['klayout'] = {'lyt': '\$$ELECTRON_HOME/TESTS/workarea/klayout_node/ng45.lyt', 'lyp': '\$$ELECTRON_HOME/TESTS/workarea/klayout_node/ng45.lyp'}; json.dump(c, open('workarea/klayout.config', 'w'), indent=1)"
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../klayout/klayout.tcl > klayout.log 2>&1
 	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/klayout.log || { echo "nangate_klayout: the placement did not legalize, see workarea/klayout.log"; exit 1; }
 	cd workarea && python3 $(ELECTRON)/3RDBIN/def_fill klayout.def klayout.filled.def.gz --lef ../$(NG_LEF) --lef ../rowstart/tall.lef --lef ../physcells/phys.lef --lef ../physwall/wall.lef --config klayout.config --family ng45 > klayout_fill.log
 	rm -f workarea/klayout_node/ng45.lyt workarea/klayout_node/ng45.lyp workarea/klayout.overlay.gds workarea/klayout.tile.lyt workarea/klayout.refused.gds
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../klayout/klayout_node.tcl > klayout_node.log 2>&1
 	grep -q "INFO-PAR-WR_KL : 006 : klayout_node/ng45.lyp: 10 routing and 9 cut layer(s), with the config's display exceptions, cell interiors hidden" workarea/klayout_node.log || { echo "nangate_klayout: no .lyp, or the display block was not read, see workarea/klayout_node.log"; exit 1; }
-	grep -q "INFO-PAR-WR_KL : 010 : klayout_node/ng45.lyt: 4 LEF(s), LEF macro geometry on, 163 layer(s) mapped, DBU 0.00025 um" workarea/klayout_node.log || { echo "nangate_klayout: no .lyt, or not every layer mapped, see workarea/klayout_node.log"; exit 1; }
+	grep -q "INFO-PAR-WR_KL : 010 : klayout_node/ng45.lyt: 5 LEF(s), LEF macro geometry on, 163 layer(s) mapped, DBU 0.00025 um" workarea/klayout_node.log || { echo "nangate_klayout: no .lyt, or not every layer mapped, see workarea/klayout_node.log"; exit 1; }
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../klayout/klayout_view.tcl > klayout_view.log 2>&1
 	grep -q "INFO-PAR-WR_KL : 015 : klayout.overlay.gds: 42 stdcell, 1 block, 152 boundary, 8 corner, 58 tap, 35 wall, [1-9][0-9]* fill, 102 rows, 1434 tracks$$" workarea/klayout_view.log || { echo "nangate_klayout: the overlay is not what nangate_physwall's floorplan holds, see workarea/klayout_view.log"; grep WR_KL workarea/klayout_view.log; exit 1; }
 	grep -q "INFO-PAR-WR_KL : 024 : overlay only; node files from the config" workarea/klayout_view.log || { echo "nangate_klayout: the overlay step did not take the config's node files"; exit 1; }
-	grep -q "INFO-PAR-WR_KL : 007 : open: apptainer exec --bind /proj_pd .*klayout.sif klayout -nn klayout.tile.lyt -l .*/klayout_node/ng45.lyp -s klayout.filled.def.gz klayout.overlay.gds$$" workarea/klayout_view.log || { echo "nangate_klayout: the command line to open it was not printed"; grep "WR_KL : 007" workarea/klayout_view.log; exit 1; }
+	grep -q "INFO-PAR-WR_KL : 028 : klayout.tile.lyt: .* plus 1 LEF(s), 1 already listed and left out" workarea/klayout_view.log || { echo "nangate_klayout: the tile .lyt did not drop the LEF the node already has"; exit 1; }
+	grep -qF 'INFO-PAR-WR_KL : 007 : open: apptainer exec --cleanenv --env DISPLAY=$$DISPLAY --env XAUTHORITY=$${XAUTHORITY:-$$HOME/.Xauthority} --env QT_X11_NO_MITSHM=1 --env QT_XCB_GL_INTEGRATION=none --env HOME=/tmp --bind /tmp/.X11-unix,/proj_pd ' workarea/klayout_view.log || { echo "nangate_klayout: the open command lacks the clean X environment"; grep "WR_KL : 007" workarea/klayout_view.log; exit 1; }
+	grep -q "INFO-PAR-WR_KL : 007 : open: apptainer exec .*klayout.sif klayout -nn klayout.tile.lyt -l .*/klayout_node/ng45.lyp -s klayout.filled.def.gz klayout.overlay.gds$$" workarea/klayout_view.log || { echo "nangate_klayout: the command line to open it was not printed"; grep "WR_KL : 007" workarea/klayout_view.log; exit 1; }
 	! grep -E "WARN-PAR-WR_KL|ERROR-PAR-WR_KL" workarea/klayout_node.log workarea/klayout_view.log || { echo "nangate_klayout: write_klayout warned"; exit 1; }
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../klayout/klayout_refuse.tcl > klayout_refuse.log 2>&1
 	grep -q "ERROR-PAR-WR_KL : 021 : no -lyt/-lyp and the cell family has no" workarea/klayout_refuse.log || { echo "nangate_klayout: a config with no klayout key was not refused"; exit 1; }
 	test ! -e workarea/klayout.refused.gds || { echo "nangate_klayout: refused, but wrote an overlay"; exit 1; }
-	python3 klayout/check_klayout.py workarea/klayout_node/ng45.lyt workarea/klayout_node/ng45.lyp workarea/klayout.overlay.gds workarea/klayout.filled.def.gz workarea/klayout.config ng45 workarea/klayout.tile.lyt fixed_fp/testram.lef $(NG_LEF) rowstart/tall.lef physcells/phys.lef physwall/wall.lef
+	python3 klayout/check_klayout.py workarea/klayout_node/ng45.lyt workarea/klayout_node/ng45.lyp workarea/klayout.overlay.gds workarea/klayout.filled.def.gz workarea/klayout.config ng45 workarea/klayout.tile.lyt fixed_fp/testram.lef workarea/klayout_node/ng45.tlef $(NG_LEF) rowstart/tall.lef physcells/phys.lef physwall/wall.lef
 
 # The power grid's input and, with PYSPARK, the grid itself.  write_sgraph
 # --physical_only on nangate_l_die's placement (rows, both fixed macros, every
