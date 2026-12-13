@@ -826,7 +826,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_portline nangate_fill nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1115,6 +1115,19 @@ nangate_rowstart:
 	grep "LEGAL : 054" workarea/rowstart_inc.log | tail -1 | grep -q "already legal and kept, 0 moved" || { echo "nangate_rowstart: --incremental left cells to move"; grep "LEGAL : 05[45]" workarea/rowstart_inc.log; exit 1; }
 	python3 rowstart/check_rowstart.py workarea/rowstart.inc.def $(NG_LEF) rowstart/tall.lef --rule tallStartN=N,tallStartFS=FS
 	@echo "nangate_rowstart: $$(grep -oE '[0-9]+ multi-row cell\(s\) were on a row of the wrong orientation' workarea/rowstart_inc.log) -- moved back; legal"
+
+# Ports and wires declared several to a line ("input a; input b; output z;
+# inout t1, t2;").  read_verilog read a statement up to a line ending in ";"
+# and its port parsing takes one declaration per statement, so such a line
+# gave ports named "inout", "b;", "wire[0]" -- 30 of them on this module,
+# against its 9.  The DEF's PINS and the written netlist's port declarations
+# must be exactly the declared ones, with their directions.
+nangate_portline:
+	mkdir -p workarea
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../portline/portline.tcl > portline.log 2>&1
+	test "$$(sed -n '/^PINS/,/^END PINS/p' workarea/portline.def | awk '/^- /{print $$2":"$$8}' | sort | tr '\n' ' ')" = "a:input b:input bus[0]:output bus[1]:output bus[2]:output bus[3]:output t1:inout t2:inout z:output " || { echo "nangate_portline: wrong PINS:"; sed -n '/^PINS/,/^END PINS/p' workarea/portline.def; exit 1; }
+	test "$$(grep -E '^(input|output|inout) ' workarea/portline.out.v | sort | tr '\n' ' ')" = "inout t1; inout t2; input a; input b; output [3:0] bus; output z; " || { echo "nangate_portline: wrong port declarations in the written netlist"; grep -E '^(input|output|inout) ' workarea/portline.out.v; exit 1; }
+	@echo "nangate_portline: 9 pins, as declared, from declarations several to a line"
 
 # The rows of multi-row sites, held by the floorplan.  rowstart.config is the
 # nangate entry with one cell family whose row-start names tall.lef's two
