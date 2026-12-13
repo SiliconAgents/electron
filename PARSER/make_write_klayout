@@ -1,0 +1,698 @@
+#<!-- write_klayout: view an electron DEF in KLayout.
+#
+#       apptainer exec <klayout.sif> klayout -nn <node.lyt> -l <node.lyp> -s <design.def> <overlay.gds>
+#
+#     Two kinds of file:
+#       node files, made once per node and cell family by whoever owns the
+#       library config, and named in the family's "klayout" key
+#       ({"lyt": <path>, "lyp": <path>}):
+#         -lyt    a KLayout technology for the node: the LEFs electron read,
+#                 LEF macros as LEF geometry, a layer map, and the .lyp.
+#         -lyp    the layer properties -- the palette, keyed by role and
+#                 never by PDK: metal n and via n by their place in the tech
+#                 LEF's routing and cut order, the die outline hollow,
+#                 placement blockage hatched, pins, cell outlines, the
+#                 physical-cell roles, rows and tracks faint.  For a black
+#                 background, in the spirit of a P&R tool's default scheme.
+#       per design:
+#         -overlay  a GDS of what KLayout's DEF reader does not give: it puts
+#                 every cell outline on one layer (OUTLINE, with the die),
+#                 and does not import ROW or TRACKS at all.  The overlay has
+#                 the -def's components on a layer per role (standard cell,
+#                 block, and the physical cells by the role the cell family's
+#                 "physical-cells" recipe gives them: boundary, corner, tap,
+#                 wall, fill), its rows (each ROW record, so a cut row shows
+#                 as its segments, with a mark for its orientation) and, with
+#                 --tracks, its tracks.  Integer DBU of the DEF's own UNITS.
+#         -tile_lyt  with -extra_lef: the node .lyt plus a tile's own LEFs
+#                 (its hard macros), nothing else changed.
+#
+#     The overlay's layers are fixed numbers (%KL_OVERLAY, 9100-9130; tracks
+#     9130/<routing index>), and the node .lyp always names all of them, so
+#     an overlay written later matches node files written earlier.  The node
+#     files have to be made again when: the tech LEF's layers change (the
+#     layer map, the colours and the track datatypes follow its order); the
+#     family's cell LEFs change (the .lyt lists them); the palette or the
+#     layer map here changes; the config's "display" block changes; or the
+#     node's DEFs use finer UNITS than the .lyt's DBU (KLayout warns and
+#     rounds to its DBU).
+#
+#     Why a technology and not just a .lyp, both found on KLayout 0.30.5:
+#     - its LEF/DEF reader numbers the layers itself -- the LEF's layers 1..n
+#       in LEF order, the rest (OUTLINE, PLACEMENT_BLK) in the order the DEF
+#       first uses them -- and a .lyp source given by name alone ("OUTLINE")
+#       does not match a layer that has a number.  So the numbers are pinned
+#       by a layer map in the .lyt, and the .lyp names layer/datatype.
+#     - with its default macro resolution a LEF macro that has a FOREIGN
+#       statement -- every production standard-cell LEF -- comes in as an
+#       empty ghost cell: the DEF shows the die, blockages, pins and routing
+#       and not one cell.  The .lyt reads them as LEF geometry.
+#     - a .lyp has no background colour: KLayout ignores a <background-color>
+#       in it.  The background is the viewer's own setting.
+#
+#     Cell interiors hidden by default.  Read as LEF geometry, every
+#     standard cell brings its pin and obstruction shapes, and on a placed
+#     block they cover the whole core in dense texture.  The .lyt puts a LEF
+#     macro's pins and labels on their own purposes (.LEFPIN 6, .LEFLABEL 7)
+#     apart from the DEF's pins (.PIN 2, .LABEL 1); the .lyp hides those and
+#     the obstructions (.OBS, LEF only), so a cell shows as its hollow
+#     outline and the DEF's routing, pins and blockages stay.  They are one
+#     click away in KLayout's layer list; --show_cell_interiors writes them
+#     visible.
+#
+#     Layer names, as the reader makes them: routing and vias on the LEF
+#     layer's name; DEF pins <layer>.PIN, DEF labels <layer>.LABEL, LEF
+#     obstructions <layer>.OBS, DEF routing blockages <layer>.BLK, fills
+#     <layer>.FILL (its default datatypes 2, 1, 3, 4, 5; 0 for routing); LEF
+#     pins and labels .LEFPIN / .LEFLABEL (by default .PIN / .LABEL); the die
+#     and the cell outlines OUTLINE, placement blockages PLACEMENT_BLK,
+#     regions REGIONS.  The map keeps those names and datatypes, numbers a LEF
+#     layer by its place in electron's LEF order (1..n, as the reader would)
+#     and puts the three DEF-only layers at 9000-9002.  The .lyp names DEF
+#     layers @1 and overlay layers @2: the DEF first.
+#
+#     Per-node exceptions, never colours: a "display" block in the config's
+#     file group (next to "cell-families"), read when present --
+#       "display": { "hide":  ["*.LABEL", "via0*"],
+#                    "group": { "local": ["metal1", "via1", "metal2"] } }
+#     hide: globs on the .lyp entry names, hidden at start; group: routing and
+#     cut layers listed together under one group instead of one each. -->
+
+#<!-- datatypes per purpose, and the layers only a DEF has -->
+%KL_PURPOSE_DT = ( "" => 0, ".LABEL" => 1, ".PIN" => 2, ".OBS" => 3, ".BLK" => 4, ".FILL" => 5,
+                   ".LEFPIN" => 6, ".LEFLABEL" => 7 );
+%KL_DEF_ONLY = ( OUTLINE => 9000, PLACEMENT_BLK => 9001, REGIONS => 9002 );
+#<!-- overlay layer numbers: GDS layer / datatype; tracks take the routing
+#     layer's index as their datatype -->
+%KL_OVERLAY = (
+  stdcell  => [9100, 0], block => [9101, 0],
+  boundary => [9110, 0], corner => [9111, 0], tap => [9112, 0], wall => [9113, 0], fill => [9114, 0],
+  row_n    => [9120, 0], row_s => [9120, 1], row_mark => [9121, 0], row_other => [9122, 0],
+  track    => [9130, 0],
+);
+#<!-- the viewer the open command names: KLayout in a container, or
+#     $ELECTRON_KLAYOUT_SIF -->
+$KL_SIF_DEFAULT = "/tools_vendor/FOSS/klayout/0.30.5/klayout.sif";
+#<!-- the palette, for a black background.  Metal colours by routing index,
+#     after a P&R tool's default scheme as remembered, not copied from any
+#     file: blue, red, green, yellow, magenta, cyan, orange, violet, pink,
+#     lime, then round again.  A via is a lighter tint of the metal under
+#     it, solid.  Dither patterns are KLayout's built-in indices, as 0.30.5
+#     draws them: I0 solid, I1 hollow, I3 sparse dots, I4 / I8 left / right
+#     hatched, I7 / I11 the same sparse and strong, I12 cross hatched, I15
+#     cross hatched sparse and strong.  The light ones (I5, I9, I13) come out
+#     grey on black and are not used.  Line styles I0 solid, I1 dotted, I2
+#     dashed.  The physical-cell roles are solid and transparent: hatched,
+#     a boundary cell and a tap both read as grey hatching at normal zoom;
+#     solid they are teal and green, and "transparent" lets the routing
+#     over them show through. -->
+@KL_METAL_HUES = ( "#4a6cff", "#ff3a3a", "#30d030", "#ffd700", "#ff48ff", "#00e0e0",
+                   "#ff8c00", "#9a6cff", "#ff6eb4", "#b4ff50", "#40a0ff", "#c8c8c8" );
+%KL_ROLE_STYLE = (
+  die       => { name => "die and cell outlines",  color => "#e6e6e6", dither => "I1", width => 2 },
+  placeblk  => { name => "placement blockage",     color => "#e08040", dither => "I7", width => 1 },
+  regions   => { name => "regions",                color => "#50a0e0", dither => "I11", width => 1, line => "I2" },
+  stdcell   => { name => "std-cell outline",       color => "#5a82b4", dither => "I1", width => 1 },
+  block     => { name => "block outline",          color => "#e6c35a", dither => "I1", width => 2 },
+  boundary  => { name => "boundary / end-cap",     color => "#20b4b4", dither => "I0", width => 1, transparent => 1 },
+  corner    => { name => "corner",                 color => "#e040e0", dither => "I0", width => 1, transparent => 1 },
+  tap       => { name => "tap",                    color => "#40d040", dither => "I0", width => 1, transparent => 1 },
+  wall      => { name => "wall",                   color => "#e0c000", dither => "I0", width => 1, transparent => 1 },
+  fill      => { name => "filler / decap",         color => "#7878c8", dither => "I3", width => 1 },
+  row_n     => { name => "rows N/FN",              color => "#646464", dither => "I1", width => 1, line => "I1" },
+  row_s     => { name => "rows FS/S",              color => "#505050", dither => "I1", width => 1, line => "I2" },
+  row_mark  => { name => "row orientation",        color => "#787878", dither => "I0", width => 1 },
+  row_other => { name => "rows of other sites",    color => "#646464", dither => "I1", width => 1, line => "I1", hidden => 1 },
+);
+
+sub write_klayout {
+my $noOfArguments = @_;
+if ( $noOfArguments < 2 || $_[0] eq '-h' || $_[0] eq '-help' ) {
+  print "Usage : write_klayout -lyt <node.lyt> -lyp <node.lyp> [--show_cell_interiors]\n";
+  print "        write_klayout -def <design.def[.gz]> -overlay <overlay.gds> [--tracks] [--no_std_cells]\n";
+  print "                      [-lyt <node.lyt> -lyp <node.lyp>] [-extra_lef <lef>[,<lef>...] -tile_lyt <tile.lyt>]\n";
+  print "        -lyt -lyp  the node files: KLayout technology (the LEFs read, LEF macro geometry, a layer\n";
+  print "                   map) and palette.  Made once per node and family; the family's \"klayout\" key\n";
+  print "                   in the library config names them for later runs\n";
+  print "        --show_cell_interiors  LEF pins and obstructions inside cells visible (hidden by default)\n";
+  print "        -overlay   a GDS for -def: cell outlines on a layer per role (the cell family's\n";
+  print "                   physical-cells recipe), rows with their orientation, --tracks the tracks.\n";
+  print "                   Without -lyt/-lyp, only the overlay; the open command uses the config's files\n";
+  print "        -extra_lef -tile_lyt  a tile's own LEFs (hard macros) added to the node .lyt\n";
+  print "        --no_std_cells  leave standard (non-physical) cells out of the overlay\n";
+  print "        Open:  apptainer exec <klayout.sif> klayout -nn <lyt> -l <lyp> -s <design.def> <overlay.gds>\n";
+  return;
+}
+my ($lyp, $def, $gds, $lyt, $tracks, $noStd, $interiors, $extra, $tileLyt) = ("", "", "", "", 0, 0, 0, "", "");
+for ( my $i = 0 ; $i < $noOfArguments ; $i++ ) {
+  if    ( $_[$i] eq "-lyp" )           { $lyp = $_[++$i]; }
+  elsif ( $_[$i] eq "-def" )           { $def = $_[++$i]; }
+  elsif ( $_[$i] eq "-overlay" )       { $gds = $_[++$i]; }
+  elsif ( $_[$i] eq "-lyt" )           { $lyt = $_[++$i]; }
+  elsif ( $_[$i] eq "-extra_lef" )     { $extra = $_[++$i]; }
+  elsif ( $_[$i] eq "-tile_lyt" )      { $tileLyt = $_[++$i]; }
+  elsif ( $_[$i] eq "--tracks" )       { $tracks = 1; }
+  elsif ( $_[$i] eq "--no_std_cells" ) { $noStd = 1; }
+  elsif ( $_[$i] eq "--show_cell_interiors" ) { $interiors = 1; }
+  else  { print "WARN-PAR-WR_KL : 001 : invalid option $_[$i]\n"; }
+}
+if ( ( $lyp eq "" ) != ( $lyt eq "" ) ) { print "ERROR-PAR-WR_KL : 002 : -lyt and -lyp go together\n"; return; }
+if ( ( $def eq "" ) != ( $gds eq "" ) ) { print "ERROR-PAR-WR_KL : 003 : -def and -overlay go together\n"; return; }
+if ( ( $extra eq "" ) != ( $tileLyt eq "" ) ) { print "ERROR-PAR-WR_KL : 019 : -extra_lef and -tile_lyt go together\n"; return; }
+if ( $lyt eq "" && $def eq "" ) { print "ERROR-PAR-WR_KL : 020 : nothing to write: give -lyt/-lyp (node files) or -def/-overlay\n"; return; }
+if ( $def ne "" && ! -r $def ) { print "ERROR-PAR-WR_KL : 004 : cannot read $def\n"; return; }
+#<!-- no -lyt/-lyp: the node files the config names, which must exist --
+#     an overlay nobody can open with the right palette is no use -->
+my $writeNode = ( $lyt ne "" );
+if ( ! $writeNode ) {
+  ($lyt, $lyp) = ( $FAMILY_KLAYOUT{lyt} || "", $FAMILY_KLAYOUT{lyp} || "" );
+  if ( $lyt eq "" || $lyp eq "" ) {
+    print "ERROR-PAR-WR_KL : 021 : no -lyt/-lyp and the cell family has no \"klayout\": {\"lyt\": ..., \"lyp\": ...} in the\n";
+    print "ERROR-PAR-WR_KL : 021 : library config (read_config_file -cell_family): make the node files with\n";
+    print "ERROR-PAR-WR_KL : 021 : write_klayout -lyt <node.lyt> -lyp <node.lyp> and name them there\n";
+    return;
+  }
+  foreach my $f ( $lyt, $lyp ) {
+    if ( ! -r $f ) { print "ERROR-PAR-WR_KL : 022 : the config's KLayout node file $f is not there\n"; return; }
+  }
+}
+
+#<!-- every LEF layer numbered by its place in the LEF order, 1..n; the
+#     routing and cut layers indexed apart -- a cut takes the index of the
+#     routing layer under it (a contact below the first metal: 0) -->
+my @order = sort { $PTDB{$a}->dbTechGetLayerNum <=> $PTDB{$b}->dbTechGetLayerNum } keys %PTDB;
+my (@routing, @cuts, %rIdx, %num);
+for ( my $i = 0 ; $i < @order ; $i++ ) {
+  my $l = $order[$i];
+  $num{$l} = $i + 1;
+  my $t = uc( $PTDB{$l}->dbTechGetLayerType || "" );
+  if    ( $t eq "ROUTING" ) { $rIdx{$l} = scalar(@routing); push(@routing, $l); }
+  elsif ( $t eq "CUT" )     { push(@cuts, [ $l, scalar(@routing) ]); }
+}
+if ( ! @routing ) { print "ERROR-PAR-WR_KL : 005 : no routing layer: read the tech LEF first\n"; return; }
+
+my %ovr = ();
+if ( $gds ne "" ) {
+  my $r = &dbfKlWriteOverlay($def, $gds, $tracks, $noStd, \%rIdx);
+  return unless ( $r );
+  %ovr = %$r;
+}
+if ( $writeNode ) {
+  my $disp = &dbfKlDisplayConfig;
+  &dbfKlWriteLyp($lyp, \@routing, \@cuts, \%num, $disp, $interiors) or return;
+  printf("INFO-PAR-WR_KL : 006 : %s: %d routing and %d cut layer(s)%s%s\n", $lyp, scalar(@routing), scalar(@cuts),
+         ( %{$disp->{hide}} || %{$disp->{group}} ) ? ", with the config's display exceptions" : "",
+         $interiors ? ", cell interiors shown" : ", cell interiors hidden");
+  &dbfKlWriteLyt($lyt, $lyp, $ovr{units}, \@order, \%num) or return;
+} else {
+  #<!-- an overlay for node files made earlier: every layer it has must be
+  #     one their .lyp names, or they are older than this overlay -->
+  my $txt = &dbfKlSlurp($lyp);
+  $txt = "" unless ( defined $txt );
+  my @miss = grep { index($txt, "<source>$_\@2</source>") < 0 } @{$ovr{layers} || []};
+  if ( @miss ) {
+    print "WARN-PAR-WR_KL : 023 : $lyp does not name overlay layer(s) " . join(", ", @miss) . ": make the node files again\n";
+  }
+  print "INFO-PAR-WR_KL : 024 : overlay only; node files from the config: $lyt, $lyp\n";
+}
+my $openLyt = $lyt;
+if ( $tileLyt ne "" ) {
+  &dbfKlWriteTileLyt($tileLyt, $lyt, $extra) or return;
+  $openLyt = $tileLyt;
+}
+print "INFO-PAR-WR_KL : 007 : open: " . &dbfKlOpenCommand($openLyt, $lyp, $def ne "" ? ( $def, $gds ) : ( "<design.def>" )) . "\n";
+}#sub write_klayout
+
+#<!-- the open command: KLayout from its container, every absolute path's
+#     top directory bound (apptainer binds the home and the current
+#     directory by itself, not a project area) -->
+sub dbfKlOpenCommand {
+  my ($lyt, $lyp, @files) = @_;
+  my $sif = ( defined $ENV{ELECTRON_KLAYOUT_SIF} && $ENV{ELECTRON_KLAYOUT_SIF} ne "" ) ? $ENV{ELECTRON_KLAYOUT_SIF} : $KL_SIF_DEFAULT;
+  my %root = ();
+  foreach my $f ( $lyt, $lyp, @files ) { $root{$1} = 1 if ( $f =~ m{^(/[^/]+)/} && $1 ne "/tmp" ); }
+  #<!-- the .lyt names the LEFs and the .lyp by absolute path -->
+  if ( open(my $fh, '<', $lyt) ) {
+    while ( my $l = <$fh> ) {
+      foreach my $p ( $l =~ m{>(/[^<]+)<}g ) { $root{$1} = 1 if ( $p =~ m{^(/[^/]+)/} && $1 ne "/tmp" ); }
+    }
+    close($fh);
+  }
+  #<!-- a clean environment, X passed in by hand: the host's environment
+  #     leaking into the container keeps Qt from loading its X platform
+  #     plugin, and KLayout never opens.  The same set the tile kit's viewer
+  #     uses; $DISPLAY and $XAUTHORITY are left for the shell, so the line
+  #     can be pasted as it is -->
+  my $binds = join(",", "/tmp/.X11-unix", sort keys %root);
+  return "apptainer exec --cleanenv --env DISPLAY=\$DISPLAY --env XAUTHORITY=\${XAUTHORITY:-\$HOME/.Xauthority}" .
+         " --env QT_X11_NO_MITSHM=1 --env QT_XCB_GL_INTEGRATION=none --env HOME=/tmp" .
+         " --bind $binds $sif klayout -nn $lyt -l $lyp -s " . join(" ", @files);
+}
+
+#<!-- a whole file, undef when it cannot be read -->
+sub dbfKlSlurp {
+  my ($f) = @_;
+  open(my $fh, '<', $f) or return undef;
+  local $/;
+  my $t = <$fh>;
+  close($fh);
+  return $t;
+}
+
+#<!-- a tile's .lyt: the node's, with the tile's own LEFs added after the
+#     node's (its hard macros), so they come in as LEF geometry too -->
+sub dbfKlWriteTileLyt {
+  my ($file, $nodeLyt, $extra) = @_;
+  require Cwd;
+  my $txt = &dbfKlSlurp($nodeLyt);
+  if ( ! defined $txt || $txt !~ m{</lef-files>} ) { print "ERROR-PAR-WR_KL : 025 : $nodeLyt is not a node .lyt from write_klayout\n"; return 0; }
+  #<!-- by real path, against the node's own LEFs too: a tile's macro LEFs
+  #     can include one the node already lists (a memory), and KLayout would
+  #     read its macros twice -->
+  my %have = map { ( Cwd::abs_path($_) || $_ ) => 1 } ( $txt =~ m{<lef-files>([^<]*)</lef-files>}g );
+  my ($dup, @add) = (0);
+  foreach my $l ( split(/[,\s]+/, $extra) ) {
+    next if ( $l eq "" );
+    if ( ! -r $l ) { print "ERROR-PAR-WR_KL : 026 : cannot read $l\n"; return 0; }
+    my $p = Cwd::abs_path($l);
+    if ( $have{$p}++ ) { $dup++; next; }
+    push(@add, $p);
+  }
+  my $ins = join("", map { my $p = $_; $p =~ s/&/&amp;/g; $p =~ s/</&lt;/g; "   <lef-files>$p</lef-files>\n" } @add);
+  $txt =~ s{(.*</lef-files>\n)}{$1$ins}s;
+  my $name = $file; $name =~ s{.*/}{}; $name =~ s/\.lyt$//;
+  $txt =~ s{<name>[^<]*</name>}{<name>$name</name>};
+  open(my $out, '>', $file) or do { print "ERROR-PAR-WR_KL : 027 : cannot write $file\n"; return 0; };
+  print $out $txt;
+  close($out);
+  printf("INFO-PAR-WR_KL : 028 : %s: %s plus %d LEF(s)%s\n", $file, $nodeLyt, scalar(@add),
+         $dup ? ", $dup already listed and left out" : "");
+  return 1;
+}
+
+#<!-- the config's "display" block for the session's node, when it has one:
+#     { hide => {glob => 1}, group => {name => [layers]} } -->
+sub dbfKlDisplayConfig {
+  my %d = ( hide => {}, group => {}, groupOrder => [] );
+  return \%d unless ( defined $LIBCFG_FILE && $LIBCFG_FILE ne "" && -r $LIBCFG_FILE );
+  my $cfg = eval { &parse_config($LIBCFG_FILE) };
+  return \%d unless ( $cfg );
+  my $g = &dbfConfigFileGroup($cfg, $LIBCFG_FOUNDRY, $LIBCFG_NODE, $LIBCFG_LAYER);
+  return \%d unless ( $g && ref($g->{display}) eq 'HASH' );
+  my $D = $g->{display};
+  if ( ref($D->{hide}) eq 'ARRAY' ) { $d{hide}{$_} = 1 foreach ( @{$D->{hide}} ); }
+  if ( ref($D->{group}) eq 'HASH' ) {
+    foreach my $n ( sort keys %{$D->{group}} ) {
+      next unless ( ref($D->{group}{$n}) eq 'ARRAY' );
+      $d{group}{$n} = [ @{$D->{group}{$n}} ]; push(@{$d{groupOrder}}, $n);
+    }
+  }
+  return \%d;
+}
+
+#<!-- a glob matched against a name -->
+sub dbfKlGlob {
+  my ($glob, $s) = @_;
+  my $re = $glob; $re =~ s/([.+^\$()\[\]{}|\\])/\\$1/g; $re =~ s/\*/.*/g; $re =~ s/\?/./g;
+  return $s =~ m/^$re$/;
+}
+
+#<!-- a colour lightened towards white by $f (0..1) -->
+sub dbfKlTint {
+  my ($c, $f) = @_;
+  my @v = map { hex($_) } ( $c =~ m/^#(..)(..)(..)$/ );
+  return sprintf("#%02x%02x%02x", map { int($_ + ( 255 - $_ ) * $f + 0.5) } @v);
+}
+
+#<!-- one <properties> body -->
+sub dbfKlProps {
+  my ($ind, $e) = @_;
+  my $fill  = $e->{fill} || $e->{color};
+  my $s = "";
+  $s .= "$ind<frame-color>$e->{color}</frame-color>\n";
+  $s .= "$ind<fill-color>$fill</fill-color>\n";
+  $s .= "$ind<frame-brightness>0</frame-brightness>\n$ind<fill-brightness>0</fill-brightness>\n";
+  $s .= "$ind<dither-pattern>" . ( $e->{dither} || "I1" ) . "</dither-pattern>\n";
+  $s .= "$ind<line-style>" . ( $e->{line} || "I0" ) . "</line-style>\n";
+  $s .= "$ind<valid>true</valid>\n";
+  $s .= "$ind<visible>" . ( $e->{hidden} ? "false" : "true" ) . "</visible>\n";
+  $s .= "$ind<transparent>" . ( $e->{transparent} ? "true" : "false" ) . "</transparent>\n";
+  $s .= "$ind<width>" . ( $e->{width} || 1 ) . "</width>\n";
+  $s .= "$ind<marked>false</marked>\n$ind<xfill>false</xfill>\n$ind<animation>0</animation>\n";
+  my $n = $e->{name}; $n =~ s/&/&amp;/g; $n =~ s/</&lt;/g; $n =~ s/>/&gt;/g;
+  $s .= "$ind<name>$n</name>\n";
+  $s .= "$ind<source>$e->{source}</source>\n";
+  return $s;
+}
+
+sub dbfKlWriteLyp {
+  my ($file, $routing, $cuts, $num, $disp, $interiors) = @_;
+  my $hideIn = $interiors ? 0 : 1;
+  my @top = ();          # [entry] or [group name, [entries]]
+  my %R = %KL_ROLE_STYLE;
+  my $role = sub { my ($k, $src) = @_; return { %{$R{$k}}, source => $src }; };
+  push(@top, [ $role->("die",      "$KL_DEF_ONLY{OUTLINE}/0\@1") ]);
+  push(@top, [ $role->("placeblk", "$KL_DEF_ONLY{PLACEMENT_BLK}/0\@1") ]);
+  push(@top, [ $role->("regions",  "$KL_DEF_ONLY{REGIONS}/0\@1") ]);
+  my $ov = sub { my ($k) = @_; return $role->($k, "$KL_OVERLAY{$k}[0]/$KL_OVERLAY{$k}[1]\@2"); };
+  #<!-- a metal's entries: routing hatched, alternating direction by index
+  #     so two metals over each other cross; pins lighter, framed and cross
+  #     hatched; obstructions sparse dots (a cell LEF's OBS can cover the
+  #     whole cell); routing blockages strong cross hatch; labels, fills -->
+  my %layerEntries = ();
+  my @trackEntries = ();
+  my $src = sub { my ($l, $p) = @_; return "$num->{$l}/$KL_PURPOSE_DT{$p}\@1"; };
+  for ( my $i = 0 ; $i < @$routing ; $i++ ) {
+    my ($l, $c) = ( $routing->[$i], $KL_METAL_HUES[$i % @KL_METAL_HUES] );
+    $layerEntries{$l} = [
+      { name => $l,          source => $src->($l, ""),       color => $c, dither => ( $i % 2 ? "I8" : "I4" ), width => 1 },
+      { name => "$l.PIN",    source => $src->($l, ".PIN"),   color => &dbfKlTint($c, 0.35), dither => "I12", width => 2 },
+      { name => "$l.OBS",    source => $src->($l, ".OBS"),   color => $c, dither => "I3",  width => 1, hidden => $hideIn },
+      { name => "$l.BLK",    source => $src->($l, ".BLK"),   color => $c, dither => "I15", width => 1, line => "I2" },
+      { name => "$l.LABEL",  source => $src->($l, ".LABEL"), color => &dbfKlTint($c, 0.35), dither => "I1",  width => 1 },
+      { name => "$l.FILL",   source => $src->($l, ".FILL"),  color => $c, dither => "I3",  width => 1 },
+      { name => "$l.LEFPIN", source => $src->($l, ".LEFPIN"), color => &dbfKlTint($c, 0.35), dither => "I12", width => 1, hidden => $hideIn },
+      { name => "$l.LEFLABEL", source => $src->($l, ".LEFLABEL"), color => &dbfKlTint($c, 0.35), dither => "I1", width => 1, hidden => $hideIn },
+    ];
+    #<!-- tracks in a group of their own, not their metal's: KLayout splits
+    #     a group whose members come from two layouts into one per layout.
+    #     Always named, so an overlay with --tracks fits node files made
+    #     without one.  Hidden at start: ten layers of tracks at full view
+    #     are the same dense texture the cell interiors were -->
+    push(@trackEntries, { name => "tracks $l", source => "$KL_OVERLAY{track}[0]/$i\@2",
+                          color => $c, dither => "I1", width => 1, line => "I1", hidden => 1 });
+  }
+  foreach my $cu ( @$cuts ) {
+    my ($l, $below) = @$cu;
+    my $c = &dbfKlTint($KL_METAL_HUES[ ( $below > 0 ? $below - 1 : 0 ) % @KL_METAL_HUES ], 0.5);
+    $layerEntries{$l} = [
+      { name => $l,       source => $src->($l, ""),     color => $c, dither => "I0",  width => 1 },
+      { name => "$l.OBS", source => $src->($l, ".OBS"), color => $c, dither => "I3",  width => 1, hidden => $hideIn },
+      { name => "$l.LEFPIN", source => $src->($l, ".LEFPIN"), color => $c, dither => "I12", width => 1, hidden => $hideIn },
+      { name => "$l.BLK", source => $src->($l, ".BLK"), color => $c, dither => "I15", width => 1, line => "I2" },
+    ];
+  }
+  #<!-- stack order: the LEF's (metal 1, via 1, metal 2 ...); a config
+  #     group takes its layers out of it, in the place of the first -->
+  my @stack = ();
+  my @order = sort { $num->{$a} <=> $num->{$b} } keys %layerEntries;
+  my %inGroup = ();
+  foreach my $g ( @{$disp->{groupOrder}} ) { $inGroup{$_} = $g foreach ( grep { exists $layerEntries{$_} } @{$disp->{group}{$g}} ); }
+  my %groupDone = ();
+  foreach my $l ( @order ) {
+    if ( exists $inGroup{$l} ) {
+      my $g = $inGroup{$l};
+      next if ( $groupDone{$g}++ );
+      push(@stack, [ $g, [ map { @{$layerEntries{$_}} } grep { exists $layerEntries{$_} && $inGroup{$_} eq $g } @{$disp->{group}{$g}} ] ]);
+    } else {
+      push(@stack, [ $l, $layerEntries{$l} ]);
+    }
+  }
+  #<!-- the DEF's layers first, then the overlay's: KLayout lists them by
+  #     layout anyway -->
+  @top = ( @top, @stack );
+  push(@top, [ "cells", [ map { $ov->($_) } qw(stdcell block boundary corner tap wall fill) ] ]);
+  push(@top, [ "rows", [ map { $ov->($_) } qw(row_n row_s row_mark row_other) ] ]);
+  push(@top, [ "tracks", \@trackEntries ]) if ( @trackEntries );
+  #<!-- the config's hide globs -->
+  my @globs = sort keys %{$disp->{hide}};
+  my $hide = sub { my ($e) = @_; foreach my $g ( @globs ) { if ( &dbfKlGlob($g, $e->{name}) ) { $e->{hidden} = 1; last; } } };
+  foreach my $t ( @top ) { if ( @$t == 1 ) { $hide->($t->[0]); } else { $hide->($_) foreach ( @{$t->[1]} ); } }
+
+  open(my $fh, '>', $file) or do { print "ERROR-PAR-WR_KL : 008 : cannot write $file\n"; return 0; };
+  print $fh "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
+  print $fh "<!-- electron write_klayout: palette by role, for a black background; DEF layers \@1, the overlay \@2 -->\n";
+  print $fh "<layer-properties>\n";
+  foreach my $t ( @top ) {
+    if ( @$t == 1 ) { print $fh " <properties>\n" . &dbfKlProps("  ", $t->[0]) . " </properties>\n"; next; }
+    my ($gname, $members) = @$t;
+    print $fh " <properties>\n";
+    #<!-- a group node holds a name and nothing else: KLayout applies a
+    #     parent's colour and pattern to its members, so a group that set
+    #     them painted every layer in it alike -->
+    my $gn = $gname; $gn =~ s/&/&amp;/g; $gn =~ s/</&lt;/g; $gn =~ s/>/&gt;/g;
+    #<!-- (left out, not empty: an empty <width/> is a load error) -->
+    print $fh "  <valid>true</valid>\n  <visible>true</visible>\n  <name>$gn</name>\n  <source>*/*\@*</source>\n";
+    print $fh "  <group-members>\n" . &dbfKlProps("   ", $_) . "  </group-members>\n" foreach ( @$members );
+    print $fh " </properties>\n";
+  }
+  print $fh " <name/>\n</layer-properties>\n";
+  close($fh);
+  return 1;
+}
+
+#<!-- the technology: LEFs in the order electron read them, macros as LEF
+#     geometry, every layer the .lyp names pinned by the layer map, the
+#     .lyp -->
+sub dbfKlWriteLyt {
+  my ($file, $lyp, $units, $order, $num) = @_;
+  $units = $GLOBAL->dbfGlobalGetDBU unless ( $units );
+  require Cwd;
+  my @lefs = ();
+  my %seen = ();
+  #<!-- every file read_lef read, whatever its name: read_lef records each
+  #     as [file, -tech mode] (a CDL read records [file] alone).  This took
+  #     names matching .lef before, and a node whose tech LEF is a .tlef got
+  #     a .lyt with no technology in it.  KLayout 0.30.5 reads a .tlef and a
+  #     gzipped LEF from lef-files as they are (checked). -->
+  foreach my $f ( $GLOBAL->dbfGlobalGetFileName ) {
+    next unless ( ref($f) eq 'ARRAY' && @$f == 2 && defined $f->[1] );
+    my $p = $f->[0];
+    next unless ( defined $p && $p ne "" );
+    if ( ! -r $p ) { print "WARN-PAR-WR_KL : 018 : $p, read by read_lef, is not there now: left out of $file\n"; next; }
+    $p = Cwd::abs_path($p);
+    push(@lefs, $p) unless ( $seen{$p}++ );
+  }
+  my @map = ();
+  foreach my $l ( @$order ) {
+    foreach my $p ( sort { $KL_PURPOSE_DT{$a} <=> $KL_PURPOSE_DT{$b} } keys %KL_PURPOSE_DT ) {
+      push(@map, "'$l$p : $l$p ($num->{$l}/$KL_PURPOSE_DT{$p})'");
+    }
+  }
+  push(@map, "'$_ : $_ ($KL_DEF_ONLY{$_}/0)'") foreach ( sort { $KL_DEF_ONLY{$a} <=> $KL_DEF_ONLY{$b} } keys %KL_DEF_ONLY );
+  my $lypAbs = Cwd::abs_path($lyp);
+  my $name = $file; $name =~ s{.*/}{}; $name =~ s/\.lyt$//;
+  my $dbu = sprintf("%.10g", 1 / $units);
+  my $x = sub { my $s = $_[0]; $s =~ s/&/&amp;/g; $s =~ s/</&lt;/g; $s =~ s/>/&gt;/g; return $s; };
+  open(my $fh, '>', $file) or do { print "ERROR-PAR-WR_KL : 009 : cannot write $file\n"; return 0; };
+  print $fh "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<technology>\n";
+  print $fh " <name>" . $x->($name) . "</name>\n <description>electron write_klayout</description>\n";
+  print $fh " <dbu>$dbu</dbu>\n";
+  print $fh " <layer-properties_file>" . $x->($lypAbs) . "</layer-properties_file>\n";
+  print $fh " <add-other-layers>true</add-other-layers>\n";
+  print $fh " <reader-options>\n  <lefdef>\n";
+  print $fh "   <read-all-layers>true</read-all-layers>\n";
+  print $fh "   <layer-map>layer_map(" . $x->(join(";", @map)) . ")</layer-map>\n";
+  print $fh "   <dbu>$dbu</dbu>\n";
+  print $fh "   <lef-files>" . $x->($_) . "</lef-files>\n" foreach ( @lefs );
+  #<!-- LEF pins and labels apart from the DEF's, so the .lyp can hide
+  #     what is inside a cell and keep the design's own pins -->
+  print $fh "   <lef_pins-suffix-string>.LEFPIN</lef_pins-suffix-string>\n   <lef_pins-datatype-string>$KL_PURPOSE_DT{'.LEFPIN'}</lef_pins-datatype-string>\n";
+  print $fh "   <lef-labels-suffix>.LEFLABEL</lef-labels-suffix>\n   <lef-labels-datatype>$KL_PURPOSE_DT{'.LEFLABEL'}</lef-labels-datatype>\n";
+  print $fh "   <read-lef-with-def>false</read-lef-with-def>\n";
+  print $fh "   <macro-resolution-mode>always-lef</macro-resolution-mode>\n";
+  print $fh "  </lefdef>\n </reader-options>\n</technology>\n";
+  close($fh);
+  printf("INFO-PAR-WR_KL : 010 : %s: %d LEF(s), LEF macro geometry on, %d layer(s) mapped, DBU %s um\n",
+         $file, scalar(@lefs), scalar(@map), $dbu);
+  return 1;
+}
+
+#<!-- a cell's role: the recipe section that names it, else its LEF class -->
+sub dbfKlCellRoles {
+  my %role = ();
+  my $collect;
+  $collect = sub { my ($n) = @_;
+    return ( $n ) unless ( ref $n );
+    return map { $collect->($_) } @$n if ( ref($n) eq 'ARRAY' );
+    return map { $collect->($n->{$_}) } sort keys %$n if ( ref($n) eq 'HASH' );
+    return (); };
+  my $B = ( ref($PHYS_CELLS{boundary}) eq 'HASH' ) ? $PHYS_CELLS{boundary} : {};
+  my %sec = (
+    fill     => [ $PHYS_CELLS{fill} ],
+    boundary => [ map { $B->{$_} } grep { $_ ne "corners" && $_ ne "wall" } keys %$B ],
+    tap      => [ $PHYS_CELLS{tap} ],
+    wall     => [ $B->{wall} ],
+    corner   => [ $B->{corners} ],
+  );
+  #<!-- lowest first: a cell named in two sections keeps the more specific -->
+  foreach my $r ( qw(fill boundary tap wall corner) ) {
+    foreach my $s ( map { $collect->($_) } grep { defined } @{$sec{$r}} ) {
+      next unless ( defined $s && $s ne "" );
+      my $c = &dbfPhysCellName($s);
+      $role{$c} = $r if ( defined $c );
+    }
+  }
+  return \%role;
+}
+
+#<!-- the overlay GDS.  Returns { units => DEF units } or undef. -->
+sub dbfKlWriteOverlay {
+  my ($def, $gds, $tracks, $noStd, $rIdx) = @_;
+  my $cmd = ( $def =~ /\.gz$/i ) ? "gzip -dc '$def' |" : "< $def";
+  open(my $in, $cmd) or do { print "ERROR-PAR-WR_KL : 017 : cannot open $def\n"; return undef; };
+  my ($units, $design, @die, @rows, @trk, @comps) = (0, "design");
+  my ($sec, $stmt) = ("", "");
+  while ( my $l = <$in> ) {
+    if ( $sec eq "" ) {
+      if    ( $l =~ m/^\s*UNITS\s+DISTANCE\s+MICRONS\s+(\d+)/ ) { $units = $1; }
+      elsif ( $l =~ m/^\s*DESIGN\s+(\S+)/ ) { $design = $1; }
+      elsif ( $l =~ m/^\s*DIEAREA\s+(.*)/ ) { my $s = $1; push(@die, [$1, $2]) while ( $s =~ m/\(\s*(-?\d+)\s+(-?\d+)\s*\)/g ); }
+      elsif ( $l =~ m/^\s*ROW\s/ ) { push(@rows, $l); }
+      elsif ( $l =~ m/^\s*TRACKS\s/ ) { push(@trk, $l); }
+      elsif ( $l =~ m/^\s*COMPONENTS\s/ ) { $sec = "C"; }
+      elsif ( $l =~ m/^\s*(NETS|SPECIALNETS)\s/ ) { last; }
+      next;
+    }
+    last if ( $l =~ m/^\s*END\s+COMPONENTS/ );
+    $stmt .= $l;
+    while ( $stmt =~ s/^([^;]*);// ) { my $one = $1; push(@comps, $one) if ( $one =~ m/^\s*-\s/ ); }
+  }
+  close($in);
+  if ( ! $units ) { print "ERROR-PAR-WR_KL : 011 : $def has no UNITS DISTANCE MICRONS\n"; return undef; }
+  my @dx = map { $_->[0] } @die; my @dy = map { $_->[1] } @die;
+  my ($dx0, $dx1) = @dx ? ( (sort { $a <=> $b } @dx)[0], (sort { $b <=> $a } @dx)[0] ) : (0, 0);
+  my ($dy0, $dy1) = @dy ? ( (sort { $a <=> $b } @dy)[0], (sort { $b <=> $a } @dy)[0] ) : (0, 0);
+
+  my @el = ();       # [layer, datatype, kind, [x, y, ...]]
+  my $box = sub { my ($k, $x0, $y0, $x1, $y1) = @_; push(@el, [ @{$KL_OVERLAY{$k}}, "B", [ $x0, $y0, $x1, $y0, $x1, $y1, $x0, $y1, $x0, $y0 ] ]); };
+  my %count = ();
+
+  #<!-- components: lower-left of the placed box, as DEF gives it, sizes
+  #     from the LEF (microns) in the DEF's own units -->
+  my $role = &dbfKlCellRoles;
+  my %noLef = ();
+  my $unplaced = 0;
+  foreach my $c ( @comps ) {
+    my ($inst, $ref) = $c =~ m/^\s*-\s+(\S+)\s+(\S+)/;
+    my ($x, $y, $o) = $c =~ m/\+\s*(?:PLACED|FIXED|COVER)\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)\s*(\S+)/;
+    if ( ! defined $x ) { $unplaced++; next; }
+    if ( ! exists $PLDB{$ref} ) { $noLef{$ref}++; next; }
+    my ($w, $h) = $PLDB{$ref}->dbMdbGetSize;
+    ($w, $h) = ($h, $w) if ( $o =~ m/^F?[EW]$/ );
+    my ($wd, $hd) = ( int($w * $units + 0.5), int($h * $units + 0.5) );
+    my $k = $role->{$ref};
+    if ( ! defined $k ) {
+      my $cl = $PLDB{$ref}->dbMdbGetClass || "";
+      $k = ( $cl =~ m/WELLTAP/ ) ? "tap" : ( $cl =~ m/ENDCAP/ ) ? "boundary" : ( $cl =~ m/SPACER/ ) ? "fill"
+         : ( $cl =~ m/^CORE/ ) ? "stdcell" : "block";
+    }
+    next if ( $noStd && $k eq "stdcell" );
+    $box->($k, $x, $y, $x + $wd, $y + $hd);
+    $count{$k}++;
+  }
+  #<!-- rows: each ROW record one segment.  The family's site on two
+  #     layers by orientation, other sites on their own; a right triangle in
+  #     the first site, its right angle where the orientation puts the
+  #     cell's origin corner -->
+  my %bySite = ();
+  foreach my $r ( @rows ) { my @s = split(/\s+/, $r); shift @s if ( $s[0] eq "" ); $bySite{$s[2]}++; }
+  my $main = ( defined $ROW_SITE_NAME && $ROW_SITE_NAME ne "" && exists $bySite{$ROW_SITE_NAME} ) ? $ROW_SITE_NAME
+           : ( sort { $bySite{$b} <=> $bySite{$a} || $a cmp $b } keys %bySite )[0];
+  my %noSite = ();
+  foreach my $r ( @rows ) {
+    my @s = split(/\s+/, $r); shift @s if ( $s[0] eq "" );
+    my ($site, $x, $y, $o) = @s[2 .. 5];
+    my ($nx, $ny, $sx, $sy) = (1, 1, 0, 0);
+    if ( $r =~ m/\bDO\s+(\d+)\s+BY\s+(\d+)(?:\s+STEP\s+(-?\d+)\s+(-?\d+))?/ ) { ($nx, $ny, $sx, $sy) = ($1, $2, $3 || 0, $4 || 0); }
+    my $size = ( exists $TECHNOLOGY_PHYSICAL{$site} && ( $TECHNOLOGY_PHYSICAL{$site}{TYPE} || "" ) eq "SITE" ) ? $TECHNOLOGY_PHYSICAL{$site}{SIZE}
+             : ( exists $CELL_LEF_SITES{$site} ? $CELL_LEF_SITES{$site}{SIZE} : undef );
+    if ( ! defined $size ) { $noSite{$site}++; next; }
+    my ($sw, $sh) = map { int($_ * $units + 0.5) } ( split(/\s+/, $size) )[0, 1];
+    my $w = ( $nx > 1 ) ? ( $nx - 1 ) * $sx + $sw : $sw;
+    my $h = ( $ny > 1 ) ? ( $ny - 1 ) * $sy + $sh : $sh;
+    my $k = ( $site ne $main ) ? "row_other" : ( $o =~ m/^(N|FN)$/ ) ? "row_n" : "row_s";
+    $box->($k, $x, $y, $x + $w, $y + $h);
+    $count{rows}++;
+    next if ( $k eq "row_other" );
+    my $m = int( ( $sw < $sh ? $sw : $sh ) * 0.8 );
+    $m = $sh if ( $m < 1 );
+    my @t = ( $o eq "N" )  ? ( $x, $y,           $x + $m, $y,           $x, $y + $m )
+          : ( $o eq "FN" ) ? ( $x, $y,           $x + $m, $y,           $x + $m, $y + $m )
+          : ( $o eq "FS" ) ? ( $x, $y + $sh,     $x + $m, $y + $sh,     $x, $y + $sh - $m )
+          :                  ( $x, $y + $sh,     $x + $m, $y + $sh,     $x + $m, $y + $sh - $m );
+    push(@el, [ @{$KL_OVERLAY{row_mark}}, "B", [ @t, @t[0, 1] ] ]);
+  }
+  #<!-- tracks: a line per track across the die, datatype = the routing
+  #     layer's index -->
+  my %noTrackLayer = ();
+  if ( $tracks ) {
+    foreach my $t ( @trk ) {
+      my ($dir, $start, $n, $step) = $t =~ m/TRACKS\s+([XY])\s+(-?\d+)\s+DO\s+(\d+)\s+STEP\s+(\d+)/;
+      next unless ( defined $dir );
+      my ($ls) = $t =~ m/\bLAYER\s+([^;]*)/;
+      foreach my $l ( split(/\s+/, $ls || "") ) {
+        next if ( $l eq "" );
+        if ( ! exists $rIdx->{$l} ) { $noTrackLayer{$l}++; next; }
+        for ( my $i = 0 ; $i < $n ; $i++ ) {
+          my $v = $start + $i * $step;
+          push(@el, [ $KL_OVERLAY{track}[0], $rIdx->{$l}, "P", ( $dir eq "X" ) ? [ $v, $dy0, $v, $dy1 ] : [ $dx0, $v, $dx1, $v ] ]);
+          $count{tracks}++;
+        }
+      }
+    }
+  }
+  print "WARN-PAR-WR_KL : 012 : no LEF macro for " . scalar(keys %noLef) . " cell type(s) (" . join(", ", (sort keys %noLef)[0 .. ( keys(%noLef) > 5 ? 4 : keys(%noLef) - 1 )]) . "): left out\n" if ( %noLef );
+  print "WARN-PAR-WR_KL : 013 : no SITE definition for " . join(", ", sort keys %noSite) . ": those rows left out\n" if ( %noSite );
+  print "WARN-PAR-WR_KL : 014 : tracks on layers the tech LEF has no routing layer for: " . join(", ", sort keys %noTrackLayer) . "\n" if ( %noTrackLayer );
+
+  return undef unless ( &dbfKlGdsWrite($gds, $design . "_overlay", $units, \@el) );
+  printf("INFO-PAR-WR_KL : 015 : %s: %s\n", $gds,
+         join(", ", map { "$count{$_} $_" } grep { $count{$_} } qw(stdcell block boundary corner tap wall fill rows tracks)) .
+         ( $unplaced ? "; $unplaced unplaced component(s) not drawn" : "" ));
+  my %used = ();
+  $used{"$_->[0]/$_->[1]"} = 1 foreach ( @el );
+  return { units => $units, layers => [ sort keys %used ] };
+}
+
+#<!-- a GDSII stream: one cell, boundaries and zero-width paths, integer
+#     coordinates in units of 1/$units micron.  Dates are fixed so the same
+#     input gives the same bytes. -->
+sub dbfKlGdsReal8 {
+  my ($v) = @_;
+  return pack("C8", (0) x 8) if ( $v == 0 );
+  my $sign = 0;
+  if ( $v < 0 ) { $sign = 0x80; $v = -$v; }
+  my $e = 64;
+  while ( $v >= 1 )      { $v /= 16; $e++; }
+  while ( $v < 1 / 16 )  { $v *= 16; $e--; }
+  #<!-- rounded, not truncated; and the caller writes the metres as
+  #     (1/units) x 1e-6, not 1e-6/units: KLayout takes the DBU from the
+  #     metres, and 1e-6/2000 read back as 0.0004999999999999999 um -->
+  my $m = int( $v * 2**56 + 0.5 );
+  if ( $m >= 2**56 ) { $m = int( $m / 16 ); $e++; }
+  return pack("C", $sign | $e) . substr(pack("Q>", $m), 1, 7);
+}
+sub dbfKlGdsRec {
+  my ($code, $data) = @_;
+  $data = "" unless ( defined $data );
+  return pack("nn", 4 + length($data), $code) . $data;
+}
+sub dbfKlGdsStr { my ($s) = @_; $s .= "\0" if ( length($s) % 2 ); return $s; }
+sub dbfKlGdsWrite {
+  my ($file, $cell, $units, $el) = @_;
+  open(my $fh, '>', $file) or do { print "ERROR-PAR-WR_KL : 016 : cannot write $file\n"; return 0; };
+  binmode($fh);
+  my $date = pack("n12", 100, 1, 1, 0, 0, 0, 100, 1, 1, 0, 0, 0);
+  print $fh &dbfKlGdsRec(0x0002, pack("n", 600));
+  print $fh &dbfKlGdsRec(0x0102, $date);
+  print $fh &dbfKlGdsRec(0x0206, &dbfKlGdsStr("ELECTRON_OVERLAY"));
+  print $fh &dbfKlGdsRec(0x0305, &dbfKlGdsReal8(1 / $units) . &dbfKlGdsReal8((1 / $units) * 1e-6));
+  print $fh &dbfKlGdsRec(0x0502, $date);
+  print $fh &dbfKlGdsRec(0x0606, &dbfKlGdsStr($cell));
+  foreach my $e ( @$el ) {
+    my ($ly, $dt, $kind, $xy) = @$e;
+    print $fh &dbfKlGdsRec( $kind eq "P" ? 0x0900 : 0x0800 );
+    print $fh &dbfKlGdsRec(0x0D02, pack("n", $ly));
+    print $fh &dbfKlGdsRec(0x0E02, pack("n", $dt));
+    print $fh &dbfKlGdsRec(0x0F03, pack("N", 0)) if ( $kind eq "P" );
+    print $fh &dbfKlGdsRec(0x1003, pack("N*", map { $_ < 0 ? $_ + 4294967296 : $_ } @$xy));
+    print $fh &dbfKlGdsRec(0x1100);
+  }
+  print $fh &dbfKlGdsRec(0x0700);
+  print $fh &dbfKlGdsRec(0x0400);
+  close($fh);
+  return 1;
+}
+
+1;
