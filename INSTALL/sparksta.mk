@@ -327,7 +327,7 @@ define SPARKSTA_REPEAT
 	@if [ -n "$(PYSPARK)" ]; then $(SPARKSTA_EXEC) \
 	   "$(_sparksta_env)spark-shell --master '$(SPARKSTA_MASTER)' --driver-memory $(SPARKSTA_ADVISE_MEM) --conf spark.ui.showConsoleProgress=false \
 	    --jars $(PYSPARK)/scala/build/photon.jar -i $(abspath $(5)).repeat.sca < /dev/null" > $(5).repeat.log 2>&1; \
-	 tr '\r' '\n' < $(5).repeat.log | grep -E '^(repeatPlace|  |photon: (read|period))|rror|xception'; \
+	 tr '\r' '\n' < $(5).repeat.log | grep -E '^(repeatPlace|  |photon: (read|period|drv))|rror|xception'; \
 	 test -s "$(5).eco.tsv" || { echo "sparksta: no $(5).eco.tsv, see $(5).repeat.log"; exit 1; }; fi
 endef
 
