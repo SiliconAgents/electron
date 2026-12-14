@@ -574,6 +574,28 @@ nangate_dead_logic:
 	cd workarea/dl_hier && yosys -q -p "read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -noautowire htop.hier.v; hierarchy -check -top htop" > yosys.log 2>&1 || { echo "nangate_dead_logic hier: write_verilog --hier output does not parse, see workarea/dl_hier/yosys.log"; exit 1; }
 	@echo "nangate_dead_logic: all expected results"
 
+# remove_dead_logic -const -hier with black boxes in a submodule instantiated
+# twice (rtls/dead_logic/dead_logic_bbox.v): bb_e is DEFINED as an empty shell,
+# the way synthesis keeps a memory stand-in; bb_m has no definition.  The 4
+# ANDs feeding bb_e (one held at 0 by a constant input) and the 4 XORs feeding
+# bb_m must stay in both instances; the one INV that drives nothing is the
+# only cell that goes.  Checked in the command's report and, independently,
+# by yosys on the --hier netlist: each box's input bus is still driven by its
+# 4 cells.  Control: the released tools remove all 4 ANDs too (10 cells, not
+# 2) -- elaborate leaves no cell for an empty module, so its inputs had no
+# reader -- and the yosys check finds 0 of the 4.
+BBH_YOSYS = read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -sv ../../rtls/dead_logic/dead_logic_bbox_stubs.v
+nangate_bbox_hier:
+	mkdir -p workarea/dl_bbox
+	cd workarea/dl_bbox && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../dead_logic/bbox.tcl > run.log 2>&1
+	grep -q "the inputs of 2 empty module instance(s) (black boxes)" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: the empty module instances were not counted as sinks"; exit 1; }
+	grep -q "CHK_CONST : 008 : 0 cell(s) fold" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: a cell feeding a black box was folded to a tie"; exit 1; }
+	grep -q "RM_DEAD : 014 : per module: 2 cell(s) in 1 module(s) go, 2 of the 2" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: expected exactly the 2 dead INVs to go"; grep "RM_DEAD : 014" workarea/dl_bbox/run.log; exit 1; }
+	test "$$(grep -c '^module .* removed ' workarea/dl_bbox/removed.txt)" -eq 1 && grep -q "module bbh_sub removed dd INV_X1" workarea/dl_bbox/removed.txt || { echo "nangate_bbox_hier: removed something other than dd"; cat workarea/dl_bbox/removed.txt; exit 1; }
+	grep -q "Instance count : 22" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: expected 22 instances after removal"; exit 1; }
+	cd workarea/dl_bbox && yosys -q -p "$(BBH_YOSYS); read_verilog -noautowire bbh_top.hier.v; hierarchy -check -top bbh_top; select -assert-count 4 bbh_sub/u_e %ci1:+bb_e[d] %ci1:+AND2_X1[ZN] bbh_sub/t:AND2_X1 %i; select -assert-count 4 bbh_sub/u_m %ci1:+bb_m[d] %ci1:+XOR2_X1[Z] bbh_sub/t:XOR2_X1 %i; select -assert-none bbh_sub/dd" > yosys.log 2>&1 || { echo "nangate_bbox_hier: the --hier netlist does not drive both boxes' inputs, see workarea/dl_bbox/yosys.log"; exit 1; }
+	@echo "nangate_bbox_hier: logic feeding an empty-shell black box and an undefined one kept, the dead INV removed, both boxes still driven"
+
 # Black boxes in a gate netlist: cells instantiated, never defined, with no
 # library cell -- an encrypted IP's stub, a PHY frame.  rtls/blackbox has two
 # parameterised ones ("cell #( .W(4) ) inst (...)", one with an escaped name)
@@ -826,7 +848,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1090,6 +1112,38 @@ undefined_mod:
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../undefined_mod/allow.tcl > unknown_allow.log 2>&1; true
 	test -f workarea/allow.vg.gz || grep -q "HR_SYN : 067" workarea/unknown_allow.log || { echo "undefined_mod: --allow_unknown neither wrote a netlist nor said the plugin refuses it"; tail -5 workarea/unknown_allow.log; exit 1; }
 	@echo "undefined_mod: an undefined module is an error by default and an empty box with --allow_unknown on a plugin that takes it"
+
+# A stand-in kept with keep_hierarchy (keptsub/kept.sv), under -flatten_below
+# so it is absorbed, used under two parents that are boundaries.  Each
+# parent's netlist then holds two modules, the stand-in first.  Checked:
+# (1) each parent's .ports is that parent's own ports, so the top reads them
+#     (released tools: "Module \ks_mid2 ... is not part of the design");
+# (2) the joined netlist defines the stand-in once (released join, fed good
+#     netlists: yosys "Re-definition of module \ks_a_stub");
+# (3) yosys reads the joined netlist whole: 249 cells, 40 flops, and electron
+#     reads it back to 249 + its 1 assign buffer;
+# (4) the same with only the top a boundary: the top's file holds the
+#     stand-in first, and --verify must find the top in it;
+# (5) the join refuses two DIFFERENT definitions under one name.
+KS_LIB = ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib
+nangate_keptsub:
+	mkdir -p workarea && rm -rf workarea/hs_keptsub workarea/hs_keptsub_top workarea/keptsub_clash workarea/keptsub.vg.gz workarea/keptsub_top.vg.gz
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../keptsub/synth.tcl > keptsub.log 2>&1
+	! grep -q "ERROR" workarea/keptsub.log || { echo "nangate_keptsub: hier_synthesis failed"; grep ERROR workarea/keptsub.log | head -3; exit 1; }
+	for m in ks_mid1 ks_mid2; do grep -q "^module $$m(" workarea/hs_keptsub/netlists/$$m.ports || { echo "nangate_keptsub: $$m.ports is not $$m's"; exit 1; }; done
+	test "$$(grep -c '^module ks_a_stub(' workarea/hs_keptsub/netlists/ks_mid1.v workarea/hs_keptsub/netlists/ks_mid2.v | grep -c ':1$$')" -eq 2 || { echo "nangate_keptsub: the stand-in is not in both parents' netlists (the case is not exercised)"; exit 1; }
+	test "$$(grep -c '^module ks_a_stub(' workarea/hs_keptsub/netlist.v)" -eq 1 || { echo "nangate_keptsub: the joined netlist does not define the stand-in exactly once"; exit 1; }
+	grep -q "HR_SYN : 099 : 1 module definition(s) held by more than one netlist" workarea/keptsub.log || { echo "nangate_keptsub: the join did not report the shared definition"; exit 1; }
+	cd workarea && yosys -q -p "read_liberty -lib $(KS_LIB); read_verilog hs_keptsub/netlist.v; hierarchy -check -top ks_top; flatten; select -assert-count 249 t:* t:\$$scopeinfo %d; select -assert-count 40 t:DFF_X2" > keptsub_yosys.log 2>&1 || { echo "nangate_keptsub: yosys does not read the joined netlist to 249 cells, 40 flops; see workarea/keptsub_yosys.log"; exit 1; }
+	grep -q "Instance count : 250" workarea/keptsub.log || { echo "nangate_keptsub: the netlist did not read back whole"; grep "Instance count" workarea/keptsub.log; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../keptsub/synth_top.tcl > keptsub_top.log 2>&1
+	grep -q "HR_SYN : 029 : ks_top is 241 standard cell(s)" workarea/keptsub_top.log || { echo "nangate_keptsub: with only the top a boundary, --verify did not find it"; grep "ERROR" workarea/keptsub_top.log | head -3; exit 1; }
+	grep -q "^module ks_top(" workarea/hs_keptsub_top/netlists/ks_top.ports || { echo "nangate_keptsub: ks_top.ports is not ks_top's"; exit 1; }
+	mkdir -p workarea/keptsub_clash && cp -r workarea/hs_keptsub/netlists workarea/keptsub_clash/
+	sed -i '/^module ks_a_stub(/,/^endmodule/s/XOR2_X1/XNOR2_X1/' workarea/keptsub_clash/netlists/ks_mid2.v
+	cd $(ELECTRON) && perl -e 'require "./PARSER/make_hier_synthesis"; exit(dbfHierSynthJoin("$(CURDIR)/workarea/hs_keptsub/lvl", "$(CURDIR)/workarea/keptsub_clash/netlists", "$(CURDIR)/workarea/keptsub_clash/netlist.v") ? 1 : 0)' > $(CURDIR)/workarea/keptsub_clash/join.log 2>&1 || { echo "nangate_keptsub: the join took two different definitions of one module"; exit 1; }
+	grep -q "HR_SYN : 098 : ks_a_stub is defined differently" workarea/keptsub_clash/join.log && test ! -f workarea/keptsub_clash/netlist.v || { echo "nangate_keptsub: the clash was not reported, or a netlist was written"; cat workarea/keptsub_clash/join.log; exit 1; }
+	@echo "nangate_keptsub: each parent's .ports is its own, the shared stand-in joined once and read whole (249 cells, 40 flops), the top found in a file it shares, a clash refused"
 
 # hier_synthesis -patch on a header the filelist only reaches through +incdir+:
 # a flop macro written as a ternary on its async reset, which yosys-slang will

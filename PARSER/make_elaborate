@@ -7,6 +7,7 @@ my $t0 = new Benchmark;
 $is_to_do_selective_flatten = $GLOBAL->dbGlobalGetFlattenSelectively();
 $CURRENT_MODULE_FLAT_START_POINT = "" ;
 %ELABORATE_LEAF_BUS_CACHE = ();
+%ELAB_BLACKBOX_INPUT_NETS = ();      # flat net -> the empty module instance it feeds
 print "INFO-PAR-ELA : 001 : elaborating the Top level $TOP_MODULE\n";
 print "INFO-PAR-ELA : 002 : Building the component database\n";
       if ( exists $MODULE_ALREADY{$TOP_MODULE} ) {
@@ -820,6 +821,28 @@ my $len = @TEMP_PATH;
 
 if ( exists $MODULE_ALREADY{$cellName} ) {
 print "INFO-PAR : 002 : elaborating module $cellName for instance $hierInstName\n";
+#<!-- A module DEFINED with ports and nothing inside -- no leaf cell, no
+#     instance -- is a black box all the same: a memory or macro stand-in that
+#     synthesis kept as an empty shell.  Unlike an undefined one (class 11) it
+#     is recursed into and leaves nothing in %COMP_ALREADY, so the nets on its
+#     inputs had no reader at all and check_dead_logic called their whole
+#     fan-in dead; remove_dead_logic -hier took the 4 AND gates feeding such a
+#     shell in each of 2 instances (TESTS nangate_bbox_hier).  The flat net on
+#     each input bit is recorded here, while the port map that resolves it
+#     still exists, and the dead and constant sweeps treat those nets as
+#     read. -->
+if ( $MODULE_ALREADY{$cellName}->dbVNOMGetClass != 11
+     && !%{$MODULE_ALREADY{$cellName}->{Lchild} || {}}       # counted, not listed:
+     && !%{$MODULE_ALREADY{$cellName}->{Hchild} || {}} ) {   # this runs per instance
+  my $key = $hierInstName . "_" . ( $len - 1 );
+  foreach my $bit ( sort keys %{$TEMP_HIER_PORT_NET_MAP{$key} || {}} ) {
+    ( my $port = $bit ) =~ s/\[[^\]]*\]$//;
+    next unless ( exists $MODULE_ALREADY{$cellName}->{ins}{$port} || exists $MODULE_ALREADY{$cellName}->{bidis}{$port} );
+    my $net = &elaborate_resolve_hier_net($bit, $hierPath, $key);
+    next if ( !defined $net || $net eq "" || $net =~ /1'b[01]$/ );
+    $ELAB_BLACKBOX_INPUT_NETS{$net} = "$hierPath ($cellName)";
+  }
+}
    #local %hierHash = ();
    #local @hierInsts = $MODULE_ALREADY{$cellName}->dbVNOMGetHierInst;
    local @conns = $MODULE_ALREADY{$cellName}->dbVNOMGetConn;

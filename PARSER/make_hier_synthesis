@@ -932,7 +932,18 @@ print HSYN_OUT "// Hierarchical netlist, written by hier_synthesis.\n";
 print HSYN_OUT "// One module per distinct structure, deepest level first.\n";
 print HSYN_OUT "// Standard cells are not defined here; they come from the LEF.\n\n";
 
+#<!-- Each module once.  A child kept with keep_hierarchy below two boundary
+#     parents stays a module of its own in both parents' netlists, and the
+#     joined file defined it twice: yosys refuses it ("Re-definition of
+#     module"), and electron's reader would take both bodies as one.  A second
+#     copy identical to the first (trailing blanks aside) is left out; one that
+#     differs is an error, since either choice would be a guess.  TESTS
+#     nangate_keptsub: one stand-in under two parents, written once. -->
 my $count = 0;
+use Digest::MD5;
+my %defined = ();       # module -> [digest of its text, the file it came from]
+my $nDup = 0;
+my $clash = "";
 foreach my $lvl ( @levels ) {
   my $man = "$levelDir/lvl$lvl/MODULES.tsv";
   next unless ( -f $man );
@@ -945,7 +956,24 @@ foreach my $lvl ( @levels ) {
     my $v = "$netDir/$name.v";
     next unless ( -f $v );
     next unless ( open(HSYN_V, "<$v") );
-    while ( my $l = <HSYN_V> ) { print HSYN_OUT $l; }
+    my ($mod, $md5, $dup) = (undef, undef, 0);
+    while ( my $l = <HSYN_V> ) {
+      if ( !defined $mod && $l =~ /^\s*module\s+(\\\S+|[A-Za-z_\$][\w\$]*)/ ) {
+        ( $mod = $1 ) =~ s/^\\//;
+        $md5 = Digest::MD5->new;
+        $dup = exists $defined{$mod} ? 1 : 0;     # known by its header: streamed, never held
+      }
+      unless ( defined $mod ) { print HSYN_OUT $l; next; }
+      ( my $t = $l ) =~ s/[ \t]+$//;
+      $md5->add($t);
+      print HSYN_OUT $l unless ( $dup );
+      next unless ( $l =~ /^\s*endmodule\b/ );
+      my $sum = $md5->hexdigest;
+      if ( !$dup ) { $defined{$mod} = [$sum, $v]; }
+      elsif ( $defined{$mod}[0] eq $sum ) { $nDup++; }
+      elsif ( $clash eq "" ) { $clash = "$mod is defined differently in $defined{$mod}[1] and $v"; }
+      $mod = undef;
+    }
     close(HSYN_V);
     print HSYN_OUT "\n";
     $count++;
@@ -953,6 +981,15 @@ foreach my $lvl ( @levels ) {
   close(HSYN_MAN);
 }
 close(HSYN_OUT);
+
+if ( $clash ne "" ) {
+  print "ERROR-PAR-HR_SYN : 098 : $clash; no netlist joined\n";
+  unlink($joined);
+  return 0;
+}
+if ( $nDup ) {
+  print "INFO-PAR-HR_SYN : 099 : $nDup module definition(s) held by more than one netlist (kept children), written once\n";
+}
 
 if ( $count == 0 ) {
   print "ERROR-PAR-HR_SYN : 047 : no module netlists found under $netDir\n";

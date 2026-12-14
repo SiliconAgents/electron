@@ -105,7 +105,8 @@ my $pct = sub { my ($a, $b) = @_; return $b ? sprintf("%.2f%%", 100 * $a / $b) :
 print "INFO-UTS-CHK_DEAD : 003 : swept from $nOutPorts output port(s)" .
       ( $nSink ? ", $nSink macro/memory input set(s)" : "" ) .
       ( $g->{KEEP} ? ", $g->{KEEP} dont_touch cell(s)" : "" ) .
-      ( $nNoLib ? ", $nNoLib cell(s) with no library data (kept, never called dead)" : "" ) . "\n";
+      ( $nNoLib ? ", $nNoLib cell(s) with no library data (kept, never called dead)" : "" ) .
+      ( $g->{BOX_INSTS} ? ", the inputs of $g->{BOX_INSTS} empty module instance(s) (black boxes)" : "" ) . "\n";
 print "INFO-UTS-CHK_DEAD : 004 : dead: $dAll of $nAll logic cells (" . $pct->($dAll, $nAll) . "), " .
       "of which $dSeq of $nSeq sequential (" . $pct->($dSeq, $nSeq) . ")" .
       ( $nPhys ? "; $nPhys physical cell(s) not counted" : "" ) . "\n";
@@ -273,7 +274,20 @@ foreach my $port ( keys %{$PORTS_ALREADY{$TOP_MODULE}} ) {
   push(@live, $conn[0]);
   $nOutPorts++;
 }
+
+#<!-- The inputs of an empty module instance (a black box defined as a shell:
+#     ports, nothing inside).  elaborate leaves no cell for it, so without
+#     these its fan-in had no reader and went dead; elaborate records the
+#     flat nets (%ELAB_BLACKBOX_INPUT_NETS). -->
+my %boxNets = ();
+my %boxInsts = ();
+foreach my $net ( keys %ELAB_BLACKBOX_INPUT_NETS ) {
+  $boxNets{$net} = 1;
+  $boxInsts{$ELAB_BLACKBOX_INPUT_NETS{$net}} = 1;
+  push(@live, $net);
+}
 return { DRIVERS => \%drivers, IN_NETS => \%inNets, KIND => \%kind, SEEDS => \@live,
+         BOX_NETS => \%boxNets, BOX_INSTS => scalar(keys %boxInsts),
          NOLIB => $nNoLib, PHYS => $nPhys, SINK => $nSink, OUTPORTS => $nOutPorts, KEEP => $nKeep,
          PHYS_BY_CELL => \%physByCell, PHYS_UNCONNECTED => $physUnconnected };
 }# sub check_dead_logic_graph
