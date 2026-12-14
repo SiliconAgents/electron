@@ -439,6 +439,47 @@ nangate_l_die: nangate_fixed_fp
 	python3 check_fixed_fp.py fixed_fp/fixed_fp.nodes workarea/l_die.legal.def 98 47 110 63
 	@echo "nangate_l_die: all expected results"
 
+# nangate_legal_keepout: legalize_flat beside a keep-out.  Two cases on nangate_fixed_fp's
+# legalized placement (legal_keepout/*.tcl): a placement blockage 104 um wide and 23 rows tall
+# with a 6 um strip free at one end and 300 cells moved into it, and the two macros moved to the
+# middle of the die with a 100-site, 3-row halo -- a keep-out 48 um wide -- and 400 cells moved
+# into that.  legalize_flat used to send cells along their row to the far side of the keep-out
+# (104 um on the first, 59 um on the second) when the near side's density column was full, and
+# on the first left 231 cells inside it, 181 overlapping, for want of a row within -rows.  The
+# released tools are the control and fail both.  Checked from the written DEF (check_keepout.py,
+# integer DBU): no cell in a keep-out, no two cells overlapping, none moved further than 50 um.
+LK_RUN = cd workarea/lk && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../legal_keepout/$(1).tcl > $(1).log 2>&1
+LK_MOVE = awk -v N=$(1) -v X0=$(2) -v X1=$(3) -v Y0=$(4) -v SX=$(5) -v SY=$(6) '/^- / {m = $$3} /\+ PLACED/ && m != "TESTRAM" && n < N { nx = int((X1 - X0) / SX); sub(/\( [0-9]+ [0-9]+ \)/, "( " X0 + (n % nx) * SX " " Y0 + int(n / nx) * SY " )"); n++ } {print}'
+nangate_legal_keepout: nangate_fixed_fp
+	mkdir -p workarea/lk
+	$(call LK_MOVE,300,8000,400000,170000,8000,5600) workarea/ff.legal.def > workarea/lk/band.def
+	awk '/^- ram[01] /{r=1} r && /PLACED/ {sub(/\( 7600 /, "( 180000 "); r=0} {print}' workarea/ff.legal.def | $(call LK_MOVE,400,110000,290000,172000,3200,2800) > workarea/lk/halo.def
+	$(call LK_RUN,band)
+	$(call LK_RUN,halo)
+	! grep -q "LEGAL : 013" workarea/lk/band.log || { echo "nangate_legal_keepout: cells found no row beside the blockage (013)"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/lk/band.log || { echo "nangate_legal_keepout: band not legal"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/lk/halo.log || { echo "nangate_legal_keepout: halo not legal"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 065 : .* searched again in 2D" workarea/lk/band.log || { echo "nangate_legal_keepout: no far choice searched again (065)"; exit 1; }
+	python3 check_keepout.py workarea/lk/band.legal.def --ref workarea/lk/band.def --blockage 0 40 104 72 --max_disp 50
+	python3 check_keepout.py workarea/lk/halo.legal.def --ref workarea/lk/halo.def --halo 100 3 --max_disp 50
+	@echo "nangate_legal_keepout: all expected results"
+
+# nangate_macro_halo: set_macro_halo honoured by hier_place_all.  nangate_fixed_fp's floorplan with
+# a 4-site, 1-row halo set before hier_place_all: the top's blocks go around the halos (rounded
+# out to the row pairs they are laid on) and its cell pass keeps out of them (113).  The released
+# tools are the control: they laid out blocks and cells against the bare macros and 18 cells sat
+# in a halo until legalize_flat moved them.  Checked from the written DEFs (check_keepout.py):
+# no cell in a halo straight after hier_place_all, and after legalize_flat none and no overlap.
+nangate_macro_halo:
+	mkdir -p workarea
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  TESTRAM ram0 (.A(a[0]));"; print "  TESTRAM ram1 (.A(b[0]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/vedic_fixed.vg
+	cd workarea ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_macro_halo.tcl > macro_halo.log 2>&1
+	grep -q "INFO-TST-HR_PL_ALL : 113 : vedic_16x16: 2 macro halo(s) kept out of the cell pass" workarea/macro_halo.log || { echo "nangate_macro_halo: the cell pass was not given the halos (113)"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/macro_halo.log || { echo "nangate_macro_halo: not legal"; exit 1; }
+	python3 check_keepout.py workarea/mh.def --halo 4 1 --no_overlap_check
+	python3 check_keepout.py workarea/mh.legal.def --halo 4 1 --ref workarea/mh.def
+	@echo "nangate_macro_halo: all expected results"
+
 # nangate_fp_def: read_floorplan_def, a netlist placed inside another tool's floorplan DEF (see
 # nangate_fp_def.tcl).  Fails unless it takes the L's notch as blockage, the DEF's rows of the one
 # site (FS first, decoys left out), dissolves the block holding w1/ram1 so both macros are held,
@@ -848,7 +889,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_macro_halo nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

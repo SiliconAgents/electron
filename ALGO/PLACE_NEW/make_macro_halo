@@ -75,6 +75,48 @@ $y1 = $yo + POSIX::ceil(($y1 - $yo) / $rowH) * $rowH + $r * $rowH;
 return ($x0, $y0, $x1, $y1);
 }# sub dbfMacroHaloBox
 
+#<!-- The same halo in microns, in a module's own frame, for hier_place_all:
+#     snapped outward to the site and the row from the frame's origin, which
+#     is on both grids (blocks are laid on whole sites and row pairs), then
+#     widened.  A zero pitch snaps nothing. -->
+sub dbfMacroHaloBoxUm {
+my ($x0, $y0, $x1, $y1, $siteUm, $rowHum) = @_;
+my ($n, $r) = ($MACRO_HALO_SITES, $MACRO_HALO_ROWS);
+my $e = 1e-6;
+if ( defined $siteUm && $siteUm > 0 ) {
+  $x0 = POSIX::floor($x0 / $siteUm + $e) * $siteUm - $n * $siteUm;
+  $x1 = POSIX::ceil($x1 / $siteUm - $e) * $siteUm + $n * $siteUm;
+}
+if ( defined $rowHum && $rowHum > 0 ) {
+  $y0 = POSIX::floor($y0 / $rowHum + $e) * $rowHum - $r * $rowHum;
+  $y1 = POSIX::ceil($y1 / $rowHum - $e) * $rowHum + $r * $rowHum;
+}
+return ($x0, $y0, $x1, $y1);
+}# sub dbfMacroHaloBoxUm
+
+#<!-- Every hard macro (non-CORE leaf cell) placed in a module, held as its
+#     halo, microns of the module's frame: what hier_place_all hands its cell
+#     pass as keep-outs.  Empty with no halo set. -->
+sub dbfMacroHaloModuleKeepouts {
+my ($module, $siteUm, $rowHum) = @_;
+return () unless ( &dbfMacroHaloOn && exists $PSEUDO_VINST_ALREADY{$module} );
+my @boxes = ();
+foreach my $inst ( sort keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
+  next if ( $inst eq "PIN" );
+  my $V = $PSEUDO_VINST_ALREADY{$module}{$inst};
+  my $ref = $V->dbPimDBGetInstCellref;
+  next unless ( defined $ref && exists $PLDB{$ref} );
+  my $class = $PLDB{$ref}->dbMdbGetClass;
+  next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
+  my $st = $V->dbPimDBGetInstStatus;
+  next unless ( defined $st && ( $st eq "PLACED" || $st eq "FIXED" ) );
+  my @bb = &dbfTstgenBboxFromCoords($V->dbPimDBGetInstRelBbox);
+  next unless ( @bb >= 4 && defined $bb[3] && $bb[2] > $bb[0] && $bb[3] > $bb[1] );
+  push(@boxes, [ &dbfMacroHaloBoxUm(@bb[0..3], $siteUm, $rowHum) ]);
+}
+return @boxes;
+}# sub dbfMacroHaloModuleKeepouts
+
 #<!-- Every placed non-CORE cell's halo, on the flat rows: [x0, y0, x1, y1]
 #     in DBU.  What write_sgraph writes; legalize_flat computes the same boxes
 #     from its own copy of the rows. -->
