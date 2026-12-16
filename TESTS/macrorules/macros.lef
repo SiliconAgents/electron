@@ -1,0 +1,141 @@
+VERSION 5.7 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+MACRO XRAMA
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 9.88 BY 7 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 9.68 3.4 9.88 3.6 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 9.68 1 9.88 1.2 ;
+    END
+  END B
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER metal4 ;
+        RECT 0 0 9.88 0.5 ;
+    END
+  END VDD
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 9.88 7 ;
+  END
+END XRAMA
+
+MACRO XRAMB
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 7.79 BY 5.6 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 7.59 2 7.79 2.2 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 7.59 4 7.79 4.2 ;
+    END
+  END B
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER metal4 ;
+        RECT 0 0 7.79 0.5 ;
+    END
+  END VDD
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 7.79 5.6 ;
+  END
+END XRAMB
+
+MACRO XRAMC
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 8.74 BY 6.2 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 0.5 0 0.7 0.2 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 8 0 8.2 0.2 ;
+    END
+  END B
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER metal4 ;
+        RECT 0 0 8.74 0.5 ;
+    END
+  END VDD
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 8.74 6.2 ;
+  END
+END XRAMC
+
+MACRO HBLK
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 6.08 BY 4.2 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 0 2 0.2 2.2 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER metal2 ;
+        RECT 0 3 0.2 3.2 ;
+    END
+  END B
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER metal4 ;
+        RECT 0 0 6.08 0.5 ;
+    END
+  END VDD
+  OBS
+    LAYER metal1 ;
+      RECT 0 0 6.08 4.2 ;
+  END
+END HBLK
+
+END LIBRARY

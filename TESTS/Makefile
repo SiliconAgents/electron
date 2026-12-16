@@ -707,6 +707,51 @@ nangate_macro_legal:
 	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/ml/run_on.log || { echo "nangate_macro_legal: cells not legal"; exit 1; }
 	@echo "nangate_macro_legal: all expected results"
 
+# nangate_macro_rules: a node's macro floorplan rules (library.config "macro-rules"
+# on the node entry), here macrorules/rules.json -- made-up values in the
+# schema, on four nangate-sized macros (macrorules/macros.lef: XRAMA/XRAMB with
+# pins on the right edge, XRAMC on the bottom, HBLK the fallback class).
+#   check.tcl: hand-placed FIXED macros, every outcome known: a stacked pair
+#     mirrored about X abutted and aligned, a back-to-back pair at the exact
+#     value and two macros on the grid are legal; one each of T.S.7 (pin edges
+#     facing), T.S.4 (same orientation), T.S.2 (pins on the bottom: no
+#     back-to-back), T.EN.6 (off the left-edge grid), T.S.9 (memory to macro),
+#     abutment-alignment, and T.EN.1 twice (off the step from both die edges).
+#   check_placed.tcl: the same placement PLACED -- legalize_flat must make it legal.
+#   legal.tcl: nangate_macro_legal's flow with ten mixed macros packed by
+#     hier_place_all, abutted and against the die edge (50 violations before).
+#     The released tools ignore the key: on this config they leave 140 (50
+#     placement, 80 ring strips and 10 core keep-outs missing).
+# Checked twice: electron's own counts (MC_RULES 007/010) and check_macro_rules.py
+# on the written DEFs in integer DBU -- spacing, boundary, alignment, the core
+# keep-outs written as placement blockages (and no cell in one), the routing
+# blockage ring.  The checker must find the FIXED case's eight, or it proves nothing.
+MR_RUN = cd workarea/mr && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../macrorules/$(1).tcl > $(1).log 2>&1
+MR_CHECK = python3 check_macro_rules.py --rules macrorules/rules.json --lef macrorules/macros.lef --lef library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef --family ng45 --def workarea/mr/$(1).def > workarea/mr/$(1).check
+MR_FIXED = "T.EN.1 2" "T.EN.6 1" "T.S.2 1" "T.S.4 1" "T.S.7 1" "T.S.9 1" "abutment-alignment 1"
+nangate_macro_rules:
+	mkdir -p workarea/mr
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  memwrap mw0 (.A(a[0]), .B(b[1]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/mr/vedic_mr.vg
+	{ printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; k=0; for m in XRAMA XRAMA XRAMA XRAMA XRAMB XRAMB XRAMC XRAMC HBLK HBLK; do printf '  %s m%d (.A(A), .B(B));\n' $$m $$k; k=$$((k+1)); done; printf 'endmodule\n'; } >> workarea/mr/vedic_mr.vg
+	$(call MR_RUN,check)
+	$(call MR_RUN,check_placed)
+	$(call MR_RUN,legal)
+	grep -qF "6 boundary, 11 macro-to-macro, 4 macro-to-core (NG, family ng45), 6 routing-blockage rule(s), abutted macros aligned" workarea/mr/check.log || { echo "nangate_macro_rules: the rules were not loaded (004)"; exit 1; }
+	grep -qF "INFO-ALG-MC_RULES : 007 : 17 hard macro(s), 17 FIXED: 8 rule violation(s) before (T.EN.1 2, T.EN.6 1, T.S.2 1, T.S.4 1, T.S.7 1, T.S.9 1, abutment-alignment 1)" workarea/mr/check.log || { echo "nangate_macro_rules: FIXED macros not judged as designed (007)"; exit 1; }
+	grep -q "INFO-ALG-MC_RULES : 010 : 0 macro rule violations" workarea/mr/check_placed.log || { echo "nangate_macro_rules: PLACED macros not made legal"; exit 1; }
+	grep -q "INFO-ALG-MC_RULES : 007 : 10 hard macro(s), 0 FIXED: [1-9][0-9]* rule violation(s) before" workarea/mr/legal.log || { echo "nangate_macro_rules: the packed macros should start illegal"; exit 1; }
+	grep -q "INFO-ALG-MC_RULES : 010 : 0 macro rule violations" workarea/mr/legal.log || { echo "nangate_macro_rules: packed macros not made legal"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/mr/legal.log || { echo "nangate_macro_rules: cells not legal"; exit 1; }
+	$(call MR_CHECK,mr_fixed)
+	$(call MR_CHECK,mr_placed)
+	$(call MR_CHECK,mr_legal)
+	grep -qx "violations: 8" workarea/mr/mr_fixed.check || { echo "nangate_macro_rules: the checker does not find the FIXED case's eight, see workarea/mr/mr_fixed.check"; exit 1; }
+	for k in $(MR_FIXED); do grep -qx "  $$k" workarea/mr/mr_fixed.check || { echo "nangate_macro_rules: checker: $$k missing"; exit 1; }; done
+	grep -qx "violations: 0" workarea/mr/mr_placed.check || { echo "nangate_macro_rules: checker finds violations after legalize_flat, see workarea/mr/mr_placed.check"; exit 1; }
+	grep -qx "violations: 0" workarea/mr/mr_legal.check || { echo "nangate_macro_rules: checker finds violations in the flow, see workarea/mr/mr_legal.check"; exit 1; }
+	grep -q "^macros: 10, cells: [1-9]" workarea/mr/mr_legal.check || { echo "nangate_macro_rules: the flow DEF has no cells"; exit 1; }
+	@echo "nangate_macro_rules: all expected results"
+
 # Escaped names, end to end.  Synthesis writes every net a flatten builds from
 # a generate scope or an absorbed child as an escaped name, "\\g_lane[3].u.n ";
 # no other test has one, and three commands mishandled them before it existed.
@@ -889,7 +934,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_macro_halo nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_macro_halo nangate_macro_rules nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

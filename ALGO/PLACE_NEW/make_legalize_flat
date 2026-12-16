@@ -551,6 +551,16 @@ unless ( $nRows > 0 ) {
 }
 if ( $siteX <= 0 ) { $siteX = 1; $noSnapX = 1; }
 
+#<!-- The node's macro floorplan rules (library.config "macro-rules"): the
+#     PLACED hard macros moved to where the rules allow before they are taken
+#     as obstacles below, FIXED ones reported.  Nothing here without the
+#     rules, and nothing for legalize_module's problem or --report_only. -->
+if ( ! $src && &dbfMacroRulesOn ) {
+  if ( $reportOnly ) { my ($v) = &dbfMacroRulesCheckAll([ @die[0 .. 3] ]); my $t = 0; $t += $_ foreach ( values %$v );
+                       print "INFO-ALG-MC_RULES : 012 : $t macro rule violation(s)" . ( $t ? " (" . &dbfMacroRulesFmt($v) . ")" : "" ) . "\n"; }
+  else { &dbfMacroRulesLegalize([ @die[0 .. 3] ]); }
+}
+
 #------------------------- movable and obstacles --------------------------#
 #<!-- Movable is a CORE cell the database calls PLACED.  FIXED never moves, and
 #     anything that is not CORE -- a macro, a pad -- is an obstacle: it is not a
@@ -613,7 +623,7 @@ foreach my $inst ( $src ? () : sort keys %CADB ) {
   push(@macroBox, [ $x, $y, $x + $w, $y + $h, $inst ]) if ( $class =~ m/^BLOCK/ );
 
   if ( $haloOn && ! $isCore ) {
-    push(@obs, [ &dbfMacroHaloBox($x, $y, $x + $w, $y + $h, $haloXo, ( $noSnapX ? 0 : $siteX ), $rowY[0], $rowH) ]);
+    push(@obs, [ &dbfMacroHaloBox($x, $y, $x + $w, $y + $h, $haloXo, ( $noSnapX ? 0 : $siteX ), $rowY[0], $rowH, $cellref) ]);
     $haloCnt++;
     next;
   }
@@ -644,7 +654,9 @@ my $nMov = @mov;
 my $nObs = @obs;
 print "INFO-ALG-LEGAL : 007 : $nMov movable CORE cell(s), $nObs obstacle(s) held\n";
 print "INFO-ALG-LEGAL : 059 : $haloCnt of them held with their halo, $MACRO_HALO_SITES site(s) and $MACRO_HALO_ROWS row(s) (set_macro_halo)\n"
-  if ( $haloOn );
+  if ( $haloOn && &dbfMacroHaloSet );
+print "INFO-ALG-LEGAL : 066 : $haloCnt of them held with the macro rules' core keep-out\n"
+  if ( $haloOn && ! &dbfMacroHaloSet );
 #<!-- Macros are obstacles here and never move, so two that overlap stay
 #     overlapping -- and the self-check below compares cells with obstacles,
 #     never obstacles with each other.  An overlap of hard macros is illegal

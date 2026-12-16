@@ -867,7 +867,7 @@ foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
   my @bb = &dbfTstgenBboxFromCoords($V->dbPimDBGetInstRelBbox);
   next unless ( @bb >= 4 && defined $bb[3] && $bb[2] > $bb[0] && $bb[3] > $bb[1] );
   if ( &dbfMacroHaloOn ) {
-    @bb = &dbfMacroHaloBoxUm(@bb[0..3], @HIER_PACK_GRID);
+    @bb = &dbfMacroHaloBoxUm(@bb[0..3], @HIER_PACK_GRID, $ref);
     #<!-- and out to the row PAIRS blocks are laid on: a halo ending mid-pair
     #     let a block start a row inside it, and 13 of vedic's cells sat in
     #     that row -->
