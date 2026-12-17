@@ -464,6 +464,28 @@ nangate_legal_keepout: nangate_fixed_fp
 	python3 check_keepout.py workarea/lk/halo.legal.def --ref workarea/lk/halo.def --halo 100 3 --max_disp 50
 	@echo "nangate_legal_keepout: all expected results"
 
+# nangate_legal_obstacles: legalize_flat on rows cut by many small fixed obstacles, as boundary
+# and tap cells cut a block's rows.  legal_obstacles/gen.py writes 3000 rows, each closed at both
+# ends by a FIXED two-site cell and with a FIXED tap every 4 sites -- 238,500 obstacles -- and
+# 40,000 cells scattered off the rows.  legalize_flat used to test every obstacle against every
+# row, twice (cutting the rows into segments, and the self-check): rows x obstacles, 6053 s of a
+# 7183 s run on a block with 441,684 of them.  Now each obstacle is bisected into the rows it
+# spans, with the same answer byte for byte.  Fails unless the row cutting phase (052) takes at
+# most 5 s -- the released tools take far longer -- and check_obs.py finds, in integer DBU from
+# the DEFs, every component on a row and its site grid, every FIXED one where it was held, and
+# no overlaps.
+nangate_legal_obstacles:
+	mkdir -p workarea/lo
+	python3 legal_obstacles/gen.py workarea/lo 3000 316 4 40000
+	cd workarea/lo && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../legal_obstacles/legal_obs.tcl > legal_obs.log 2>&1
+	grep -q "INFO-ALG-LEGAL : 007 : 40000 movable CORE cell(s), 238500 obstacle(s) held" workarea/lo/legal_obs.log || { echo "nangate_legal_obstacles: the obstacles were not held, see workarea/lo/legal_obs.log"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps among 40000 cell(s) and 238500 obstacle(s)" workarea/lo/legal_obs.log || { echo "nangate_legal_obstacles: the self-check did not pass"; exit 1; }
+	! grep -E "LEGAL : 01[36]" workarea/lo/legal_obs.log || { echo "nangate_legal_obstacles: cells found no row"; exit 1; }
+	@t=$$(grep -o "052 : rows, and the cells taller than one row, took [0-9]* s" workarea/lo/legal_obs.log | grep -o "[0-9]* s$$" | grep -o "[0-9]*"); \
+	  test -n "$$t" -a "$$t" -le 5 || { echo "nangate_legal_obstacles: cutting the rows around the obstacles took $$t s, more than 5 s"; exit 1; }
+	python3 legal_obstacles/check_obs.py workarea/lo/legal_obs.legal.def workarea/lo/legal_obs.def
+	@echo "nangate_legal_obstacles: $$(grep -o 'cells taller than one row, took [0-9]* s' workarea/lo/legal_obs.log | grep -o '[0-9]* s$$') to cut the rows around 238500 obstacles; legal"
+
 # nangate_macro_halo: set_macro_halo honoured by hier_place_all.  nangate_fixed_fp's floorplan with
 # a 4-site, 1-row halo set before hier_place_all: the top's blocks go around the halos (rounded
 # out to the row pairs they are laid on) and its cell pass keeps out of them (113).  The released
@@ -989,7 +1011,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

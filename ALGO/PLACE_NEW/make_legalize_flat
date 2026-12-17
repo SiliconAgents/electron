@@ -928,6 +928,28 @@ my $writeBack = sub {
   &set_inst_box;
 };
 
+#<!-- The obstacles each row's band meets, by row index, each list in @obs
+#     order.  Both the row cutting (pass 2) and the self-check used to test
+#     every obstacle against every row: rows x obstacles.  On a block with
+#     441,684 fixed boundary and tap cells that was 6053 s of a 7183 s run in
+#     the cutting alone, and the self-check paid it again inside the 394 s
+#     between Abacus and its report; on nangate_legal_obstacles (3000 rows,
+#     238,500 obstacles) the command went from 69 s to 7 s.  Here each
+#     obstacle bisects to the first row it can touch and walks up while it
+#     still does -- the same strict tests as before ($o->[3] <= $y or
+#     $o->[1] >= $y + $rowH means no overlap), and the rows are sorted, so
+#     the rows found are exactly the ones the full scan kept, and each row's
+#     list comes out in the order the scan pushed it. -->
+my @obsOfRow = map { [] } @rowY;
+foreach my $o ( @obs ) {
+  my ($lo, $hi) = (0, $nRows);
+  while ( $lo < $hi ) {                          #<!-- first row with $o->[1] < y + rowH -->
+    my $mid = int( ($lo + $hi) / 2 );
+    if ( $o->[1] >= $rowY[$mid] + $rowH ) { $lo = $mid + 1; } else { $hi = $mid; }
+  }
+  for ( my $r = $lo ; $r < $nRows && $o->[3] > $rowY[$r] ; $r++ ) { push(@{$obsOfRow[$r]}, $o); }
+}
+
 #<!-- The legalizer checks its own answer before writing it: every row swept
 #     in integer DBU, cells against cells and against obstacles.  It reported
 #     success on a design whose macros sat off the site grid while leaving 26
@@ -942,11 +964,11 @@ my $selfCheck = sub {
     ($x, $y) = @{$at{$inst}} if ( exists $at{$inst} );
     for ( my $k = 0 ; $k * $rowH < $h ; $k++ ) { push(@{$row{$y + $k * $rowH}}, [ $x, $x + $w, 0, $inst ]); }
   }
-  foreach my $o ( @obs ) {
-    foreach my $y ( @rowY ) {
-      next if ( $o->[3] <= $y || $o->[1] >= $y + $rowH );
-      push(@{$row{$y}}, [ $o->[0], $o->[2], 1, "" ]) if ( exists $row{$y} );
-    }
+  #<!-- per row from @obsOfRow, not every obstacle against every row -->
+  for ( my $r = 0 ; $r < $nRows ; $r++ ) {
+    my $y = $rowY[$r];
+    next unless ( exists $row{$y} );
+    push(@{$row{$y}}, [ $_->[0], $_->[2], 1, "" ]) foreach ( @{$obsOfRow[$r]} );
   }
   my ($bad, $ex) = (0, "");
   foreach my $y ( keys %row ) {
@@ -1331,10 +1353,10 @@ my $phaseDone = sub {
 #     it in two, and each piece is legalized on its own: a cell cannot slide
 #     through a macro. -->
 my %seg = ();          #<!-- y => [ [x0,x1], ... ] -->
-foreach my $y ( @rowY ) {
+for ( my $r = 0 ; $r < $nRows ; $r++ ) {
+  my $y = $rowY[$r];
   my @cut = ();
-  foreach my $o ( @obs ) {
-    next if ( $o->[3] <= $y || $o->[1] >= $y + $rowH );      #<!-- no y overlap -->
+  foreach my $o ( @{$obsOfRow[$r]} ) {                       #<!-- only those with y overlap -->
     my $a = ( $o->[0] > $rowX0{$y} ) ? $o->[0] : $rowX0{$y};
     my $b = ( $o->[2] < $rowX1{$y} ) ? $o->[2] : $rowX1{$y};
     push(@cut, [$a, $b]) if ( $b > $a );
