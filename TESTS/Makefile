@@ -439,6 +439,69 @@ nangate_l_die: nangate_fixed_fp
 	python3 check_fixed_fp.py fixed_fp/fixed_fp.nodes workarea/l_die.legal.def 98 47 110 63
 	@echo "nangate_l_die: all expected results"
 
+# nangate_legal_keepout: legalize_flat beside a keep-out.  Two cases on nangate_fixed_fp's
+# legalized placement (legal_keepout/*.tcl): a placement blockage 104 um wide and 23 rows tall
+# with a 6 um strip free at one end and 300 cells moved into it, and the two macros moved to the
+# middle of the die with a 100-site, 3-row halo -- a keep-out 48 um wide -- and 400 cells moved
+# into that.  legalize_flat used to send cells along their row to the far side of the keep-out
+# (104 um on the first, 59 um on the second) when the near side's density column was full, and
+# on the first left 231 cells inside it, 181 overlapping, for want of a row within -rows.  The
+# released tools are the control and fail both.  Checked from the written DEF (check_keepout.py,
+# integer DBU): no cell in a keep-out, no two cells overlapping, none moved further than 50 um.
+LK_RUN = cd workarea/lk && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../legal_keepout/$(1).tcl > $(1).log 2>&1
+LK_MOVE = awk -v N=$(1) -v X0=$(2) -v X1=$(3) -v Y0=$(4) -v SX=$(5) -v SY=$(6) '/^- / {m = $$3} /\+ PLACED/ && m != "TESTRAM" && n < N { nx = int((X1 - X0) / SX); sub(/\( [0-9]+ [0-9]+ \)/, "( " X0 + (n % nx) * SX " " Y0 + int(n / nx) * SY " )"); n++ } {print}'
+nangate_legal_keepout: nangate_fixed_fp
+	mkdir -p workarea/lk
+	$(call LK_MOVE,300,8000,400000,170000,8000,5600) workarea/ff.legal.def > workarea/lk/band.def
+	awk '/^- ram[01] /{r=1} r && /PLACED/ {sub(/\( 7600 /, "( 180000 "); r=0} {print}' workarea/ff.legal.def | $(call LK_MOVE,400,110000,290000,172000,3200,2800) > workarea/lk/halo.def
+	$(call LK_RUN,band)
+	$(call LK_RUN,halo)
+	! grep -q "LEGAL : 013" workarea/lk/band.log || { echo "nangate_legal_keepout: cells found no row beside the blockage (013)"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/lk/band.log || { echo "nangate_legal_keepout: band not legal"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/lk/halo.log || { echo "nangate_legal_keepout: halo not legal"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 065 : .* searched again in 2D" workarea/lk/band.log || { echo "nangate_legal_keepout: no far choice searched again (065)"; exit 1; }
+	python3 check_keepout.py workarea/lk/band.legal.def --ref workarea/lk/band.def --blockage 0 40 104 72 --max_disp 50
+	python3 check_keepout.py workarea/lk/halo.legal.def --ref workarea/lk/halo.def --halo 100 3 --max_disp 50
+	@echo "nangate_legal_keepout: all expected results"
+
+# nangate_legal_obstacles: legalize_flat on rows cut by many small fixed obstacles, as boundary
+# and tap cells cut a block's rows.  legal_obstacles/gen.py writes 3000 rows, each closed at both
+# ends by a FIXED two-site cell and with a FIXED tap every 4 sites -- 238,500 obstacles -- and
+# 40,000 cells scattered off the rows.  legalize_flat used to test every obstacle against every
+# row, twice (cutting the rows into segments, and the self-check): rows x obstacles, 6053 s of a
+# 7183 s run on a block with 441,684 of them.  Now each obstacle is bisected into the rows it
+# spans, with the same answer byte for byte.  Fails unless the row cutting phase (052) takes at
+# most 5 s -- the released tools take far longer -- and check_obs.py finds, in integer DBU from
+# the DEFs, every component on a row and its site grid, every FIXED one where it was held, and
+# no overlaps.
+nangate_legal_obstacles:
+	mkdir -p workarea/lo
+	python3 legal_obstacles/gen.py workarea/lo 3000 316 4 40000
+	cd workarea/lo && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../legal_obstacles/legal_obs.tcl > legal_obs.log 2>&1
+	grep -q "INFO-ALG-LEGAL : 007 : 40000 movable CORE cell(s), 238500 obstacle(s) held" workarea/lo/legal_obs.log || { echo "nangate_legal_obstacles: the obstacles were not held, see workarea/lo/legal_obs.log"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps among 40000 cell(s) and 238500 obstacle(s)" workarea/lo/legal_obs.log || { echo "nangate_legal_obstacles: the self-check did not pass"; exit 1; }
+	! grep -E "LEGAL : 01[36]" workarea/lo/legal_obs.log || { echo "nangate_legal_obstacles: cells found no row"; exit 1; }
+	@t=$$(grep -o "052 : rows, and the cells taller than one row, took [0-9]* s" workarea/lo/legal_obs.log | grep -o "[0-9]* s$$" | grep -o "[0-9]*"); \
+	  test -n "$$t" -a "$$t" -le 5 || { echo "nangate_legal_obstacles: cutting the rows around the obstacles took $$t s, more than 5 s"; exit 1; }
+	python3 legal_obstacles/check_obs.py workarea/lo/legal_obs.legal.def workarea/lo/legal_obs.def
+	@echo "nangate_legal_obstacles: $$(grep -o 'cells taller than one row, took [0-9]* s' workarea/lo/legal_obs.log | grep -o '[0-9]* s$$') to cut the rows around 238500 obstacles; legal"
+
+# nangate_macro_halo: set_macro_halo honoured by hier_place_all.  nangate_fixed_fp's floorplan with
+# a 4-site, 1-row halo set before hier_place_all: the top's blocks go around the halos (rounded
+# out to the row pairs they are laid on) and its cell pass keeps out of them (113).  The released
+# tools are the control: they laid out blocks and cells against the bare macros and 18 cells sat
+# in a halo until legalize_flat moved them.  Checked from the written DEFs (check_keepout.py):
+# no cell in a halo straight after hier_place_all, and after legalize_flat none and no overlap.
+nangate_macro_halo:
+	mkdir -p workarea
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  TESTRAM ram0 (.A(a[0]));"; print "  TESTRAM ram1 (.A(b[0]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/vedic_fixed.vg
+	cd workarea ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_macro_halo.tcl > macro_halo.log 2>&1
+	grep -q "INFO-TST-HR_PL_ALL : 113 : vedic_16x16: 2 macro halo(s) kept out of the cell pass" workarea/macro_halo.log || { echo "nangate_macro_halo: the cell pass was not given the halos (113)"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/macro_halo.log || { echo "nangate_macro_halo: not legal"; exit 1; }
+	python3 check_keepout.py workarea/mh.def --halo 4 1 --no_overlap_check
+	python3 check_keepout.py workarea/mh.legal.def --halo 4 1 --ref workarea/mh.def
+	@echo "nangate_macro_halo: all expected results"
+
 # nangate_fp_def: read_floorplan_def, a netlist placed inside another tool's floorplan DEF (see
 # nangate_fp_def.tcl).  Fails unless it takes the L's notch as blockage, the DEF's rows of the one
 # site (FS first, decoys left out), dissolves the block holding w1/ram1 so both macros are held,
@@ -574,6 +637,28 @@ nangate_dead_logic:
 	cd workarea/dl_hier && yosys -q -p "read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -noautowire htop.hier.v; hierarchy -check -top htop" > yosys.log 2>&1 || { echo "nangate_dead_logic hier: write_verilog --hier output does not parse, see workarea/dl_hier/yosys.log"; exit 1; }
 	@echo "nangate_dead_logic: all expected results"
 
+# remove_dead_logic -const -hier with black boxes in a submodule instantiated
+# twice (rtls/dead_logic/dead_logic_bbox.v): bb_e is DEFINED as an empty shell,
+# the way synthesis keeps a memory stand-in; bb_m has no definition.  The 4
+# ANDs feeding bb_e (one held at 0 by a constant input) and the 4 XORs feeding
+# bb_m must stay in both instances; the one INV that drives nothing is the
+# only cell that goes.  Checked in the command's report and, independently,
+# by yosys on the --hier netlist: each box's input bus is still driven by its
+# 4 cells.  Control: the released tools remove all 4 ANDs too (10 cells, not
+# 2) -- elaborate leaves no cell for an empty module, so its inputs had no
+# reader -- and the yosys check finds 0 of the 4.
+BBH_YOSYS = read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -sv ../../rtls/dead_logic/dead_logic_bbox_stubs.v
+nangate_bbox_hier:
+	mkdir -p workarea/dl_bbox
+	cd workarea/dl_bbox && PATH=/usr/bin:$$PATH $(ELECTRON)/electron --nogui --cleanlog --nolog -f ../../dead_logic/bbox.tcl > run.log 2>&1
+	grep -q "the inputs of 2 empty module instance(s) (black boxes)" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: the empty module instances were not counted as sinks"; exit 1; }
+	grep -q "CHK_CONST : 008 : 0 cell(s) fold" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: a cell feeding a black box was folded to a tie"; exit 1; }
+	grep -q "RM_DEAD : 014 : per module: 2 cell(s) in 1 module(s) go, 2 of the 2" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: expected exactly the 2 dead INVs to go"; grep "RM_DEAD : 014" workarea/dl_bbox/run.log; exit 1; }
+	test "$$(grep -c '^module .* removed ' workarea/dl_bbox/removed.txt)" -eq 1 && grep -q "module bbh_sub removed dd INV_X1" workarea/dl_bbox/removed.txt || { echo "nangate_bbox_hier: removed something other than dd"; cat workarea/dl_bbox/removed.txt; exit 1; }
+	grep -q "Instance count : 22" workarea/dl_bbox/run.log || { echo "nangate_bbox_hier: expected 22 instances after removal"; exit 1; }
+	cd workarea/dl_bbox && yosys -q -p "$(BBH_YOSYS); read_verilog -noautowire bbh_top.hier.v; hierarchy -check -top bbh_top; select -assert-count 4 bbh_sub/u_e %ci1:+bb_e[d] %ci1:+AND2_X1[ZN] bbh_sub/t:AND2_X1 %i; select -assert-count 4 bbh_sub/u_m %ci1:+bb_m[d] %ci1:+XOR2_X1[Z] bbh_sub/t:XOR2_X1 %i; select -assert-none bbh_sub/dd" > yosys.log 2>&1 || { echo "nangate_bbox_hier: the --hier netlist does not drive both boxes' inputs, see workarea/dl_bbox/yosys.log"; exit 1; }
+	@echo "nangate_bbox_hier: logic feeding an empty-shell black box and an undefined one kept, the dead INV removed, both boxes still driven"
+
 # Black boxes in a gate netlist: cells instantiated, never defined, with no
 # library cell -- an encrypted IP's stub, a PHY frame.  rtls/blackbox has two
 # parameterised ones ("cell #( .W(4) ) inst (...)", one with an escaped name)
@@ -643,6 +728,106 @@ nangate_macro_legal:
 	grep -q "INFO-ALG-LEGAL : 064 : no overlaps among 12 hard macro(s)" workarea/ml/run_on.log || { echo "nangate_macro_legal: macros still overlap"; exit 1; }
 	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/ml/run_on.log || { echo "nangate_macro_legal: cells not legal"; exit 1; }
 	@echo "nangate_macro_legal: all expected results"
+
+# nangate_macro_rules: a node's macro floorplan rules (library.config "macro-rules"
+# on the node entry), here macrorules/rules.json -- made-up values in the
+# schema, on four nangate-sized macros (macrorules/macros.lef: XRAMA/XRAMB with
+# pins on the right edge, XRAMC on the bottom, HBLK the fallback class).
+#   check.tcl: hand-placed FIXED macros, every outcome known: a stacked pair
+#     mirrored about X abutted and aligned, a back-to-back pair at the exact
+#     value and two macros on the grid are legal; one each of T.S.7 (pin edges
+#     facing), T.S.4 (same orientation), T.S.2 (pins on the bottom: no
+#     back-to-back), T.EN.6 (off the left-edge grid), T.S.9 (memory to macro),
+#     abutment-alignment, and T.EN.1 twice (off the step from both die edges).
+#   check_placed.tcl: the same placement PLACED -- legalize_flat must make it legal.
+#   legal.tcl: nangate_macro_legal's flow with ten mixed macros packed by
+#     hier_place_all, abutted and against the die edge (50 violations before).
+#     The released tools ignore the key: on this config they leave 140 (50
+#     placement, 80 ring strips and 10 core keep-outs missing).
+# Checked twice: electron's own counts (MC_RULES 007/010) and check_macro_rules.py
+# on the written DEFs in integer DBU -- spacing, boundary, alignment, the core
+# keep-outs written as placement blockages (and no cell in one), the routing
+# blockage ring.  The checker must find the FIXED case's eight, or it proves nothing.
+MR_RUN = cd workarea/mr && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../macrorules/$(1).tcl > $(1).log 2>&1
+MR_CHECK = python3 check_macro_rules.py --rules macrorules/rules.json --lef macrorules/macros.lef --lef library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef --family ng45 --def workarea/mr/$(1).def > workarea/mr/$(1).check
+MR_FIXED = "T.EN.1 2" "T.EN.6 1" "T.S.2 1" "T.S.4 1" "T.S.7 1" "T.S.9 1" "abutment-alignment 1"
+nangate_macro_rules:
+	mkdir -p workarea/mr
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  memwrap mw0 (.A(a[0]), .B(b[1]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/mr/vedic_mr.vg
+	{ printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; k=0; for m in XRAMA XRAMA XRAMA XRAMA XRAMB XRAMB XRAMC XRAMC HBLK HBLK; do printf '  %s m%d (.A(A), .B(B));\n' $$m $$k; k=$$((k+1)); done; printf 'endmodule\n'; } >> workarea/mr/vedic_mr.vg
+	$(call MR_RUN,check)
+	$(call MR_RUN,check_placed)
+	$(call MR_RUN,legal)
+	grep -qF "6 boundary, 11 macro-to-macro, 4 macro-to-core (NG, family ng45), 6 routing-blockage rule(s), abutted macros aligned" workarea/mr/check.log || { echo "nangate_macro_rules: the rules were not loaded (004)"; exit 1; }
+	grep -qF "INFO-ALG-MC_RULES : 007 : 17 hard macro(s), 17 FIXED: 8 rule violation(s) before (T.EN.1 2, T.EN.6 1, T.S.2 1, T.S.4 1, T.S.7 1, T.S.9 1, abutment-alignment 1)" workarea/mr/check.log || { echo "nangate_macro_rules: FIXED macros not judged as designed (007)"; exit 1; }
+	grep -q "INFO-ALG-MC_RULES : 010 : 0 macro rule violations" workarea/mr/check_placed.log || { echo "nangate_macro_rules: PLACED macros not made legal"; exit 1; }
+	grep -q "INFO-ALG-MC_RULES : 007 : 10 hard macro(s), 0 FIXED: [1-9][0-9]* rule violation(s) before" workarea/mr/legal.log || { echo "nangate_macro_rules: the packed macros should start illegal"; exit 1; }
+	grep -q "INFO-ALG-MC_RULES : 010 : 0 macro rule violations" workarea/mr/legal.log || { echo "nangate_macro_rules: packed macros not made legal"; exit 1; }
+	grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/mr/legal.log || { echo "nangate_macro_rules: cells not legal"; exit 1; }
+	$(call MR_CHECK,mr_fixed)
+	$(call MR_CHECK,mr_placed)
+	$(call MR_CHECK,mr_legal)
+	grep -qx "violations: 8" workarea/mr/mr_fixed.check || { echo "nangate_macro_rules: the checker does not find the FIXED case's eight, see workarea/mr/mr_fixed.check"; exit 1; }
+	for k in $(MR_FIXED); do grep -qx "  $$k" workarea/mr/mr_fixed.check || { echo "nangate_macro_rules: checker: $$k missing"; exit 1; }; done
+	grep -qx "violations: 0" workarea/mr/mr_placed.check || { echo "nangate_macro_rules: checker finds violations after legalize_flat, see workarea/mr/mr_placed.check"; exit 1; }
+	grep -qx "violations: 0" workarea/mr/mr_legal.check || { echo "nangate_macro_rules: checker finds violations in the flow, see workarea/mr/mr_legal.check"; exit 1; }
+	grep -q "^macros: 10, cells: [1-9]" workarea/mr/mr_legal.check || { echo "nangate_macro_rules: the flow DEF has no cells"; exit 1; }
+	@echo "nangate_macro_rules: all expected results"
+
+# nangate_macro_band: a macro-heavy child (memwrap, nothing but hard macros)
+# packed to its -block_targets shape.  The packing alone takes the smallest
+# box within 1:3 and never read w= / h=: on this design it gives the twelve
+# 9.88 x 7 um TESTRAMs 2 columns x 6 rows (19.76 x 42 um) whatever the target
+# says -- the released tools, the control, do that in all three cases.
+#   w   w=0.8 of the 110 um die: one band, 8 + 4 macros in 2 rows, 79.04 x 14 um
+#       (5.6:1), in an 88.2 um wide box (116)
+#   h   h=0.15 only: the narrowest width whose rows fit 16.5 um -- 6 + 6 in
+#       2 rows, 59.28 x 14 um
+#   wh  w=0.3,h=0.15: the width from w=, 3 a row, so 4 rows 28 um tall, and
+#       the warning that this is taller than h= allows (115)
+#   rules  w=0.8 on nangate_macro_rules' ten mixed macros with its made-up
+#       node rules loaded: the pack leaves the rules' macro-to-macro spacing,
+#       1.9 um side by side (memory to macro, the widest) and 2.8 um one above
+#       the other, so the band is born with no spacing violation and
+#       legalize_flat only nudges macros onto the boundary grid (under 1 um).
+#       The control packs them abutted (19 spacing violations) and
+#       legalize_flat moves all ten, up to 11.3 um, eight past the band.
+# Checked on the written DEFs in integer DBU by check_macro_band.py (the band,
+# its rows, overlaps, gaps, die), check_keepout.py (every cell legal around
+# the halos) and check_macro_rules.py (spacing, and every rule after legalize).
+MB_RUN = cd workarea/mb/$(1) && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../../macroband/$(1).tcl > ../$(1).log 2>&1
+MB_BAND = python3 check_macro_band.py workarea/mb/$(1)/band_$(1).def mw0/ --lef $(2) > workarea/mb/$(1).band
+MB_EXPECT = grep -qF "$(2)" workarea/mb/$(1) || { echo "nangate_macro_band: expected \"$(2)\" in workarea/mb/$(1)"; exit 1; }
+nangate_macro_band:
+	mkdir -p workarea/mb/w workarea/mb/h workarea/mb/wh workarea/mb/rules
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  memwrap mw0 (.A(a[0]), .B(b[1]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/mb/vedic_mw.vg
+	{ cat workarea/mb/vedic_mw.vg; printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; for k in 0 1 2 3 4 5 6 7 8 9 10 11; do printf '  TESTRAM ram%d (.A(A));\n' $$k; done; printf 'endmodule\n'; } > workarea/mb/vedic_macros.vg
+	{ cat workarea/mb/vedic_mw.vg; printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; k=0; for m in XRAMA XRAMA XRAMA XRAMA XRAMB XRAMB XRAMC XRAMC HBLK HBLK; do printf '  %s m%d (.A(A), .B(B));\n' $$m $$k; k=$$((k+1)); done; printf 'endmodule\n'; } > workarea/mb/rules/vedic_mr.vg
+	for c in w h wh; do cp workarea/mb/vedic_macros.vg workarea/mb/$$c/; done
+	$(call MB_RUN,w) & $(call MB_RUN,h) & $(call MB_RUN,wh) & $(call MB_RUN,rules) & wait
+	for c in w h wh rules; do grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/mb/$$c.log || { echo "nangate_macro_band: $$c not legal"; exit 1; }; done
+	$(call MB_EXPECT,w.log,INFO-TST-HR_PL_ALL : 116 : memwrap (mw0): shaped 88.2 x 14.0 um by its block target)
+	$(call MB_EXPECT,h.log,INFO-TST-HR_PL_ALL : 116 : memwrap (mw0): shaped 59.3 x 16.8 um by its block target)
+	grep -qF "WARN-TST-HR_PL_ALL : 115 : memwrap (mw0): its macros packed 33.0 um wide come out 28.0 um tall, taller than the 16.5 um its block target allows" workarea/mb/wh.log || { echo "nangate_macro_band: wh: no warning that the rows are taller than h= (115)"; exit 1; }
+	@! grep -q "HR_PL_ALL : 115" workarea/mb/w.log workarea/mb/h.log workarea/mb/rules.log || { echo "nangate_macro_band: 115 where the rows fit"; exit 1; }
+	for c in w h wh; do $(call MB_BAND,$$c,fixed_fp/testram.lef) && python3 check_keepout.py workarea/mb/$$c/band_$$c.legal.def --halo 4 1 || exit 1; done
+	$(call MB_BAND,rules,macrorules/macros.lef)
+	$(call MB_EXPECT,w.band,band: 79.04 x 14.00 um)
+	$(call MB_EXPECT,h.band,band: 59.28 x 14.00 um)
+	$(call MB_EXPECT,wh.band,band: 29.64 x 28.00 um)
+	$(call MB_EXPECT,rules.band,band: 85.88 x 14.00 um)
+	$(call MB_EXPECT,wh.band,rows: 4)
+	for c in w h rules; do grep -qx "rows: 2" workarea/mb/$$c.band || { echo "nangate_macro_band: $$c is not 2 rows"; exit 1; }; done
+	for c in w h wh rules; do grep -qx "overlaps: 0" workarea/mb/$$c.band && grep -qx "outside die: 0" workarea/mb/$$c.band || { echo "nangate_macro_band: $$c macros overlap or leave the die"; exit 1; }; done
+	$(call MB_EXPECT,rules.band,gap x: 1.900)
+	@awk '/^gap y:/ { if ($$3 + 0 < 2.8) { print "nangate_macro_band: rows only " $$3 " um apart, the rules ask 2.8"; exit 1 } }' workarea/mb/rules.band
+	python3 check_macro_rules.py --rules macrorules/rules.json --lef macrorules/macros.lef --lef library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef --family ng45 --def workarea/mb/rules/band_rules.def > workarea/mb/rules.packed.check || true
+	@! grep -q "^  T\.S\." workarea/mb/rules.packed.check || { echo "nangate_macro_band: the packed macros break spacing rules, see workarea/mb/rules.packed.check"; exit 1; }
+	python3 check_macro_rules.py --rules macrorules/rules.json --lef macrorules/macros.lef --lef library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef --family ng45 --def workarea/mb/rules/band_rules.legal.def > workarea/mb/rules.legal.check
+	grep -qx "violations: 0" workarea/mb/rules.legal.check || { echo "nangate_macro_band: rule violations after legalize_flat, see workarea/mb/rules.legal.check"; exit 1; }
+	python3 check_macro_band.py workarea/mb/rules/band_rules.legal.def mw0/ --lef macrorules/macros.lef --ref workarea/mb/rules/band_rules.def > workarea/mb/rules.legal.band
+	@awk '/^moved:/ { if ($$4 + 0 >= 1) { print "nangate_macro_band: legalize_flat moved a packed macro " $$4 " um"; exit 1 } }' workarea/mb/rules.legal.band
+	@echo "nangate_macro_band: all expected results"
 
 # Escaped names, end to end.  Synthesis writes every net a flatten builds from
 # a generate scope or an absorbed child as an escaped name, "\\g_lane[3].u.n ";
@@ -826,7 +1011,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1090,6 +1275,38 @@ undefined_mod:
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../undefined_mod/allow.tcl > unknown_allow.log 2>&1; true
 	test -f workarea/allow.vg.gz || grep -q "HR_SYN : 067" workarea/unknown_allow.log || { echo "undefined_mod: --allow_unknown neither wrote a netlist nor said the plugin refuses it"; tail -5 workarea/unknown_allow.log; exit 1; }
 	@echo "undefined_mod: an undefined module is an error by default and an empty box with --allow_unknown on a plugin that takes it"
+
+# A stand-in kept with keep_hierarchy (keptsub/kept.sv), under -flatten_below
+# so it is absorbed, used under two parents that are boundaries.  Each
+# parent's netlist then holds two modules, the stand-in first.  Checked:
+# (1) each parent's .ports is that parent's own ports, so the top reads them
+#     (released tools: "Module \ks_mid2 ... is not part of the design");
+# (2) the joined netlist defines the stand-in once (released join, fed good
+#     netlists: yosys "Re-definition of module \ks_a_stub");
+# (3) yosys reads the joined netlist whole: 249 cells, 40 flops, and electron
+#     reads it back to 249 + its 1 assign buffer;
+# (4) the same with only the top a boundary: the top's file holds the
+#     stand-in first, and --verify must find the top in it;
+# (5) the join refuses two DIFFERENT definitions under one name.
+KS_LIB = ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib
+nangate_keptsub:
+	mkdir -p workarea && rm -rf workarea/hs_keptsub workarea/hs_keptsub_top workarea/keptsub_clash workarea/keptsub.vg.gz workarea/keptsub_top.vg.gz
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../keptsub/synth.tcl > keptsub.log 2>&1
+	! grep -q "ERROR" workarea/keptsub.log || { echo "nangate_keptsub: hier_synthesis failed"; grep ERROR workarea/keptsub.log | head -3; exit 1; }
+	for m in ks_mid1 ks_mid2; do grep -q "^module $$m(" workarea/hs_keptsub/netlists/$$m.ports || { echo "nangate_keptsub: $$m.ports is not $$m's"; exit 1; }; done
+	test "$$(grep -c '^module ks_a_stub(' workarea/hs_keptsub/netlists/ks_mid1.v workarea/hs_keptsub/netlists/ks_mid2.v | grep -c ':1$$')" -eq 2 || { echo "nangate_keptsub: the stand-in is not in both parents' netlists (the case is not exercised)"; exit 1; }
+	test "$$(grep -c '^module ks_a_stub(' workarea/hs_keptsub/netlist.v)" -eq 1 || { echo "nangate_keptsub: the joined netlist does not define the stand-in exactly once"; exit 1; }
+	grep -q "HR_SYN : 099 : 1 module definition(s) held by more than one netlist" workarea/keptsub.log || { echo "nangate_keptsub: the join did not report the shared definition"; exit 1; }
+	cd workarea && yosys -q -p "read_liberty -lib $(KS_LIB); read_verilog hs_keptsub/netlist.v; hierarchy -check -top ks_top; flatten; select -assert-count 249 t:* t:\$$scopeinfo %d; select -assert-count 40 t:DFF_X2" > keptsub_yosys.log 2>&1 || { echo "nangate_keptsub: yosys does not read the joined netlist to 249 cells, 40 flops; see workarea/keptsub_yosys.log"; exit 1; }
+	grep -q "Instance count : 250" workarea/keptsub.log || { echo "nangate_keptsub: the netlist did not read back whole"; grep "Instance count" workarea/keptsub.log; exit 1; }
+	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../keptsub/synth_top.tcl > keptsub_top.log 2>&1
+	grep -q "HR_SYN : 029 : ks_top is 241 standard cell(s)" workarea/keptsub_top.log || { echo "nangate_keptsub: with only the top a boundary, --verify did not find it"; grep "ERROR" workarea/keptsub_top.log | head -3; exit 1; }
+	grep -q "^module ks_top(" workarea/hs_keptsub_top/netlists/ks_top.ports || { echo "nangate_keptsub: ks_top.ports is not ks_top's"; exit 1; }
+	mkdir -p workarea/keptsub_clash && cp -r workarea/hs_keptsub/netlists workarea/keptsub_clash/
+	sed -i '/^module ks_a_stub(/,/^endmodule/s/XOR2_X1/XNOR2_X1/' workarea/keptsub_clash/netlists/ks_mid2.v
+	cd $(ELECTRON) && perl -e 'require "./PARSER/make_hier_synthesis"; exit(dbfHierSynthJoin("$(CURDIR)/workarea/hs_keptsub/lvl", "$(CURDIR)/workarea/keptsub_clash/netlists", "$(CURDIR)/workarea/keptsub_clash/netlist.v") ? 1 : 0)' > $(CURDIR)/workarea/keptsub_clash/join.log 2>&1 || { echo "nangate_keptsub: the join took two different definitions of one module"; exit 1; }
+	grep -q "HR_SYN : 098 : ks_a_stub is defined differently" workarea/keptsub_clash/join.log && test ! -f workarea/keptsub_clash/netlist.v || { echo "nangate_keptsub: the clash was not reported, or a netlist was written"; cat workarea/keptsub_clash/join.log; exit 1; }
+	@echo "nangate_keptsub: each parent's .ports is its own, the shared stand-in joined once and read whole (249 cells, 40 flops), the top found in a file it shares, a clash refused"
 
 # hier_synthesis -patch on a header the filelist only reaches through +incdir+:
 # a flop macro written as a ternary on its async reset, which yosys-slang will

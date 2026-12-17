@@ -288,6 +288,8 @@
 #               --no_snap_x : leave x off the site grid
 #               --report_only : say what it would do and change nothing
 #               --incremental : keep the legal cells, repair only the rest
+#               --no_2d_search : a far row choice beside a keep-out is final,
+#                                as before (see FAR CHOICES in pass 2)
 #
 # OUTPUTS
 #               instance locations in CADB, and the instance boxes
@@ -362,6 +364,9 @@ my $dbinUm = 0;
 #     be -- measured, unbounded it takes nangate_flat from 116 unrouted nets to
 #     480, bounded at two it improves them. -->
 my $dbinRows = 2;
+#<!-- A row choice further than a density column is searched again in 2D;
+#     see "FAR CHOICES" in pass 2.  0 is the behaviour before, for A/B. -->
+my $search2d = 1;
 #<!-- Pass 1b, pin density relief by padding.  OFF by default for the same
 #     reason pass 1 is: it is new, and nothing about it is measured yet. -->
 my $doPinPad = 0;
@@ -398,6 +403,10 @@ if ( $noOfArguments > 0 && ($_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP'
   print "                                     nearest row however full that row\n";
   print "                                     already is locally.  The behaviour\n";
   print "                                     before the cap existed, kept for A/B\n";
+  print "                      --no_2d_search a cell beside or inside a keep-out (a macro,\n";
+  print "                                     its halo, a blockage) searches only -rows\n";
+  print "                                     either side and may cross the keep-out\n";
+  print "                                     along its row, as before; kept for A/B\n";
   print "                      --pin_spread   relieve PIN density by padding the\n";
   print "                                     cells in the densest tiles, so that\n";
   print "                                     Abacus opens real gaps there.  Off by\n";
@@ -452,6 +461,7 @@ for (my $i = 0; $i < $noOfArguments; $i++) {
   elsif ($_[$i] eq "-dbin")        { $dbinUm = $_[$i+1]; }
   elsif ($_[$i] eq "--no_dbin")    { $dbinUm = -1; }
   elsif ($_[$i] eq "-dbin_rows")   { $dbinRows = $_[$i+1]; }
+  elsif ($_[$i] eq "--no_2d_search") { $search2d = 0; }
   elsif ($_[$i] eq "--pin_spread")   { $doPinPad = 1; }
   elsif ($_[$i] eq "--no_pin_spread"){ $doPinPad = 0; }
   elsif ($_[$i] eq "-pin_grid")    { $pinGridUm = $_[$i+1]; }
@@ -541,6 +551,16 @@ unless ( $nRows > 0 ) {
 }
 if ( $siteX <= 0 ) { $siteX = 1; $noSnapX = 1; }
 
+#<!-- The node's macro floorplan rules (library.config "macro-rules"): the
+#     PLACED hard macros moved to where the rules allow before they are taken
+#     as obstacles below, FIXED ones reported.  Nothing here without the
+#     rules, and nothing for legalize_module's problem or --report_only. -->
+if ( ! $src && &dbfMacroRulesOn ) {
+  if ( $reportOnly ) { my ($v) = &dbfMacroRulesCheckAll([ @die[0 .. 3] ]); my $t = 0; $t += $_ foreach ( values %$v );
+                       print "INFO-ALG-MC_RULES : 012 : $t macro rule violation(s)" . ( $t ? " (" . &dbfMacroRulesFmt($v) . ")" : "" ) . "\n"; }
+  else { &dbfMacroRulesLegalize([ @die[0 .. 3] ]); }
+}
+
 #------------------------- movable and obstacles --------------------------#
 #<!-- Movable is a CORE cell the database calls PLACED.  FIXED never moves, and
 #     anything that is not CORE -- a macro, a pad -- is an obstacle: it is not a
@@ -603,7 +623,7 @@ foreach my $inst ( $src ? () : sort keys %CADB ) {
   push(@macroBox, [ $x, $y, $x + $w, $y + $h, $inst ]) if ( $class =~ m/^BLOCK/ );
 
   if ( $haloOn && ! $isCore ) {
-    push(@obs, [ &dbfMacroHaloBox($x, $y, $x + $w, $y + $h, $haloXo, ( $noSnapX ? 0 : $siteX ), $rowY[0], $rowH) ]);
+    push(@obs, [ &dbfMacroHaloBox($x, $y, $x + $w, $y + $h, $haloXo, ( $noSnapX ? 0 : $siteX ), $rowY[0], $rowH, $cellref) ]);
     $haloCnt++;
     next;
   }
@@ -634,7 +654,9 @@ my $nMov = @mov;
 my $nObs = @obs;
 print "INFO-ALG-LEGAL : 007 : $nMov movable CORE cell(s), $nObs obstacle(s) held\n";
 print "INFO-ALG-LEGAL : 059 : $haloCnt of them held with their halo, $MACRO_HALO_SITES site(s) and $MACRO_HALO_ROWS row(s) (set_macro_halo)\n"
-  if ( $haloOn );
+  if ( $haloOn && &dbfMacroHaloSet );
+print "INFO-ALG-LEGAL : 066 : $haloCnt of them held with the macro rules' core keep-out\n"
+  if ( $haloOn && ! &dbfMacroHaloSet );
 #<!-- Macros are obstacles here and never move, so two that overlap stay
 #     overlapping -- and the self-check below compares cells with obstacles,
 #     never obstacles with each other.  An overlap of hard macros is illegal
@@ -906,6 +928,28 @@ my $writeBack = sub {
   &set_inst_box;
 };
 
+#<!-- The obstacles each row's band meets, by row index, each list in @obs
+#     order.  Both the row cutting (pass 2) and the self-check used to test
+#     every obstacle against every row: rows x obstacles.  On a block with
+#     441,684 fixed boundary and tap cells that was 6053 s of a 7183 s run in
+#     the cutting alone, and the self-check paid it again inside the 394 s
+#     between Abacus and its report; on nangate_legal_obstacles (3000 rows,
+#     238,500 obstacles) the command went from 69 s to 7 s.  Here each
+#     obstacle bisects to the first row it can touch and walks up while it
+#     still does -- the same strict tests as before ($o->[3] <= $y or
+#     $o->[1] >= $y + $rowH means no overlap), and the rows are sorted, so
+#     the rows found are exactly the ones the full scan kept, and each row's
+#     list comes out in the order the scan pushed it. -->
+my @obsOfRow = map { [] } @rowY;
+foreach my $o ( @obs ) {
+  my ($lo, $hi) = (0, $nRows);
+  while ( $lo < $hi ) {                          #<!-- first row with $o->[1] < y + rowH -->
+    my $mid = int( ($lo + $hi) / 2 );
+    if ( $o->[1] >= $rowY[$mid] + $rowH ) { $lo = $mid + 1; } else { $hi = $mid; }
+  }
+  for ( my $r = $lo ; $r < $nRows && $o->[3] > $rowY[$r] ; $r++ ) { push(@{$obsOfRow[$r]}, $o); }
+}
+
 #<!-- The legalizer checks its own answer before writing it: every row swept
 #     in integer DBU, cells against cells and against obstacles.  It reported
 #     success on a design whose macros sat off the site grid while leaving 26
@@ -920,11 +964,11 @@ my $selfCheck = sub {
     ($x, $y) = @{$at{$inst}} if ( exists $at{$inst} );
     for ( my $k = 0 ; $k * $rowH < $h ; $k++ ) { push(@{$row{$y + $k * $rowH}}, [ $x, $x + $w, 0, $inst ]); }
   }
-  foreach my $o ( @obs ) {
-    foreach my $y ( @rowY ) {
-      next if ( $o->[3] <= $y || $o->[1] >= $y + $rowH );
-      push(@{$row{$y}}, [ $o->[0], $o->[2], 1, "" ]) if ( exists $row{$y} );
-    }
+  #<!-- per row from @obsOfRow, not every obstacle against every row -->
+  for ( my $r = 0 ; $r < $nRows ; $r++ ) {
+    my $y = $rowY[$r];
+    next unless ( exists $row{$y} );
+    push(@{$row{$y}}, [ $_->[0], $_->[2], 1, "" ]) foreach ( @{$obsOfRow[$r]} );
   }
   my ($bad, $ex) = (0, "");
   foreach my $y ( keys %row ) {
@@ -1309,10 +1353,10 @@ my $phaseDone = sub {
 #     it in two, and each piece is legalized on its own: a cell cannot slide
 #     through a macro. -->
 my %seg = ();          #<!-- y => [ [x0,x1], ... ] -->
-foreach my $y ( @rowY ) {
+for ( my $r = 0 ; $r < $nRows ; $r++ ) {
+  my $y = $rowY[$r];
   my @cut = ();
-  foreach my $o ( @obs ) {
-    next if ( $o->[3] <= $y || $o->[1] >= $y + $rowH );      #<!-- no y overlap -->
+  foreach my $o ( @{$obsOfRow[$r]} ) {                       #<!-- only those with y overlap -->
     my $a = ( $o->[0] > $rowX0{$y} ) ? $o->[0] : $rowX0{$y};
     my $b = ( $o->[2] < $rowX1{$y} ) ? $o->[2] : $rowX1{$y};
     push(@cut, [$a, $b]) if ( $b > $a );
@@ -1660,6 +1704,15 @@ else {
   print "INFO-ALG-LEGAL : 040 : --no_dbin, the row assignment ignores local density\n";
 }
 
+#<!-- How far a row choice may be before it is searched again in 2D (FAR
+#     CHOICES, in pass 2): a density column, and never less than a row past
+#     the capped attempt's window. -->
+my $far = ( $dbin > 0 ) ? $dbin : ( $rowWin + 1 ) * $rowH;
+{
+  my $capRows = ($dbinRows < $rowWin) ? $dbinRows : $rowWin;
+  $far = ( $capRows + 1 ) * $rowH if ( $far < ( $capRows + 1 ) * $rowH );
+}
+
 #<!-- Abacus on one segment.  Cells arrive in x order; a cell that will not fit
 #     after the last cluster starts a new one, otherwise it joins and the
 #     cluster slides to the weighted mean of its members' targets, merging into
@@ -1726,6 +1779,7 @@ my %segFree = ();      #<!-- "y,segIdx" => remaining width -->
 #     obstacle now, not a candidate. -->
 my @byY = sort { $b->[2] <=> $a->[2] || $a->[3] <=> $b->[3] } @single;
 my $noRoom = 0;
+my ($pastWin, $walked, $retried) = (0, 0, 0);    #<!-- FAR CHOICES, in pass 2 -->
 my ($movedRow, $movedRowSum, $movedRowMax) = (0, 0, 0);
 my ($placed, $sumDisp, $maxDisp, $maxDispInst) = (0, 0, 0, "");
 my $overLimit = 0;
@@ -1803,6 +1857,7 @@ my $rowsAndAbacus = sub {
     }
   }
   $noRoom = 0;
+  ($pastWin, $walked, $retried) = (0, 0, 0);
   ($movedRow, $movedRowSum, $movedRowMax) = (0, 0, 0);
   ($placed, $sumDisp, $maxDisp, $maxDispInst) = (0, 0, 0, "");
   $overLimit = 0;
@@ -1863,14 +1918,57 @@ foreach my $m ( @byY ) {
   #     So the cap is a preference with a guaranteed fallback, never a reason
   #     to fail.  $useCap == 0 is exactly the old behaviour, which is what
   #     --no_dbin selects for the whole run. -->
-  my ($pickKey, $pickCost, $pickBin, $pickR);
-  foreach my $useCap ( ($dbin > 0) ? (1, 0) : (0) ) {
-  ($pickKey, $pickCost, $pickBin, $pickR) = (undef, undef, undef, undef);
+  #<!-- FAR CHOICES, AND A THIRD ATTEMPT.  Both attempts above take a
+  #     segment's cost at the point of it nearest the target and stop at their
+  #     window, and next to a keep-out -- a macro, its set_macro_halo halo, a
+  #     placement blockage -- each of those goes wrong:
+  #
+  #       - the capped attempt finds the bin beside the keep-out full in its
+  #         two rows and takes, in one of them, a segment on the FAR side of
+  #         the keep-out whose bin has room: a whole keep-out away along the
+  #         row, when a row a little further out had room right there;
+  #       - past a keep-out taller than the -rows window the fallback finds
+  #         only the far side, or nothing, and a cell with nothing keeps its
+  #         illegal place.
+  #
+  #     Measured on vedic with a blockage 104 of its 110 um wide and 32 um
+  #     tall: cells 86-104 um along their rows, and 231 cells found no row,
+  #     181 of them overlapping after legalize_flat.
+  #
+  #     So a choice further than $far -- a column of the density cap, the
+  #     scale at which its estimate means anything -- is not final.  Attempt 3
+  #     (capped, $useCap 2) searches again in 2D: the rows past -dbin_rows
+  #     and past -rows for as long as a further row could still be nearer,
+  #     and along each row the nearest bin with room rather than only the
+  #     bin at the nearest point, the cell then aimed at that bin so Abacus
+  #     puts it there rather than packing it against the keep-out.  It starts
+  #     from the far choice and replaces it only with a nearer one.  The
+  #     fallback likewise searches past -rows while its best is far or there
+  #     is none.  A choice within $far -- every choice on a design without
+  #     keep-outs, in practice -- is left exactly as it was, so the cap stays
+  #     bounded at -dbin_rows (see the head of the file for why it must).
+  #     --no_2d_search restores the old search. -->
+  my $capWin = ($dbinRows < $rowWin) ? $dbinRows : $rowWin;
+  my ($pickKey, $pickCost, $pickBin, $pickR, $pickTx);
+  my @tries = ( $dbin > 0 ) ? ( $search2d ? (1, 3, 0) : (1, 0) ) : (0);
+  foreach my $try ( @tries ) {
+  my $useCap = $try;
+  if ( $try == 3 ) {
+    next unless ( defined $pickKey && $pickCost > $far );
+    $useCap = 2;
+    $retried++;
+  }
+  elsif ( defined $pickKey ) { last; }
+  else {
+  ($pickKey, $pickCost, $pickBin, $pickR, $pickTx) = (undef, undef, undef, undef, undef);
+  }
   #<!-- the capped attempt looks only $dbinRows rows out; the fallback below
   #     uses the full -rows window, so the bound can never leave a cell
   #     unplaced -- it only limits how far the CAP is allowed to reach. -->
-  my $win = ( $useCap ) ? ( ($dbinRows < $rowWin) ? $dbinRows : $rowWin ) : $rowWin;
-  for ( my $d = 0 ; $d <= $win ; $d++ ) {
+  my $win = ( $useCap == 1 ) ? $capWin : $rowWin;
+  my $ext = ( $search2d && $useCap != 1 ) ? 1 : 0;
+  for ( my $d = 0 ; $d < $nRows ; $d++ ) {
+    last if ( $d > $win && ! ( $ext && ( ! defined $pickKey || $pickCost > $far ) ) );
     foreach my $r ( ($best - $d), ($best + $d) ) {
       next if ( $d > 0 && $r == $best );
       next if ( $r < 0 || $r >= $nRows );
@@ -1900,7 +1998,7 @@ foreach my $m ( @byY ) {
         my $mid = int( ($lo2 + $hi2) / 2 );
         if ( $segs->[$mid][1] > $tx ) { $hi2 = $mid; } else { $lo2 = $mid + 1; }
       }
-      my ($rbCost, $rbS, $rbBi);
+      my ($rbCost, $rbS, $rbBi, $rbTx);
       my $tryS = sub {
         my ($s) = @_;
         my $k = "$y,$s";
@@ -1915,19 +2013,57 @@ foreach my $m ( @byY ) {
         #     bin holding the cell's left edge: a cell is narrow next to a
         #     column and splitting it across two bins buys nothing. -->
         my $bi;
+        my $tgt = $tx;
         if ( $dbin > 0 ) {
           $bi = int( ($wx - $binX0) / $dbin );
           $bi = 0 if ( $bi < 0 );
           $bi = $nBins - 1 if ( $bi > $nBins - 1 );
           if ( $useCap ) {
             my $cap = $binCap{"$r,$bi"};
-            return unless ( defined $cap );
-            return if ( $binLoad{"$r,$bi"} + $w > $cap );
+            my $full = ( ! defined $cap || $binLoad{"$r,$bi"} + $w > $cap ) ? 1 : 0;
+            if ( $full && $useCap == 2 ) {
+              #<!-- attempt 3: the nearest bin of this segment with room,
+              #     walked out both ways from the full one, and the cell aimed
+              #     at that bin rather than at the keep-out, so that Abacus
+              #     puts it there instead of packing it against the edge -->
+              my $bs0 = int( ($sx0 - $binX0) / $dbin );
+              my $bs1 = int( ($sx1 - $w - $binX0) / $dbin );
+              $bs0 = 0 if ( $bs0 < 0 );
+              $bs1 = $nBins - 1 if ( $bs1 > $nBins - 1 );
+              my ($bb, $bx, $bc);
+              for ( my $k = 1 ; ; $k++ ) {
+                my $any = 0;
+                foreach my $b ( $bi - $k, $bi + $k ) {
+                  next if ( $b < $bs0 || $b > $bs1 );
+                  my $lo = $binX0 + $b * $dbin;
+                  my $hi = $lo + $dbin;
+                  $lo = $sx0 if ( $sx0 > $lo );
+                  $hi = $sx1 if ( $sx1 < $hi );
+                  my $lb = ( $tx < $lo ) ? $lo - $tx : ( ( $tx > $hi ) ? $tx - $hi : 0 );
+                  $lb += $dy;
+                  next if ( defined $bc && $lb >= $bc );
+                  next if ( defined $rbCost && $lb >= $rbCost );
+                  next if ( defined $pickCost && $lb >= $pickCost );
+                  $any = 1;
+                  my $c = $binCap{"$r,$b"};
+                  next unless ( defined $c && $binLoad{"$r,$b"} + $w <= $c );
+                  my $x = $tx;
+                  $x = $hi - $w if ( $x > $hi - $w );
+                  $x = $lo if ( $x < $lo );
+                  my $cost = abs($x - $tx) + $dy;
+                  ($bb, $bx, $bc) = ($b, $x, $cost) if ( ! defined $bc || $cost < $bc );
+                }
+                last unless ( $any );
+              }
+              return unless ( defined $bb );
+              ($bi, $wx, $tgt) = ($bb, $bx, $bx);
+            }
+            elsif ( $full ) { return; }
           }
         }
         my $cost = abs($wx - $tx) + $dy;
         if ( ! defined $rbCost || $cost < $rbCost || ( $cost == $rbCost && $s < $rbS ) ) {
-          ($rbCost, $rbS, $rbBi) = ($cost, $s, $bi);
+          ($rbCost, $rbS, $rbBi, $rbTx) = ($cost, $s, $bi, $tgt);
         }
       };
       my ($nxL, $pvL) = ( $nextLive{$y}, $prevLive{$y} );
@@ -1948,6 +2084,7 @@ foreach my $m ( @byY ) {
         $pickKey = "$y,$rbS";
         $pickBin = ( defined $rbBi ) ? "$r,$rbBi" : undef;
         $pickR = $r;
+        $pickTx = $rbTx;
       }
     }
     #<!-- Stop widening once no row further out could possibly win.
@@ -1968,14 +2105,15 @@ foreach my $m ( @byY ) {
     #     change what any surviving candidate costs. -->
     last if ( defined $pickCost && $pickCost <= ($d + 1) * $rowH );
   }
-  last if ( defined $pickKey );
   }#foreach useCap
 
   unless ( defined $pickKey ) {
     $noRoom++;
     next;
   }
-  push(@{$inSeg{$pickKey}}, [$inst, $w, $tx]);
+  $pastWin++ if ( abs($pickR - $best) > $rowWin );
+  $walked++ if ( $pickTx != $tx );
+  push(@{$inSeg{$pickKey}}, [$inst, $w, $pickTx]);
   $segFree{$pickKey} -= $w;
   if ( $segFree{$pickKey} < $minW ) {
     my ($py, $ps) = split(/,/, $pickKey);
@@ -2181,6 +2319,10 @@ printf("INFO-ALG-LEGAL : 018 : legalized %d cell(s), average move %.3f um, worst
        ( $maxDispInst ne "" ) ? " on $maxDispInst" : "");
 if ( defined $limit && $overLimit > 0 ) {
   printf("WARN-ALG-LEGAL : 019 : %d cell(s) moved further than %g um\n", $overLimit, $maxDispUm);
+}
+if ( $retried + $pastWin > 0 ) {
+  printf("INFO-ALG-LEGAL : 065 : %d cell(s) whose row choice was further than %.2f um searched again in 2D: %d aimed at the nearest bin with room along a row, %d took a row past the -rows window of %d\n",
+         $retried, $far / $dbu, $walked, $pastWin, $rowWin);
 }
 if ( $movedRow > 0 ) {
   printf("INFO-ALG-LEGAL : 041 : %d cell(s) took a row other than their nearest, %.2f rows on average, %d at most\n",

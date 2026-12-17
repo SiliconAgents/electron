@@ -88,6 +88,13 @@ my $config = parse_config($config_file);
         print "WARN-PAR-CONFIG : 008 : every family's LEFs are read and the rows take the smallest site --\n";
         print "WARN-PAR-CONFIG : 008 : pass -cell_family <name> to read one family and place on its site\n";
     }
+    #<!-- the node's macro floorplan rules ("macro-rules" on the node entry,
+    #     beside "files" -- not in a family's floorplan block, which would
+    #     switch the family floorplan on): loaded for the first chosen
+    #     family, since macro-to-core differs per family.  No key, no rules,
+    #     and every command that reads them behaves as before. -->
+    &dbfMacroRulesLoad(&dbfConfigMacroRulesFile($config, $foundry, $tech_node),
+                       @$families ? $families->[0]{name} : "");
     my $lefs_skipped = 0;
 
     my $output_file = "load_lefs.tcl";
@@ -455,6 +462,16 @@ sub dbfConfigInCellFamily {
 #------------------------------------------------------------------------------------------#
 #<!-- The config's file group for a foundry / node / layer, the same one the
 #     loops below walk.  undef when there is none. -->
+#<!-- the node entry's "macro-rules" file, or "" -->
+sub dbfConfigMacroRulesFile {
+    my ($config, $foundry, $tech_node) = @_;
+    return "" unless ( exists $config->{$foundry} && ref($config->{$foundry}{node}) eq 'ARRAY' );
+    foreach my $node (@{$config->{$foundry}{node}}) {
+        next if ( defined $tech_node && $tech_node ne "" && $node->{type} !~ /$tech_node/i );
+        return ( defined $node->{'macro-rules'} && ! ref($node->{'macro-rules'}) ) ? $node->{'macro-rules'} : "";
+    }
+    return "";
+}
 sub dbfConfigFileGroup {
     my ($config, $foundry, $tech_node, $layer) = @_;
     return undef unless ( exists $config->{$foundry} && exists $config->{$foundry}{node} );

@@ -360,6 +360,16 @@ foreach my $inst ( keys %func ) {
     $nOut++;
     $nConst++ if ( exists $val{$net} );
   }
+  #<!-- A cell driving an input of an empty module instance (a black box
+  #     defined as a shell) stays: the box is no cell in the flat database, so
+  #     the tie that replaces a folded driver would reach every reader but it
+  #     and leave the box's pin undriven. -->
+  my $toBox = 0;
+  foreach my $pin ( keys %{$f->{OUT}} ) {
+    my $net = $pins->{$pin};
+    $toBox = 1 if ( defined $net && exists $g->{BOX_NETS}{$net} );
+  }
+  next if ( $toBox );
   if ( $nOut && ( $nOut == $nConst || ( defined $why{$inst} && $why{$inst} =~ /^X / ) ) ) {
     $cut{$inst} = 1;
     my $cell = $CADB{$inst}->dbCadbGetCellref;

@@ -56,15 +56,36 @@ print "INFO-ALG-ST_MC_HL : 004 : macro halo: $sites site(s) left and right, $row
 }# sub set_macro_halo
 
 #<!-- 1 when a halo is set -->
+#<!-- or when the node's macro rules give the macros a core keep-out
+#     (dbfMacroRulesCoreBox): then a macro of a rule class is held as that,
+#     and any other non-CORE cell as its bare box unless a halo is set -->
 sub dbfMacroHaloOn {
-return ( defined $MACRO_HALO_SITES && defined $MACRO_HALO_ROWS ) ? 1 : 0;
+return 1 if ( defined $MACRO_HALO_SITES && defined $MACRO_HALO_ROWS );
+return &dbfMacroRulesCoreOn;
 }# sub dbfMacroHaloOn
+
+#<!-- 1 when set_macro_halo is set (not just the rules) -->
+sub dbfMacroHaloSet {
+return ( defined $MACRO_HALO_SITES && defined $MACRO_HALO_ROWS ) ? 1 : 0;
+}
 
 #<!-- The halo of one box, all DBU: snapped outward to the site grid (origin
 #     $xo, pitch $siteX) and the rows (origin $yo, height $rowH), then widened.
 #     With no site pitch the x edges are only widened by nothing. -->
+#<!-- $ref, when given and the macro rules apply to it: the rules' core
+#     keep-out, at least as wide as the halo on each side.  Without $ref, or
+#     without rules, exactly as before. -->
 sub dbfMacroHaloBox {
-my ($x0, $y0, $x1, $y1, $xo, $siteX, $yo, $rowH) = @_;
+my ($x0, $y0, $x1, $y1, $xo, $siteX, $yo, $rowH, $ref) = @_;
+if ( defined $ref && &dbfMacroRulesCoreOn && &dbfMacroRulesClass($ref) ne "" ) {
+  my @m = ( 0, 0, 0, 0 );
+  if ( &dbfMacroHaloSet ) {
+    my @h = &dbfMacroHaloBox($x0, $y0, $x1, $y1, $xo, $siteX, $yo, $rowH);
+    @m = ( $x0 - $h[0], $y0 - $h[1], $h[2] - $x1, $h[3] - $y1 );
+  }
+  return &dbfMacroRulesCoreBox($ref, $x0, $y0, $x1, $y1, $xo, $siteX, $yo, $rowH, \@m);
+}
+return ($x0, $y0, $x1, $y1) unless ( &dbfMacroHaloSet );
 my ($n, $r) = ($MACRO_HALO_SITES, $MACRO_HALO_ROWS);
 if ( defined $siteX && $siteX > 0 ) {
   $x0 = $xo + POSIX::floor(($x0 - $xo) / $siteX) * $siteX - $n * $siteX;
@@ -74,6 +95,57 @@ $y0 = $yo + POSIX::floor(($y0 - $yo) / $rowH) * $rowH - $r * $rowH;
 $y1 = $yo + POSIX::ceil(($y1 - $yo) / $rowH) * $rowH + $r * $rowH;
 return ($x0, $y0, $x1, $y1);
 }# sub dbfMacroHaloBox
+
+#<!-- The same halo in microns, in a module's own frame, for hier_place_all:
+#     snapped outward to the site and the row from the frame's origin, which
+#     is on both grids (blocks are laid on whole sites and row pairs), then
+#     widened.  A zero pitch snaps nothing. -->
+sub dbfMacroHaloBoxUm {
+my ($x0, $y0, $x1, $y1, $siteUm, $rowHum, $ref) = @_;
+#<!-- the rules' keep-out: worked in DBU on the frame's grid, given back in um -->
+if ( defined $ref && &dbfMacroRulesCoreOn && &dbfMacroRulesClass($ref) ne "" ) {
+  my $dbu = $GLOBAL->dbfGlobalGetDBU;
+  my @b = &dbfMacroHaloBox(( map { int($_ * $dbu + ( $_ < 0 ? -0.5 : 0.5 )) } ($x0, $y0, $x1, $y1) ),
+                           0, ( defined $siteUm && $siteUm > 0 ? int($siteUm * $dbu + 0.5) : 0 ), 0,
+                           int(( $rowHum || 0 ) * $dbu + 0.5), $ref);
+  return map { $_ / $dbu } @b;
+}
+return ($x0, $y0, $x1, $y1) unless ( &dbfMacroHaloSet );
+my ($n, $r) = ($MACRO_HALO_SITES, $MACRO_HALO_ROWS);
+my $e = 1e-6;
+if ( defined $siteUm && $siteUm > 0 ) {
+  $x0 = POSIX::floor($x0 / $siteUm + $e) * $siteUm - $n * $siteUm;
+  $x1 = POSIX::ceil($x1 / $siteUm - $e) * $siteUm + $n * $siteUm;
+}
+if ( defined $rowHum && $rowHum > 0 ) {
+  $y0 = POSIX::floor($y0 / $rowHum + $e) * $rowHum - $r * $rowHum;
+  $y1 = POSIX::ceil($y1 / $rowHum - $e) * $rowHum + $r * $rowHum;
+}
+return ($x0, $y0, $x1, $y1);
+}# sub dbfMacroHaloBoxUm
+
+#<!-- Every hard macro (non-CORE leaf cell) placed in a module, held as its
+#     halo, microns of the module's frame: what hier_place_all hands its cell
+#     pass as keep-outs.  Empty with no halo set. -->
+sub dbfMacroHaloModuleKeepouts {
+my ($module, $siteUm, $rowHum) = @_;
+return () unless ( &dbfMacroHaloOn && exists $PSEUDO_VINST_ALREADY{$module} );
+my @boxes = ();
+foreach my $inst ( sort keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
+  next if ( $inst eq "PIN" );
+  my $V = $PSEUDO_VINST_ALREADY{$module}{$inst};
+  my $ref = $V->dbPimDBGetInstCellref;
+  next unless ( defined $ref && exists $PLDB{$ref} );
+  my $class = $PLDB{$ref}->dbMdbGetClass;
+  next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
+  my $st = $V->dbPimDBGetInstStatus;
+  next unless ( defined $st && ( $st eq "PLACED" || $st eq "FIXED" ) );
+  my @bb = &dbfTstgenBboxFromCoords($V->dbPimDBGetInstRelBbox);
+  next unless ( @bb >= 4 && defined $bb[3] && $bb[2] > $bb[0] && $bb[3] > $bb[1] );
+  push(@boxes, [ &dbfMacroHaloBoxUm(@bb[0..3], $siteUm, $rowHum, $ref) ]);
+}
+return @boxes;
+}# sub dbfMacroHaloModuleKeepouts
 
 #<!-- Every placed non-CORE cell's halo, on the flat rows: [x0, y0, x1, y1]
 #     in DBU.  What write_sgraph writes; legalize_flat computes the same boxes
@@ -100,7 +172,7 @@ foreach my $inst ( sort keys %CADB ) {
   my $o = $CADB{$inst}->dbCadbGetOrient;
   my ($w, $h) = ($s[0] * $dbu, $s[1] * $dbu);
   ($w, $h) = ($h, $w) if ( defined $o && $o =~ m/^F?[EW]$/ );
-  push(@boxes, [ &dbfMacroHaloBox($l[0], $l[1], $l[0] + $w, $l[1] + $h, $xo, $R->{siteX}, $yo, $R->{rowH}) ]);
+  push(@boxes, [ &dbfMacroHaloBox($l[0], $l[1], $l[0] + $w, $l[1] + $h, $xo, $R->{siteX}, $yo, $R->{rowH}, $ref) ]);
 }
 return @boxes;
 }# sub dbfMacroHaloBoxes

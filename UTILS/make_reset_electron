@@ -64,6 +64,8 @@ $ROW_SITE_NAME     = "";
 %ROW_START_SITE    = ();
 %PHYS_CELLS        = ();
 %FAMILY_FLOORPLAN  = ();
+%MACRO_RULES       = ();
+$MACRO_RULES_FILE  = "";
 %FAMILY_CORE       = ();
 @PHYS_KEEPOUTS     = ();
 }#sub delete_technology_physical

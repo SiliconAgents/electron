@@ -1139,9 +1139,37 @@ sub dbfPhysSegments {
     my @b = ( $l[0], $l[1], $l[0] + $w, $l[1] + $h );
     if ( ! $core ) {
       my $isSram = scalar( grep { $ref =~ $_ } @sramRe ) ? 1 : 0;
-      if ( $isSram && $encS ) { @b = $keepout->(@b, $encS->{x} || 0, $encS->{y} || 0); push(@keep, [ @b ]); }
+      #<!-- the node's macro rules, when they give this macro a core keep-out:
+      #     they replace the family's enclosure for it.  Widened to the
+      #     region rows like the enclosure, then put back on a distance the
+      #     rules allow, until both hold (a widening of one row can land on a
+      #     distance the rules refuse, e.g. between an exact value and the min).
+      #     Never inside the family's own enclosure: that is a minimum here,
+      #     and the rules only move each side out to a distance they allow.
+      #     Replacing it shrank both TSV keep-outs of the reference block on
+      #     two sides -- the rules file's memory pattern caught the TSVs, and
+      #     the floorplan checker holds TSVs to a class the file does not model. -->
+      if ( &dbfMacroRulesCoreOn && &dbfMacroRulesClass($ref) ne "" ) {
+        my @m = ( 0, 0, 0, 0 );
+        my @fam = ();
+        if ( $isSram && $encS ) { @fam = $keepout->(@b, $encS->{x} || 0, $encS->{y} || 0); }
+        elsif ( defined $encM ) { @fam = $keepout->(@b, @$encM); }
+        @m = ( $b[0] - $fam[0], $b[1] - $fam[1], $fam[2] - $b[2], $fam[3] - $b[3] ) if ( @fam );
+        my @k = @b;
+        for ( my $it = 0 ; $it < 8 ; $it++ ) {
+          @k = &dbfMacroRulesCoreBox($ref, @b, $xo, $sx, $yo, $rowH, \@m);
+          my ($y0, $y1) = ( $k[1], $k[3] );
+          if ( defined $rtop ) { for ( my $g = 0 ; $g < 4 && exists $R->{O}{$y0 - $rowH} && $R->{O}{$y0 - $rowH} ne $rtop ; $g++ ) { $y0 -= $rowH; } }
+          if ( defined $rbot ) { for ( my $g = 0 ; $g < 4 && exists $R->{O}{$y1} && $R->{O}{$y1} ne $rbot ; $g++ ) { $y1 += $rowH; } }
+          last if ( $y0 == $k[1] && $y1 == $k[3] );
+          @m = ( $b[0] - $k[0], $b[1] - $y0, $k[2] - $b[2], $y1 - $b[3] );
+        }
+        @b = map { int($_ + ($_ < 0 ? -0.5 : 0.5)) } @k;
+        push(@keep, [ @b ]);
+      }
+      elsif ( $isSram && $encS ) { @b = $keepout->(@b, $encS->{x} || 0, $encS->{y} || 0); push(@keep, [ @b ]); }
       elsif ( defined $encM ) { @b = $keepout->(@b, @$encM); push(@keep, [ @b ]); }
-      elsif ( $haloOn ) { @b = &dbfMacroHaloBox(@b, $xo, $R->{siteX}, $R->{Y}[0], $R->{rowH}); }
+      elsif ( $haloOn ) { @b = &dbfMacroHaloBox(@b, $xo, $R->{siteX}, $R->{Y}[0], $R->{rowH}, $ref); }
     }
     if ( $boundary && $netlistCore ) {
       for ( my $y = $yo + POSIX::floor(($b[1] - $yo) / $rowH) * $rowH ; $y < $b[3] ; $y += $rowH ) {

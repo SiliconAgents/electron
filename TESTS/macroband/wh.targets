@@ -1,0 +1,2 @@
+# nangate_macro_band: memwrap 0.3 of the die wide and 0.15 tall, which its rows cannot keep (115; see TESTS/Makefile)
+vedic_16x16	mw0	0.5	0.15	w=0.3,h=0.15

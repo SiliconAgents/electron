@@ -818,11 +818,31 @@ def ports_of(netlist):
     return netlist[:-2] + ".ports" if netlist.endswith(".v") else netlist + ".ports"
 
 
+_MODULE = re.compile(r"^\s*module\s+(\\\S+|[A-Za-z_$][\w$]*)")
+
+
+def _unescape(name):
+    """a verilog name as the file and the manifests spell it: \\a.b -> a.b"""
+    return name[1:] if name.startswith("\\") else name
+
+
+# The header copied is the one of the module the file is NAMED after, not the
+# first in it.  A child kept with keep_hierarchy below a boundary stays a
+# module of its own after flatten, and write_verilog puts it in the parent's
+# netlist in name order -- a stand-in named before its parent came first, its
+# ports went into the parent's .ports, and the grandparent failed with "Module
+# \<parent> ... is not part of the design" (TESTS nangate_keptsub).
 def write_ports(netlist):
+    want = _unescape(os.path.basename(netlist)[:-2] if netlist.endswith(".v") else os.path.basename(netlist))
     head, decls, inhead = [], [], False
     with open(netlist, errors="replace") as fh:
         for line in fh:
-            if not head and re.match(r"^\s*module\b", line):
+            if not head and not inhead:
+                m = _MODULE.match(line)
+                if not m:
+                    continue
+                if _unescape(m.group(1)) != want:
+                    continue
                 inhead = True
             if inhead:
                 head.append(line.rstrip("\n"))
@@ -836,6 +856,10 @@ def write_ports(netlist):
             if _DECL.match(line):
                 decls.append(line.rstrip("\n"))
     if not head:
+        # no module of that name: a parent must not read another module's
+        # ports, nor the full netlist in their place
+        if os.path.exists(ports_of(netlist)):
+            os.remove(ports_of(netlist))
         return None
     dest = ports_of(netlist)
     with open(dest + ".tmp", "w") as fh:
@@ -892,14 +916,14 @@ def run_one(job):
             t = time.time()
             shutil.copyfile(old + ".v", dest)
             shutil.copyfile(old + ".log", log)
-            with open(os.path.join(args.out, name + ".key"), "w") as fh:
-                fh.write(key + "\n")
-            write_ports(dest)
-            tail = open(log, errors="replace").read().split("Printing statistics.")[-1]
-            m = _CELLS.search(tail)
-            return {"name": name, "copies": copies, "cells": int(m.group(1)) if m else 0, "rc": 0,
-                    "err": "", "secs": time.time() - t, "log": log, "dest": dest,
-                    "fallback": False, "retried": False, "reused": True}
+            if write_ports(dest) is not None:     # else synthesised again, below
+                with open(os.path.join(args.out, name + ".key"), "w") as fh:
+                    fh.write(key + "\n")
+                tail = open(log, errors="replace").read().split("Printing statistics.")[-1]
+                m = _CELLS.search(tail)
+                return {"name": name, "copies": copies, "cells": int(m.group(1)) if m else 0, "rc": 0,
+                        "err": "", "secs": time.time() - t, "log": log, "dest": dest,
+                        "fallback": False, "retried": False, "reused": True}
     # `flatten` leaves the absorbed modules DEFINED but no longer instantiated,
     # and write_verilog would then emit each of them into every netlist that
     # absorbed it -- the same module defined in a dozen files. The second
@@ -975,10 +999,13 @@ def run_one(job):
             rc = 1
             err = (f"unmapped sequential logic written as RTL: '{m.group(0).strip()[:160]}' "
                    f"-- a flop or latch no library cell implements")
+    if rc == 0 and write_ports(dest) is None:
+        rc = 1
+        err = (f"{dest} holds no module named {name}"
+               f" -- its parents would read another module's ports")
     if rc == 0:
         with open(os.path.join(args.out, name + ".key"), "w") as fh:
             fh.write(key + "\n")
-        write_ports(dest)
     return {"name": name, "copies": copies, "cells": cells, "rc": rc,
             "err": err, "secs": time.time() - t, "log": log, "dest": dest,
             "fallback": fallback, "retried": retried, "reused": False}
@@ -1473,20 +1500,36 @@ def _decl_names(rest):
 
 
 def scan_netlist(path):
-    """One written netlist, read once: (module, its ports, does it drive an
-    output, {cell type: count}, {cell type: pins used}).  Line by line: a
-    netlist can be most of a gigabyte."""
+    """One written netlist, read once: a list with, per module in it, (module,
+    its ports, does it drive an output, {cell type: count}, {cell type: pins
+    used}).  Line by line: a netlist can be most of a gigabyte.
+
+    Usually one module.  A child kept with keep_hierarchy inside a boundary
+    stays a module of its own and is written into the same file; read as one
+    module, its cells were counted as the parent's and its type was "neither a
+    netlist here nor a library cell" (TESTS nangate_keptsub)."""
     import collections
-    mod, ports, has_out = None, set(), False
-    cnt = collections.Counter()
-    pins = collections.defaultdict(set)
+    out = []
+    mod = None
     cur, in_params = None, False
+
+    def close():
+        if mod is not None:
+            out.append((mod, ports, has_out, dict(cnt), {k: v for k, v in pins.items()}))
+
     with open(path, errors="replace") as fh:
         for line in fh:
             if mod is None:
                 m = re.match(r"^\s*module\s+(\S+?)\s*\(", line)
                 if m:
-                    mod = m.group(1)
+                    mod, ports, has_out = m.group(1), set(), False
+                    cnt = collections.Counter()
+                    pins = collections.defaultdict(set)
+                    cur, in_params = None, False
+                continue
+            if cur is None and re.match(r"^\s*endmodule\b", line):
+                close()
+                mod = None
                 continue
             d = _DECL.match(line)
             if d:
@@ -1518,7 +1561,8 @@ def scan_netlist(path):
                 pins[cur].update(_PIN.findall(line))
                 if re.search(r"\)\s*;\s*$", line):
                     cur = None
-    return mod, ports, has_out, dict(cnt), {k: v for k, v in pins.items()}
+    close()                                      # a file cut short of its endmodule
+    return out
 
 
 def _balanced(txt, i):
@@ -1600,12 +1644,24 @@ def verify(args, netlists, top):
         scans = list(ex.map(scan_netlist, netlists))
     info = {}
     file_of = {}
-    for path, sc in zip(netlists, scans):
-        if sc[0] is None:
-            print(f"yosys_bottom_up: VERIFY FAILED -- no module in {path}")
+    own = set()                     # the modules files are named after
+    for path, recs in zip(netlists, scans):
+        name = os.path.basename(path)[:-2]
+        mine = [sc for sc in recs if _unescape(sc[0]) == name]
+        if not mine:
+            print(f"yosys_bottom_up: VERIFY FAILED -- no module {name} in {path}")
             return 1
-        info[sc[0]] = sc
-        file_of[sc[0]] = path
+        for sc in recs:
+            # a kept child two parents both hold: the same module twice, which
+            # the join writes once -- unless the two are not the same
+            if sc[0] in info and info[sc[0]][1:] != sc[1:]:
+                print(f"yosys_bottom_up: VERIFY FAILED -- {_unescape(sc[0])} is defined differently "
+                      f"in {file_of[sc[0]]} and {path}")
+                return 1
+            if sc[0] not in info or sc in mine:
+                info[sc[0]] = sc
+                file_of[sc[0]] = path
+        own.add(mine[0][0])
     lib = stub_ports(args.blackbox)
     errs = []
     for m, (_, _, _, cnt, pins) in info.items():
@@ -1637,14 +1693,16 @@ def verify(args, netlists, top):
     unused = sorted(m for m in info if m not in seen)
     # a module with no output port is dropped by its parent's clean -purge, as
     # it should be; its netlist is renamed out of the way of the join
-    dead = [m for m in unused if not info[m][2]]
+    # (only a file's own module: a kept child goes with the file that holds it)
+    dead = [m for m in unused if not info[m][2] and m in own]
     for m in dead:
         os.replace(file_of[m], file_of[m] + ".dropped")
     if dead:
         print(f"yosys_bottom_up: {len(dead)} netlist(s) with no output port, dropped by "
               f"their parents and left out: {' '.join(dead[:12])}"
               f"{' ...' if len(dead) > 12 else ''}")
-    unused = [m for m in unused if m not in dead]
+    gone = {file_of[m] for m in dead}
+    unused = [m for m in unused if m not in dead and file_of[m] not in gone]
     if unused:
         print(f"yosys_bottom_up: VERIFY FAILED -- {len(unused)} netlist(s) not "
               f"reached from {top}: {' '.join(unused[:12])}"

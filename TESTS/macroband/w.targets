@@ -1,0 +1,2 @@
+# nangate_macro_band: memwrap a band 0.8 of the die wide (see TESTS/Makefile)
+vedic_16x16	mw0	0.5	0.1	w=0.8

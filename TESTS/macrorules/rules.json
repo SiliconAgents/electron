@@ -1,0 +1,62 @@
+{
+ "_comment": "nangate_macro_rules: a made-up macro floorplan rules file in the schema library.config's node key \"macro-rules\" points to. Every value is invented for nangate's 0.19 um sites and 1.4 um rows; die 110 um square: 110 - 2 x 0.565 is 573 x 0.19 and 110 - 2 x 0.7 is 543 x 0.2, so a memory on the grid from one edge is on it from the other.",
+ "node": "test",
+ "units": "um",
+ "value-encoding": "exact = list of allowed values, min = any value >= min, min + step = only min + step*n; exact and min = either. Edge to edge of the LEF SIZE footprint.",
+ "classes": {
+  "XRAM": { "match": [ "xram*" ], "match-case": "insensitive" },
+  "MACRO": { "match": "any other hard macro (CLASS BLOCK)" },
+  "_not-modelled": "nothing"
+ },
+ "pin-edge": { "rule": "right = pin edge in R0, left = the opposite edge" },
+ "boundary-enclosure": [
+  { "id": "T.EN.1", "class": "XRAM", "dir": "vertical", "min": 0.7, "step": 0.2 },
+  { "id": "T.EN.2", "class": "XRAM", "dir": "horizontal", "min": 0.565, "step": 0.19 },
+  { "id": "T.EN.3", "class": "MACRO", "dir": "vertical", "min": 0.7 },
+  { "id": "T.EN.4", "class": "MACRO", "dir": "horizontal", "min": 0.565 },
+  { "id": "T.EN.5", "class": "MACRO", "dir": "vertical", "grid": 0.14, "edge": "bottom" },
+  { "id": "T.EN.6", "class": "MACRO", "dir": "horizontal", "grid": 0.19, "edge": "left" }
+ ],
+ "macro-to-macro": [
+  { "id": "T.S.1", "a": "XRAM", "b": "XRAM", "dir": "vertical", "when": "different masters", "prl-gt": -0.5, "min": 1.4 },
+  { "id": "T.S.2", "a": "XRAM", "b": "XRAM", "dir": "horizontal", "when": "different masters", "prl-gt": -0.5, "min": 1.14 },
+  { "id": "T.S.3", "a": "XRAM", "b": "XRAM", "dir": "vertical", "when": "same master, NOT mirrored", "prl-gt": -0.1, "min": 1.4 },
+  { "id": "T.S.4", "a": "XRAM", "b": "XRAM", "dir": "horizontal", "when": "same master, NOT mirrored", "prl-gt": 0.0, "min": 1.14 },
+  { "id": "T.S.5", "a": "XRAM", "b": "XRAM", "dir": "vertical", "when": "same master, mirrored about X", "prl-gt": -0.5, "exact": [ 0.0 ], "min": 1.4 },
+  { "id": "T.S.6", "a": "XRAM", "b": "XRAM", "dir": "horizontal", "when": "same master, mirrored about Y, NON-PIN edges facing", "prl-gt": -0.5, "exact": [ 0.19 ], "min": 1.14 },
+  { "id": "T.S.7", "a": "XRAM", "b": "XRAM", "dir": "horizontal", "when": "same master, mirrored about Y, PIN edges facing", "prl-gt": -0.5, "min": 1.52 },
+  { "id": "T.S.8", "a": "XRAM", "b": "MACRO", "dir": "vertical", "prl-gt": -0.5, "min": 2.8 },
+  { "id": "T.S.9", "a": "XRAM", "b": "MACRO", "dir": "horizontal", "prl-gt": -0.5, "min": 1.9 },
+  { "id": "T.S.10", "a": "MACRO", "b": "MACRO", "dir": "vertical", "prl-gt": -0.5, "min": 1.4 },
+  { "id": "T.S.11", "a": "MACRO", "b": "MACRO", "dir": "horizontal", "prl-gt": -0.5, "min": 1.14 }
+ ],
+ "abutment-alignment": [
+  { "id": "T.R.1", "desc": "stacked at 0: same x span" },
+  { "id": "T.R.2", "desc": "back to back at the exact value: same y span" }
+ ],
+ "macro-to-core": {
+  "_comment": "macro to the standard-cell core, per cell family",
+  "NG": {
+   "families": [ "ng45" ],
+   "rules": [
+    { "id": "T.C.1", "dir": "vertical", "prl-gt": -0.5, "exact": [ 0.0 ], "min": 1.4 },
+    { "id": "T.C.2", "dir": "horizontal", "prl-gt": -0.5, "exact": [ 0.19 ], "min": 0.95 },
+    { "id": "T.C.3", "class": "MACRO", "dir": "vertical", "prl-gt": -0.5, "min": 1.4 },
+    { "id": "T.C.4", "class": "MACRO", "dir": "horizontal", "prl-gt": -0.5, "min": 0.76 },
+    { "id": "T.C.5", "desc": "prose only: not modelled" }
+   ]
+  },
+  "OTHER": { "families": [ "not_this_one" ], "rules": [ { "id": "T.C.9", "dir": "vertical", "min": 9.0 } ] }
+ },
+ "routing-blockage": {
+  "_comment": "a ring around every XRAM, R0 frame, left = non-pin edge",
+  "rules": [
+   { "id": "T.RB.1", "layer": "metal1", "sides": "top, bottom", "min-width": 0.14 },
+   { "id": "T.RB.2", "layer": "metal1", "sides": "left, right", "min-width": 0.14 },
+   { "id": "T.RB.3", "layer": "metal2", "sides": "top, bottom", "min-width": 0.14 },
+   { "id": "T.RB.4", "layer": "metal2", "sides": "left (non-pin)", "min-width": 0.14 },
+   { "id": "T.RB.5", "layer": "metal2", "sides": "right (pin)", "min-space": 0.14 },
+   { "id": "T.RB.6", "layer": "metal3", "sides": "top, bottom", "min-width": 0.14 }
+  ]
+ }
+}

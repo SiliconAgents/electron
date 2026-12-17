@@ -1,0 +1,834 @@
+#!/bin/perl
+
+#<!-- A node's macro floorplan rules: where a hard macro may sit, relative to
+#     the block boundary, to other macros and to the standard-cell core, and
+#     the routing blockage ring around a memory.
+#
+#     The rules are the foundry's and they are data: library.config names a
+#     JSON file on the node entry ("macro-rules"), read_config_file loads it,
+#     and everything here is driven from it -- no rule value, class pattern or
+#     layer is written in this file.  Without the key nothing here runs and
+#     every caller behaves as it did.
+#
+#     The file, as far as it is read here (units "um"; keys starting "_" and
+#     entries carrying only an id and a "desc" are prose, reported once as
+#     not modelled):
+#
+#       classes            { <class>: { match: [glob, ...], match-case } }; a
+#                          class whose "match" is not a list is the fallback
+#                          for every other hard macro (LEF CLASS BLOCK)
+#       boundary-enclosure [ { class, dir, min, step, exact } ] distance from
+#                          the block boundary to the macro, on both sides of
+#                          that axis; or { class, dir, grid, edge } the edge
+#                          named on a grid from that boundary
+#       macro-to-macro     [ { a, b, dir, when, prl-gt, exact, min, step } ]
+#       abutment-alignment non-empty: two macros held at a distance only an
+#                          "exact" value allows (below the rule's min, e.g.
+#                          abutted) must have the facing edges' projections
+#                          equal -- same x span stacked, same y span side by side
+#       macro-to-core      { <group>: { families: [cell family], rules: [
+#                          { dir, exact, min, step, class? } ] } }: the
+#                          distance from the macro to the core (the edge of its
+#                          keep-out, where the rows are cut).  A rule without a
+#                          "class" applies to the pattern classes (all but the
+#                          fallback), one with a "class" to that class
+#       routing-blockage   { rules: [ { layer, sides, min-width | min-space } ] }
+#                          a ring on each layer around every pattern-class
+#                          macro, in its R0 frame
+#       pin-edge           prose; read as: the rules' "right" edge is the pin
+#                          edge and "left" the opposite one, the pin edge taken
+#                          from the LEF (bbox of the non-PG pin shapes)
+#
+#     Value encoding: "exact" a list of allowed values, "min" any value >= min,
+#     "min" + "step" only min + step x n; exact and min together allow either.
+#     Distances are edge to edge of the LEF SIZE footprint, compared in
+#     integer DBU (a float comparison against an exact value invents
+#     violations). dir "vertical" = the facing edges are horizontal (one macro
+#     above the other, distance in y); "horizontal" = side by side.  A spacing
+#     rule applies when the facing edges' parallel run length exceeds "prl-gt"
+#     (absent: 0, the projections must overlap).
+#
+#     "when" on a macro-to-macro rule is text; the words read are "different"
+#     (different masters), "not mirrored" or "same" (same master, same
+#     orientation), "mirrored about X" (one is the other flipped top to bottom:
+#     N/FS, FN/S) and "mirrored about Y" (flipped left to right: N/FN, FS/S)
+#     with "non-pin" or "pin" for which edges face.  A pair takes the rule of
+#     its own case, else the same-master one, else the different-master one,
+#     else one with no "when".  A "when" none of these words match is refused
+#     at load, so a file that grows a new case does not silently lose it. -->
+
+%MACRO_RULES = ();
+$MACRO_RULES_FILE = "";
+
+#<!-- read_config_file: the node's "macro-rules" file, for the cell family the
+#     session chose (macro-to-core is per family).  Returns 1 when loaded. -->
+sub dbfMacroRulesLoad {
+my ($file, $family) = @_;
+%MACRO_RULES = ();
+$MACRO_RULES_FILE = "";
+return 0 unless ( defined $file && $file ne "" );
+unless ( -f $file && -r $file ) {
+  print "ERROR-ALG-MC_RULES : 001 : macro rules file $file not found or not readable; no macro rules\n";
+  return 0;
+}
+open(my $fh, '<', $file) or do { print "ERROR-ALG-MC_RULES : 001 : cannot open $file\n"; return 0; };
+my $txt = do { local $/; <$fh> };
+close($fh);
+my $J = eval { JSON->new->decode($txt) };
+if ( $@ || ref($J) ne 'HASH' ) {
+  print "ERROR-ALG-MC_RULES : 002 : macro rules file $file is not a JSON object; no macro rules\n";
+  return 0;
+}
+my %R = ( classes => [], fallback => "", bnd => [], m2m => [], align => 0, core => [], rblk => [], family => ( defined $family ? $family : "" ) );
+my $notModelled = 0;
+#<!-- classes: pattern classes first, in name order; the fallback last -->
+if ( ref($J->{classes}) eq 'HASH' ) {
+  foreach my $c ( sort keys %{$J->{classes}} ) {
+    next if ( $c =~ m/^_/ );
+    my $C = $J->{classes}{$c};
+    next unless ( ref($C) eq 'HASH' );
+    if ( ref($C->{match}) eq 'ARRAY' ) {
+      my $ci = ( defined $C->{'match-case'} && $C->{'match-case'} =~ m/insensitive/i ) ? 1 : 0;
+      my @re = ();
+      foreach my $g ( @{$C->{match}} ) {
+        my $p = $g; $p =~ s/([.+^\$()\[\]{}|\\])/\\$1/g; $p =~ s/\*/.*/g; $p =~ s/\?/./g;
+        push(@re, $ci ? qr/^$p$/i : qr/^$p$/);
+      }
+      push(@{$R{classes}}, [ $c, \@re ]);
+    }
+    else { $R{fallback} = $c; }
+  }
+}
+my $num = sub { my ($v) = @_; return ( defined $v && ! ref($v) && $v =~ m/^-?\d*\.?\d+([eE][-+]?\d+)?$/ ) ? $v + 0 : undef; };
+my $val = sub {
+  my ($r) = @_;
+  my %v = ( exact => [], min => $num->($r->{min}), step => $num->($r->{step}) );
+  if ( ref($r->{exact}) eq 'ARRAY' ) { foreach my $e ( @{$r->{exact}} ) { my $n = $num->($e); push(@{$v{exact}}, $n) if ( defined $n ); } }
+  return \%v;
+};
+my $isRule = sub { my ($r) = @_; return ( ref($r) eq 'HASH' && defined $r->{dir} && ( $r->{dir} eq "vertical" || $r->{dir} eq "horizontal" ) ) ? 1 : 0; };
+my $idOf = sub { my ($r, $k, $i) = @_; return ( defined $r->{id} && $r->{id} ne "" ) ? $r->{id} : "$k#$i"; };
+#<!-- boundary-enclosure -->
+if ( ref($J->{'boundary-enclosure'}) eq 'ARRAY' ) {
+  my $i = 0;
+  foreach my $r ( @{$J->{'boundary-enclosure'}} ) {
+    $i++;
+    unless ( $isRule->($r) && defined $r->{class} ) { $notModelled++; next; }
+    my $v = $val->($r);
+    $v->{id} = $idOf->($r, 'boundary-enclosure', $i); $v->{class} = $r->{class}; $v->{dir} = $r->{dir};
+    $v->{grid} = $num->($r->{grid});
+    $v->{edge} = defined $r->{edge} ? lc($r->{edge}) : "";
+    push(@{$R{bnd}}, $v);
+  }
+}
+#<!-- macro-to-macro -->
+if ( ref($J->{'macro-to-macro'}) eq 'ARRAY' ) {
+  my $i = 0;
+  foreach my $r ( @{$J->{'macro-to-macro'}} ) {
+    $i++;
+    unless ( $isRule->($r) && defined $r->{a} && defined $r->{b} ) { $notModelled++; next; }
+    my $v = $val->($r);
+    $v->{id} = $idOf->($r, 'macro-to-macro', $i); $v->{dir} = $r->{dir};
+    $v->{pair} = join("|", sort ($r->{a}, $r->{b}));
+    $v->{prl} = defined $num->($r->{'prl-gt'}) ? $num->($r->{'prl-gt'}) : 0;
+    my $w = defined $r->{when} ? $r->{when} : "";
+    my $cat = &dbfMacroRulesWhen($w);
+    unless ( defined $cat ) {
+      print "ERROR-ALG-MC_RULES : 003 : $v->{id}: \"when\" ($w) names no case this reads (different / same, not mirrored / mirrored about X / mirrored about Y, pin / non-pin); no macro rules\n";
+      return 0;
+    }
+    $v->{cat} = $cat;
+    push(@{$R{m2m}}, $v);
+  }
+}
+$R{align} = ( ref($J->{'abutment-alignment'}) eq 'ARRAY' && @{$J->{'abutment-alignment'}} ) ? 1 : 0;
+#<!-- macro-to-core: the group of the session's cell family -->
+my $coreGroup = "";
+if ( ref($J->{'macro-to-core'}) eq 'HASH' && $R{family} ne "" ) {
+  foreach my $g ( sort keys %{$J->{'macro-to-core'}} ) {
+    my $G = $J->{'macro-to-core'}{$g};
+    next unless ( ref($G) eq 'HASH' && ref($G->{families}) eq 'ARRAY' );
+    next unless ( grep { lc($_) eq lc($R{family}) } @{$G->{families}} );
+    $coreGroup = $g;
+    my $i = 0;
+    foreach my $r ( @{ ref($G->{rules}) eq 'ARRAY' ? $G->{rules} : [] } ) {
+      $i++;
+      unless ( $isRule->($r) ) { $notModelled++; next; }
+      my $v = $val->($r);
+      $v->{id} = $idOf->($r, "macro-to-core/$g", $i); $v->{dir} = $r->{dir};
+      $v->{class} = defined $r->{class} ? $r->{class} : "";
+      push(@{$R{core}}, $v);
+    }
+    last;
+  }
+}
+if ( ref($J->{'macro-to-core'}) eq 'HASH' ) {
+  foreach my $g ( keys %{$J->{'macro-to-core'}} ) { $notModelled += scalar(@{$J->{'macro-to-core'}{$g}}) if ( ref($J->{'macro-to-core'}{$g}) eq 'ARRAY' ); }
+}
+#<!-- routing-blockage -->
+if ( ref($J->{'routing-blockage'}) eq 'HASH' && ref($J->{'routing-blockage'}{rules}) eq 'ARRAY' ) {
+  my $i = 0;
+  foreach my $r ( @{$J->{'routing-blockage'}{rules}} ) {
+    $i++;
+    unless ( ref($r) eq 'HASH' && defined $r->{layer} && defined $r->{sides} ) { $notModelled++; next; }
+    my %s = ();
+    foreach my $w ( "top", "bottom", "left", "right" ) { $s{$w} = 1 if ( $r->{sides} =~ m/\b$w\b/i ); }
+    my $wd = $num->($r->{'min-width'});
+    my $sp = $num->($r->{'min-space'});
+    unless ( %s && ( defined $wd || defined $sp ) ) { $notModelled++; next; }
+    push(@{$R{rblk}}, { id => $idOf->($r, 'routing-blockage', $i), layer => $r->{layer}, sides => [ sort keys %s ],
+                        width => $wd, space => $sp });
+  }
+}
+$R{coreGroup} = $coreGroup;
+$R{file} = $file;
+%MACRO_RULES = %R;
+$MACRO_RULES_FILE = $file;
+print "INFO-ALG-MC_RULES : 004 : macro rules from $file: classes " .
+      join(", ", ( map { $_->[0] } @{$R{classes}} ), ( $R{fallback} ne "" ? "$R{fallback} (any other macro)" : () )) .
+      "; " . scalar(@{$R{bnd}}) . " boundary, " . scalar(@{$R{m2m}}) . " macro-to-macro, " .
+      scalar(@{$R{core}}) . " macro-to-core" . ( $coreGroup ne "" ? " ($coreGroup, family $R{family})" : "" ) .
+      ", " . scalar(@{$R{rblk}}) . " routing-blockage rule(s)" . ( $R{align} ? ", abutted macros aligned" : "" ) . "\n";
+print "INFO-ALG-MC_RULES : 005 : $notModelled rule(s) given as prose only, not modelled\n" if ( $notModelled );
+if ( ref($J->{'macro-to-core'}) eq 'HASH' && $coreGroup eq "" ) {
+  print "WARN-ALG-MC_RULES : 006 : no macro-to-core group lists the cell family" .
+        ( $R{family} ne "" ? " $R{family}" : " (none chosen: read_config_file -cell_family)" ) .
+        "; macros get no core keep-out from the rules\n";
+}
+return 1;
+}# sub dbfMacroRulesLoad
+
+#<!-- a macro-to-macro rule's "when", to its case; undef when no case is named -->
+sub dbfMacroRulesWhen {
+my ($w) = @_;
+return "any" if ( ! defined $w || $w =~ m/^\s*$/ );
+return "diff" if ( $w =~ m/different/i );
+return "same" if ( $w =~ m/not\s+mirror/i );
+return "mirx" if ( $w =~ m/mirror\w*[\s-]+(about[\s-]+)?x\b/i );
+if ( $w =~ m/mirror\w*[\s-]+(about[\s-]+)?y\b/i ) {
+  return "miry_nonpin" if ( $w =~ m/non[\s-]*pin/i );
+  return "miry_pin"    if ( $w =~ m/\bpin/i );
+  return undef;
+}
+return "same" if ( $w =~ m/\bsame\b/i );
+return undef;
+}# sub dbfMacroRulesWhen
+
+sub dbfMacroRulesOn { return ( %MACRO_RULES ) ? 1 : 0; }
+
+#<!-- 1 when the rules give the macros a core keep-out (the family's group) -->
+sub dbfMacroRulesCoreOn { return ( %MACRO_RULES && @{$MACRO_RULES{core}} ) ? 1 : 0; }
+
+#<!-- a cell's rule class: a pattern class, the fallback for any other hard
+#     macro (LEF CLASS BLOCK), or "" -->
+sub dbfMacroRulesClass {
+my ($ref) = @_;
+return "" unless ( %MACRO_RULES && defined $ref && exists $PLDB{$ref} );
+return $MACRO_RULES{_cls}{$ref} if ( exists $MACRO_RULES{_cls}{$ref} );
+my $class = $PLDB{$ref}->dbMdbGetClass;
+my $c = "";
+if ( defined $class && $class =~ m/^BLOCK/i ) {
+  foreach my $C ( @{$MACRO_RULES{classes}} ) {
+    if ( grep { $ref =~ $_ } @{$C->[1]} ) { $c = $C->[0]; last; }
+  }
+  $c = $MACRO_RULES{fallback} if ( $c eq "" );
+}
+$MACRO_RULES{_cls}{$ref} = $c;
+return $c;
+}# sub dbfMacroRulesClass
+
+#<!-- 1 for a pattern class (what core and ring rules without a "class" mean) -->
+sub dbfMacroRulesIsPatternClass {
+my ($c) = @_;
+return 0 unless ( defined $c && $c ne "" );
+return scalar( grep { $_->[0] eq $c } @{$MACRO_RULES{classes}} ) ? 1 : 0;
+}
+
+#<!-- a rule in DBU: { ex => [..], min, step, grid }, cached per rule -->
+sub dbfMacroRulesD {
+my ($r) = @_;
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+return $r->{_d} if ( exists $r->{_d} && $r->{_d}{dbu} == $dbu );
+my $f = sub { my ($v) = @_; return defined $v ? int($v * $dbu + ( $v < 0 ? -0.5 : 0.5 )) : undef; };
+$r->{_d} = { dbu => $dbu, ex => [ map { $f->($_) } @{$r->{exact} || []} ], min => $f->($r->{min}),
+             step => ( defined $r->{step} && $r->{step} > 0 ) ? $f->($r->{step}) : undef,
+             grid => ( defined $r->{grid} && $r->{grid} > 0 ) ? $f->($r->{grid}) : undef,
+             prl => $f->($r->{prl}) };
+$r->{_d}{step} = undef if ( defined $r->{_d}{step} && $r->{_d}{step} <= 0 );
+$r->{_d}{grid} = undef if ( defined $r->{_d}{grid} && $r->{_d}{grid} <= 0 );
+return $r->{_d};
+}# sub dbfMacroRulesD
+
+#<!-- THE value test, everything else is built on it: is distance $d (DBU)
+#     allowed by rule $r?  exact values, or >= min (on min + step n when a
+#     step is given), or on the grid.  A rule that gives none of these
+#     constrains nothing. -->
+sub dbfMacroRulesAllowed {
+my ($r, $d) = @_;
+my $D = &dbfMacroRulesD($r);
+if ( defined $D->{grid} ) { return ( $d >= 0 && $d % $D->{grid} == 0 ) ? 1 : 0; }
+foreach my $e ( @{$D->{ex}} ) { return 1 if ( $d == $e ); }
+if ( defined $D->{min} ) {
+  return 0 if ( $d < $D->{min} );
+  return 1 unless ( defined $D->{step} );
+  return ( ($d - $D->{min}) % $D->{step} == 0 ) ? 1 : 0;
+}
+return @{$D->{ex}} ? 0 : 1;
+}# sub dbfMacroRulesAllowed
+
+#<!-- the smallest distance >= $d (DBU) one rule allows; undef if none -->
+sub dbfMacroRulesNext1 {
+my ($r, $d) = @_;
+return $d if ( &dbfMacroRulesAllowed($r, $d) );
+my $D = &dbfMacroRulesD($r);
+if ( defined $D->{grid} ) { my $n = ( $d < 0 ) ? 0 : $d; return POSIX::ceil($n / $D->{grid}) * $D->{grid}; }
+my @c = grep { $_ >= $d } @{$D->{ex}};
+if ( defined $D->{min} ) {
+  if ( $d <= $D->{min} ) { push(@c, $D->{min}); }
+  elsif ( defined $D->{step} ) { push(@c, $D->{min} + POSIX::ceil(($d - $D->{min}) / $D->{step}) * $D->{step}); }
+  else { push(@c, $d); }
+}
+return undef unless ( @c );
+my $m = $c[0]; foreach ( @c ) { $m = $_ if ( $_ < $m ); }
+return $m;
+}# sub dbfMacroRulesNext1
+
+#<!-- the largest distance <= $d one rule allows; undef if none -->
+sub dbfMacroRulesPrev1 {
+my ($r, $d) = @_;
+return $d if ( &dbfMacroRulesAllowed($r, $d) );
+my $D = &dbfMacroRulesD($r);
+if ( defined $D->{grid} ) { return ( $d < 0 ) ? undef : POSIX::floor($d / $D->{grid}) * $D->{grid}; }
+my @c = grep { $_ <= $d } @{$D->{ex}};
+if ( defined $D->{min} && $d >= $D->{min} ) {
+  push(@c, defined $D->{step} ? $D->{min} + POSIX::floor(($d - $D->{min}) / $D->{step}) * $D->{step} : $d);
+}
+return undef unless ( @c );
+my $m = $c[0]; foreach ( @c ) { $m = $_ if ( $_ > $m ); }
+return $m;
+}# sub dbfMacroRulesPrev1
+
+#<!-- the next (dir +1) or previous (-1) distance from $d that EVERY rule in
+#     @$rules allows; undef if there is none within reach -->
+sub dbfMacroRulesStep {
+my ($rules, $d, $dir) = @_;
+return $d unless ( @$rules );
+for ( my $it = 0 ; $it < 2000 ; $it++ ) {
+  my $moved = 0;
+  foreach my $r ( @$rules ) {
+    my $n = ( $dir > 0 ) ? &dbfMacroRulesNext1($r, $d) : &dbfMacroRulesPrev1($r, $d);
+    return undef unless ( defined $n );
+    if ( $n != $d ) { $d = $n; $moved = 1; }
+  }
+  return $d unless ( $moved );
+}
+return undef;
+}# sub dbfMacroRulesStep
+
+sub dbfMacroRulesAllowedAll {
+my ($rules, $d) = @_;
+foreach my $r ( @$rules ) { return 0 unless ( &dbfMacroRulesAllowed($r, $d) ); }
+return 1;
+}
+
+#<!-- the edge a macro's signal pins are on, in R0: L R B T, or "" (spread
+#     over the macro, or no pin shapes).  The bbox of the non-PG pin rects,
+#     within a quarter of the width (height) of one edge. -->
+sub dbfMacroRulesPinEdge {
+my ($ref) = @_;
+return "" unless ( defined $ref && exists $PLDB{$ref} );
+return $MACRO_RULES{_pe}{$ref} if ( exists $MACRO_RULES{_pe}{$ref} );
+my @s = $PLDB{$ref}->dbMdbGetSize;
+my ($bx0, $by0, $bx1, $by1);
+foreach my $p ( $PLDB{$ref}->dbMdbGetPins ) {
+  next if ( $PLDB{$ref}->dbMdbGetPinIsPower($p) || $PLDB{$ref}->dbMdbGetPinIsGround($p) );
+  my @rects = eval { $PLDB{$ref}->dbMdbGetPinRect($p) };
+  foreach my $r ( @rects ) {
+    my @f = split(/\s+/, $r);
+    #<!-- "layer RECT [MASK n] x0 y0 x1 y1 ;" -->
+    splice(@f, 2, 2) if ( @f >= 4 && $f[2] =~ m/^MASK$/i );
+    next unless ( @f >= 6 && $f[1] =~ m/^RECT$/i );
+    my ($a, $b, $c, $d) = @f[2 .. 5];
+    ($a, $c) = ($c, $a) if ( $a > $c ); ($b, $d) = ($d, $b) if ( $b > $d );
+    $bx0 = $a if ( ! defined $bx0 || $a < $bx0 ); $by0 = $b if ( ! defined $by0 || $b < $by0 );
+    $bx1 = $c if ( ! defined $bx1 || $c > $bx1 ); $by1 = $d if ( ! defined $by1 || $d > $by1 );
+  }
+}
+my $e = "";
+if ( defined $bx0 && @s >= 2 && $s[0] > 0 && $s[1] > 0 ) {
+  my ($W, $H) = @s[0, 1];
+  if    ( $bx1 <= 0.25 * $W + 1e-9 ) { $e = "L"; }
+  elsif ( $bx0 >= 0.75 * $W - 1e-9 ) { $e = "R"; }
+  elsif ( $by1 <= 0.25 * $H + 1e-9 ) { $e = "B"; }
+  elsif ( $by0 >= 0.75 * $H - 1e-9 ) { $e = "T"; }
+}
+$MACRO_RULES{_pe}{$ref} = $e;
+return $e;
+}# sub dbfMacroRulesPinEdge
+
+#<!-- where an R0 side (L R B T) ends up in a placed orientation -->
+sub dbfMacroRulesSideOf {
+my ($side, $o) = @_;
+$o = "N" unless ( defined $o && $o ne "" );
+my %fx = ( L => "R", R => "L", B => "B", T => "T" );
+my %fy = ( L => "L", R => "R", B => "T", T => "B" );
+my %w  = ( L => "B", B => "R", R => "T", T => "L" );
+my %e  = ( L => "T", T => "R", R => "B", B => "L" );
+return $side if ( $o eq "N" );
+return $fx{$side} if ( $o eq "FN" );
+return $fy{$side} if ( $o eq "FS" );
+return $fx{$fy{$side}} if ( $o eq "S" );
+return $w{$side} if ( $o eq "W" );
+return $e{$side} if ( $o eq "E" );
+return $w{$fx{$side}} if ( $o eq "FW" );
+return $e{$fx{$side}} if ( $o eq "FE" );
+return $side;
+}# sub dbfMacroRulesSideOf
+
+#<!-- the R0 side that sits on a placed side -->
+sub dbfMacroRulesR0Side {
+my ($placed, $o) = @_;
+foreach my $s ( "L", "R", "B", "T" ) { return $s if ( &dbfMacroRulesSideOf($s, $o) eq $placed ); }
+return $placed;
+}
+
+#<!-- the rules' R0 side names, to this master's sides: "right" is the pin
+#     edge and "left" the one opposite when the pins are on a vertical edge;
+#     otherwise the names are taken as they are -->
+sub dbfMacroRulesNamedSide {
+my ($ref, $name) = @_;
+my $pe = &dbfMacroRulesPinEdge($ref);
+my %lit = ( left => "L", right => "R", top => "T", bottom => "B" );
+my $s = $lit{lc $name};
+return $s unless ( $pe eq "L" || $pe eq "R" );
+return $pe if ( $s eq "R" );
+return ( $pe eq "R" ? "L" : "R" ) if ( $s eq "L" );
+return $s;
+}
+
+#<!-- a macro as the checks take it: { inst, ref, cls, o, x0 y0 x1 y1 DBU } -->
+sub dbfMacroRulesMacro {
+my ($inst) = @_;
+return undef unless ( exists $CADB{$inst} );
+my $ref = $CADB{$inst}->dbCadbGetCellref;
+my $cls = &dbfMacroRulesClass($ref);
+return undef if ( $cls eq "" );
+my $st = $CADB{$inst}->dbCadbGetStatus;
+return undef unless ( defined $st && ( $st eq "PLACED" || $st eq "FIXED" ) );
+my @s = $PLDB{$ref}->dbMdbGetSize;
+return undef unless ( @s >= 2 && $s[0] > 0 && $s[1] > 0 );
+my @l = $CADB{$inst}->dbCadbGetLoc;
+return undef unless ( @l >= 2 && defined $l[0] && defined $l[1] );
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+my $o = $CADB{$inst}->dbCadbGetOrient; $o = "N" unless ( defined $o && $o ne "" );
+my ($w, $h) = ( int($s[0] * $dbu + 0.5), int($s[1] * $dbu + 0.5) );
+($w, $h) = ($h, $w) if ( $o =~ m/^F?[EW]$/ );
+my ($x, $y) = ( int($l[0] + ($l[0] < 0 ? -0.5 : 0.5)), int($l[1] + ($l[1] < 0 ? -0.5 : 0.5)) );
+return { inst => $inst, ref => $ref, cls => $cls, o => $o, w => $w, h => $h,
+         x0 => $x, y0 => $y, x1 => $x + $w, y1 => $y + $h, fixed => ( $st eq "FIXED" ? 1 : 0 ) };
+}# sub dbfMacroRulesMacro
+
+#<!-- the case of a pair for one direction (see "when" above) -->
+sub dbfMacroRulesCase {
+my ($A, $B, $dir) = @_;
+return "diff" if ( $A->{ref} ne $B->{ref} );
+my %fx = ( N => 0, FS => 0, FN => 1, S => 1 );
+my %fy = ( N => 0, FN => 0, FS => 1, S => 1 );
+my $rel = "same";
+if ( exists $fx{$A->{o}} && exists $fx{$B->{o}} ) {
+  my ($dx, $dy) = ( $fx{$A->{o}} ^ $fx{$B->{o}}, $fy{$A->{o}} ^ $fy{$B->{o}} );
+  $rel = ( $dx && ! $dy ) ? "miry" : ( ( $dy && ! $dx ) ? "mirx" : "same" );
+}
+if ( $dir eq "vertical" ) { return ( $rel eq "mirx" ) ? "mirx" : "same"; }
+return "same" unless ( $rel eq "miry" );
+#<!-- back to back or face to face: only for pins on a vertical edge; any
+#     other master is not given the mirrored abutment -->
+my $pe = &dbfMacroRulesPinEdge($A->{ref});
+return "diff" unless ( $pe eq "L" || $pe eq "R" );
+my ($l, $r) = ( $A->{x0} <= $B->{x0} ) ? ($A, $B) : ($B, $A);
+return ( &dbfMacroRulesR0Side("R", $l->{o}) eq $pe ) ? "miry_pin" : "miry_nonpin";
+}# sub dbfMacroRulesCase
+
+#<!-- the macro-to-macro rules that hold for a pair in one direction -->
+sub dbfMacroRulesPairRules {
+my ($A, $B, $dir) = @_;
+my $key = join("|", sort ($A->{cls}, $B->{cls}));
+my @mine = grep { $_->{dir} eq $dir && $_->{pair} eq $key } @{$MACRO_RULES{m2m}};
+return () unless ( @mine );
+my $c = &dbfMacroRulesCase($A, $B, $dir);
+my @chain = ( $c );
+push(@chain, "same") if ( $c =~ m/^mir/ );
+push(@chain, "diff") unless ( $c eq "diff" );
+push(@chain, "any");
+foreach my $k ( @chain ) {
+  my @r = grep { $_->{cat} eq $k } @mine;
+  return @r if ( @r );
+}
+return ();
+}# sub dbfMacroRulesPairRules
+
+#<!-- every rule a pair breaks: a list of rule ids ("overlap" when they do) -->
+sub dbfMacroRulesPairViol {
+my ($A, $B) = @_;
+my $gx = ( $A->{x0} > $B->{x0} ? $A->{x0} : $B->{x0} ) - ( $A->{x1} < $B->{x1} ? $A->{x1} : $B->{x1} );
+my $gy = ( $A->{y0} > $B->{y0} ? $A->{y0} : $B->{y0} ) - ( $A->{y1} < $B->{y1} ? $A->{y1} : $B->{y1} );
+return ( "overlap" ) if ( $gx < 0 && $gy < 0 );
+my @v = ();
+foreach my $dir ( "vertical", "horizontal" ) {
+  my ($d, $prl) = ( $dir eq "vertical" ) ? ( $gy, -$gx ) : ( $gx, -$gy );
+  next if ( $d < 0 );
+  foreach my $r ( &dbfMacroRulesPairRules($A, $B, $dir) ) {
+    my $D = &dbfMacroRulesD($r);
+    next unless ( $prl > ( defined $D->{prl} ? $D->{prl} : 0 ) );
+    unless ( &dbfMacroRulesAllowed($r, $d) ) { push(@v, $r->{id}); next; }
+    #<!-- held at a distance only an exact value allows: edges aligned -->
+    if ( $MACRO_RULES{align} && @{$D->{ex}} && ( ! defined $D->{min} || $d < $D->{min} ) ) {
+      my $ok = ( $dir eq "vertical" ) ? ( $A->{x0} == $B->{x0} && $A->{x1} == $B->{x1} )
+                                      : ( $A->{y0} == $B->{y0} && $A->{y1} == $B->{y1} );
+      push(@v, "abutment-alignment") unless ( $ok );
+    }
+  }
+}
+return @v;
+}# sub dbfMacroRulesPairViol
+
+#<!-- the boundary rules of a class and axis, as [rules on the low side,
+#     rules on the high side]: a distance rule holds on both, a grid rule on
+#     the edge it names -->
+sub dbfMacroRulesBndRules {
+my ($cls, $dir) = @_;
+my (@lo, @hi);
+foreach my $r ( @{$MACRO_RULES{bnd}} ) {
+  next unless ( $r->{class} eq $cls && $r->{dir} eq $dir );
+  if ( defined $r->{grid} ) {
+    if    ( $r->{edge} eq "bottom" || $r->{edge} eq "left" ) { push(@lo, $r); }
+    elsif ( $r->{edge} eq "top" || $r->{edge} eq "right" )   { push(@hi, $r); }
+    else { push(@lo, $r); push(@hi, $r); }
+  }
+  else { push(@lo, $r); push(@hi, $r); }
+}
+return ( \@lo, \@hi );
+}
+
+#<!-- the boundary rules a macro breaks against the die [x0 y0 x1 y1] DBU -->
+sub dbfMacroRulesBndViol {
+my ($M, $die) = @_;
+my @v = ();
+foreach my $dir ( "horizontal", "vertical" ) {
+  my ($lo, $hi) = &dbfMacroRulesBndRules($M->{cls}, $dir);
+  my ($dl, $dh) = ( $dir eq "horizontal" ) ? ( $M->{x0} - $die->[0], $die->[2] - $M->{x1} )
+                                           : ( $M->{y0} - $die->[1], $die->[3] - $M->{y1} );
+  if ( $dl < 0 || $dh < 0 ) { push(@v, "outside"); next; }
+  foreach my $r ( @$lo ) { push(@v, $r->{id}) unless ( &dbfMacroRulesAllowed($r, $dl) ); }
+  foreach my $r ( @$hi ) { push(@v, $r->{id}) unless ( &dbfMacroRulesAllowed($r, $dh) ); }
+}
+return @v;
+}
+
+#<!-- Positions on one axis that keep the boundary rules, near $want (the
+#     low edge, DBU): the nearest above and below where both sides hold,
+#     else the nearest where the nearer side holds.  $lo0/$hi0 the die's
+#     edges, $sz the macro's extent. -->
+sub dbfMacroRulesAxis {
+my ($cls, $dir, $lo0, $hi0, $sz, $want) = @_;
+my ($rl, $rh) = &dbfMacroRulesBndRules($cls, $dir);
+my $D = $hi0 - $lo0 - $sz;
+return () if ( $D < 0 );
+my @out = ();
+my $both = sub {
+  my ($d, $s) = @_;
+  for ( my $it = 0 ; $it < 400 ; $it++ ) {
+    $d = &dbfMacroRulesStep($rl, $d, $s);
+    return undef unless ( defined $d && $d >= 0 && $d <= $D );
+    my $h = &dbfMacroRulesStep($rh, $D - $d, -$s);
+    return undef unless ( defined $h && $h >= 0 && $h <= $D );
+    return $d if ( $D - $h == $d );
+    $d = $D - $h;
+  }
+  return undef;
+};
+my $w = $want - $lo0; $w = 0 if ( $w < 0 ); $w = $D if ( $w > $D );
+foreach my $s ( 1, -1 ) { my $d = $both->($w, $s); push(@out, $lo0 + $d) if ( defined $d ); }
+unless ( @out ) {
+  #<!-- the die does not let both sides hold (its size is off the rules'
+  #     step for this macro): keep the nearer side legal -->
+  my $d = &dbfMacroRulesStep($rl, $w, 1); push(@out, $lo0 + $d) if ( defined $d && $d <= $D );
+  my $h = &dbfMacroRulesStep($rh, $D - $w, 1); push(@out, $lo0 + $D - $h) if ( defined $h && $h <= $D );
+}
+my %u = map { $_ => 1 } @out;
+return sort { abs($a - $want) <=> abs($b - $want) || $a <=> $b } keys %u;
+}# sub dbfMacroRulesAxis
+
+#<!-- Every rule broken among the macros of %CADB and against the die, by
+#     rule id: ( { id => count }, number of pairs and macros looked at ) -->
+sub dbfMacroRulesCheckAll {
+my ($die) = @_;
+my @M = grep { defined } map { &dbfMacroRulesMacro($_) } sort keys %CADB;
+my %v = ();
+foreach my $m ( @M ) { $v{$_}++ foreach ( &dbfMacroRulesBndViol($m, $die) ); }
+my $reach = &dbfMacroRulesReach;
+my @s = sort { $a->{x0} <=> $b->{x0} } @M;
+for ( my $i = 0 ; $i < @s ; $i++ ) {
+  for ( my $j = $i + 1 ; $j < @s ; $j++ ) {
+    last if ( defined $reach && $s[$j]{x0} - $s[$i]{x1} > $reach );
+    next if ( defined $reach && ( $s[$j]{y0} - $s[$i]{y1} > $reach || $s[$i]{y0} - $s[$j]{y1} > $reach ) );
+    $v{$_}++ foreach ( &dbfMacroRulesPairViol($s[$i], $s[$j]) );
+  }
+}
+return ( \%v, scalar(@M) );
+}
+
+#<!-- how far apart two macros can be and still break a spacing rule, DBU;
+#     undef when a stepped rule reaches any distance -->
+sub dbfMacroRulesReach {
+my $m = 0;
+foreach my $r ( @{$MACRO_RULES{m2m}} ) {
+  my $D = &dbfMacroRulesD($r);
+  return undef if ( defined $D->{step} );
+  foreach my $v ( ( defined $D->{min} ? $D->{min} : () ), @{$D->{ex}}, ( defined $D->{prl} ? -$D->{prl} : 0 ) ) { $m = $v if ( $v > $m ); }
+}
+return $m + 1;
+}
+
+#<!-- The gap to leave between two masters packed in rows, both placed N:
+#     $dir "horizontal" side by side, "vertical" one above the other.
+#     Microns, 0 when no rule holds for the pair (or no rules are loaded).
+#     The smallest distance every macro-to-macro rule of the pair allows,
+#     taking the rules as always applying (in a packed row the facing edges
+#     run along each other).  A distance only an "exact" value allows below
+#     the rule's min (abutted, say) needs the facing edges aligned when the
+#     rules ask for that, and a pack of mixed sizes does not promise it, so
+#     then the smallest distance at or past every such rule's min.  For
+#     hier_place_all's macro packing: the band it sizes then holds the
+#     macros at a legal spacing. -->
+sub dbfMacroRulesPackGap {
+my ($ra, $rb, $dir) = @_;
+return 0 unless ( %MACRO_RULES );
+my ($ca, $cb) = ( &dbfMacroRulesClass($ra), &dbfMacroRulesClass($rb) );
+return 0 if ( $ca eq "" || $cb eq "" );
+my $A = { ref => $ra, cls => $ca, o => "N", x0 => 0 };
+my $B = { ref => $rb, cls => $cb, o => "N", x0 => 1 };
+my @r = &dbfMacroRulesPairRules($A, $B, $dir);
+return 0 unless ( @r );
+my $d = &dbfMacroRulesStep(\@r, 0, 1);
+if ( defined $d && $MACRO_RULES{align} ) {
+  my $mn;
+  foreach my $r ( @r ) {
+    my $D = &dbfMacroRulesD($r);
+    next unless ( @{$D->{ex}} && defined $D->{min} );
+    $mn = $D->{min} if ( ! defined $mn || $D->{min} > $mn );
+  }
+  $d = &dbfMacroRulesStep(\@r, $mn, 1) if ( defined $mn && $d < $mn );
+}
+return 0 unless ( defined $d && $d > 0 );
+return $d / $GLOBAL->dbfGlobalGetDBU;
+}# sub dbfMacroRulesPackGap
+
+sub dbfMacroRulesFmt {
+my ($v) = @_;
+return join(", ", map { "$_ $v->{$_}" } sort keys %$v);
+}
+
+#<!-- Moves the PLACED hard macros of %CADB to where the rules allow -- the
+#     block boundary, each other, FIXED macros (obstacles, never moved, only
+#     reported).  Greedy, bottom-left first: each macro takes the nearest
+#     position, by displacement, that breaks no rule against the die and the
+#     macros already settled.  The positions tried are its own, the ones the
+#     rules make beside each neighbour (abutted or aligned at an exact value,
+#     or at the smallest allowed spacing), each pulled onto the boundary grid.
+#     Orientation is kept: no macro is mirrored to reach a tighter abutment.
+#     Called by legalize_flat before it takes the macros as obstacles. -->
+sub dbfMacroRulesLegalize {
+my ($die) = @_;
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+my ($v0, $n) = &dbfMacroRulesCheckAll($die);
+return unless ( $n > 0 );
+my $t0 = 0; $t0 += $_ foreach ( values %$v0 );
+my @M = grep { defined } map { &dbfMacroRulesMacro($_) } sort keys %CADB;
+my @fixed = grep { $_->{fixed} } @M;
+my @mov = sort { $a->{y0} <=> $b->{y0} || $a->{x0} <=> $b->{x0} || $a->{inst} cmp $b->{inst} } grep { ! $_->{fixed} } @M;
+my $reach = &dbfMacroRulesReach;
+my $win = defined $reach ? $reach : 0;
+#<!-- the spacings a neighbour offers in one direction: exact values and the
+#     smallest allowed distance of every rule for that pair of classes -->
+my %gaps = ();
+my $gapsOf = sub {
+  my ($c1, $c2, $dir) = @_;
+  my $k = join("|", sort ($c1, $c2)) . "|$dir";
+  return @{$gaps{$k}} if ( exists $gaps{$k} );
+  my %g = ( 0 => 1 );
+  foreach my $r ( grep { $_->{dir} eq $dir && $_->{pair} eq join("|", sort ($c1, $c2)) } @{$MACRO_RULES{m2m}} ) {
+    my $D = &dbfMacroRulesD($r);
+    $g{$_} = 1 foreach ( @{$D->{ex}} );
+    my $nx = &dbfMacroRulesNext1($r, 0); $g{$nx} = 1 if ( defined $nx );
+  }
+  $gaps{$k} = [ sort { $a <=> $b } keys %g ];
+  return @{$gaps{$k}};
+};
+my @done = @fixed;
+my ($moved, $sumD, $worst, $stuck) = (0, 0, 0, 0);
+foreach my $m ( @mov ) {
+  my ($x, $y, $w, $h) = ( $m->{x0}, $m->{y0}, $m->{w}, $m->{h} );
+  my $R = 4 * ( $w > $h ? $w : $h ) + $win;
+  my @nb = grep { $_->{x1} > $x - $R && $_->{x0} < $x + $w + $R && $_->{y1} > $y - $R && $_->{y0} < $y + $h + $R } @done;
+  my (%cx, %cy);
+  $cx{$x} = 1; $cy{$y} = 1;
+  foreach my $b ( @nb ) {
+    foreach my $g ( $gapsOf->($m->{cls}, $b->{cls}, "horizontal") ) { $cx{$b->{x1} + $g} = 1; $cx{$b->{x0} - $w - $g} = 1; }
+    foreach my $g ( $gapsOf->($m->{cls}, $b->{cls}, "vertical") )   { $cy{$b->{y1} + $g} = 1; $cy{$b->{y0} - $h - $g} = 1; }
+    $cx{$b->{x0}} = 1; $cx{$b->{x1} - $w} = 1; $cy{$b->{y0}} = 1; $cy{$b->{y1} - $h} = 1;
+  }
+  my (%px, %py);
+  foreach my $c ( keys %cx ) { $px{$_} = 1 foreach ( &dbfMacroRulesAxis($m->{cls}, "horizontal", $die->[0], $die->[2], $w, $c) ); }
+  foreach my $c ( keys %cy ) { $py{$_} = 1 foreach ( &dbfMacroRulesAxis($m->{cls}, "vertical",   $die->[1], $die->[3], $h, $c) ); }
+  my @xs = ( sort { abs($a - $x) <=> abs($b - $x) || $a <=> $b } keys %px )[0 .. 39];
+  my @ys = ( sort { abs($a - $y) <=> abs($b - $y) || $a <=> $b } keys %py )[0 .. 39];
+  @xs = grep { defined } @xs; @ys = grep { defined } @ys;
+  my @cand = ();
+  foreach my $a ( @xs ) { foreach my $b ( @ys ) { push(@cand, [ $a, $b, abs($a - $x) + abs($b - $y) ]); } }
+  #<!-- only the settled macros a candidate can reach are checked: the box
+  #     the candidates span, widened by the rules' reach -->
+  my @chk = @done;
+  if ( defined $reach && @xs && @ys ) {
+    my ($cx0, $cx1, $cy0, $cy1) = ( $xs[0], $xs[0] + $w, $ys[0], $ys[0] + $h );
+    foreach ( @xs ) { $cx0 = $_ if ( $_ < $cx0 ); $cx1 = $_ + $w if ( $_ + $w > $cx1 ); }
+    foreach ( @ys ) { $cy0 = $_ if ( $_ < $cy0 ); $cy1 = $_ + $h if ( $_ + $h > $cy1 ); }
+    @chk = grep { $_->{x1} >= $cx0 - $reach && $_->{x0} <= $cx1 + $reach && $_->{y1} >= $cy0 - $reach && $_->{y0} <= $cy1 + $reach } @done;
+  }
+  @cand = sort { $a->[2] <=> $b->[2] || $a->[1] <=> $b->[1] || $a->[0] <=> $b->[0] } @cand;
+  my ($best, $bestN) = (undef, undef);
+  foreach my $c ( @cand ) {
+    my $t = { %$m, x0 => $c->[0], y0 => $c->[1], x1 => $c->[0] + $w, y1 => $c->[1] + $h };
+    #<!-- counted through an array: called in scalar context, a sub ending
+    #     return ( "overlap" ) gives the string, which counts as 0 -- that
+    #     let one candidate overlap its neighbour as "legal" -->
+    my @bv = &dbfMacroRulesBndViol($t, $die);
+    my $nv = scalar(@bv);
+    foreach my $b ( @chk ) {
+      next if ( defined $reach && ( $b->{x0} - $t->{x1} > $reach || $t->{x0} - $b->{x1} > $reach
+                                 || $b->{y0} - $t->{y1} > $reach || $t->{y0} - $b->{y1} > $reach ) );
+      my @pv = &dbfMacroRulesPairViol($t, $b);
+      $nv += scalar(@pv);
+      last if ( defined $bestN && $nv >= $bestN );
+    }
+    if ( ! defined $bestN || $nv < $bestN ) { ($best, $bestN) = ($t, $nv); }
+    last if ( $nv == 0 );
+  }
+  $best = $m unless ( defined $best );
+  $stuck++ if ( $bestN );
+  my $dd = abs($best->{x0} - $m->{x0}) + abs($best->{y0} - $m->{y0});
+  if ( $dd > 0 ) {
+    $moved++; $sumD += $dd; $worst = $dd if ( $dd > $worst );
+    $CADB{$m->{inst}}->dbCadbSetLoc($best->{x0}, $best->{y0});
+    $CADB{$m->{inst}}->dbCadbSetbBox($best->{x0}, $best->{y0}, $best->{x1}, $best->{y1});
+  }
+  push(@done, $best);
+}
+my ($v1) = &dbfMacroRulesCheckAll($die);
+my $t1 = 0; $t1 += $_ foreach ( values %$v1 );
+printf("INFO-ALG-MC_RULES : 007 : %d hard macro(s), %d FIXED: %d rule violation(s) before%s\n",
+       $n, scalar(@fixed), $t0, $t0 ? " (" . &dbfMacroRulesFmt($v0) . ")" : "");
+printf("INFO-ALG-MC_RULES : 008 : %d macro(s) moved by the rules, mean %.3f um, worst %.3f um\n",
+       $moved, $moved ? $sumD / $moved / $dbu : 0, $worst / $dbu) if ( @mov );
+if ( $t1 ) { print "WARN-ALG-MC_RULES : 009 : $t1 macro rule violation(s) remain (" . &dbfMacroRulesFmt($v1) . ")" .
+                   ( $stuck ? ", $stuck macro(s) found no legal position" : "" ) . "\n"; }
+else       { print "INFO-ALG-MC_RULES : 010 : 0 macro rule violations\n"; }
+return $t1;
+}# sub dbfMacroRulesLegalize
+
+#<!-- The core keep-out of one macro under the family's macro-to-core rules,
+#     DBU: on each side the nearest grid line (the site pitch from $xo in x,
+#     the rows from $yo in y) at least the set_macro_halo widening, when
+#     there is one, from the macro edge, whose distance every rule of
+#     that direction allows -- so the rows cut there leave the core at an
+#     allowed distance.  The bare box when no rule applies to the macro.
+#     $mins: [left, bottom, right, top], the least distance on each side. -->
+sub dbfMacroRulesCoreBox {
+my ($ref, $x0, $y0, $x1, $y1, $xo, $siteX, $yo, $rowH, $mins) = @_;
+my @mn = ( ref($mins) eq 'ARRAY' ) ? @$mins : ( 0, 0, 0, 0 );
+my $cls = &dbfMacroRulesClass($ref);
+return ($x0, $y0, $x1, $y1) if ( $cls eq "" );
+my $pat = &dbfMacroRulesIsPatternClass($cls);
+my %rs = ( horizontal => [], vertical => [] );
+foreach my $r ( @{$MACRO_RULES{core}} ) {
+  next unless ( ( $r->{class} eq "" && $pat ) || $r->{class} eq $cls );
+  push(@{$rs{$r->{dir}}}, $r);
+}
+my $side = sub {
+  my ($edge, $g, $o, $dirn, $rules, $min) = @_;
+  #<!-- grid lines outward from the edge: dirn -1 below/left, +1 above/right -->
+  my $k = ( $g > 0 ) ? ( $dirn < 0 ? POSIX::floor(($edge - $o) / $g) : POSIX::ceil(($edge - $o) / $g) ) : 0;
+  for ( my $i = 0 ; $i < 4000 ; $i++ ) {
+    my $line = ( $g > 0 ) ? $o + ( $k + $dirn * $i ) * $g : $edge + $dirn * $i;
+    my $d = ( $line - $edge ) * $dirn;
+    next if ( $d < $min );
+    return $line if ( &dbfMacroRulesAllowedAll($rules, int($d + 0.5)) );
+  }
+  return $edge + $dirn * $min;
+};
+my $sx = ( defined $siteX && $siteX > 0 ) ? $siteX : 0;
+return ( $side->($x0, $sx, $xo, -1, $rs{horizontal}, $mn[0] || 0), $side->($y0, $rowH, $yo, -1, $rs{vertical}, $mn[1] || 0),
+         $side->($x1, $sx, $xo,  1, $rs{horizontal}, $mn[2] || 0), $side->($y1, $rowH, $yo,  1, $rs{vertical}, $mn[3] || 0) );
+}# sub dbfMacroRulesCoreBox
+
+#<!-- The core keep-out of every rule macro in %CADB, on the flat rows, DBU:
+#     what legalize_flat held, for write_def to write as placement
+#     blockages (the core's edge beside a macro, for whatever reads the DEF
+#     next, and for a checker) -->
+sub dbfMacroRulesKeepoutBoxes {
+return () unless ( &dbfMacroRulesCoreOn );
+my $R = FreeRows::flatRows();
+return () unless ( $R );
+my $xo; foreach my $y ( @{$R->{Y}} ) { $xo = $R->{X0}{$y} if ( ! defined $xo || $R->{X0}{$y} < $xo ); }
+my @out = ();
+foreach my $inst ( sort keys %CADB ) {
+  my $M = &dbfMacroRulesMacro($inst);
+  next unless ( defined $M );
+  push(@out, [ &dbfMacroHaloBox($M->{x0}, $M->{y0}, $M->{x1}, $M->{y1}, $xo, $R->{siteX}, $R->{Y}[0], $R->{rowH}, $M->{ref}) ]);
+}
+return @out;
+}# sub dbfMacroRulesKeepoutBoxes
+
+#<!-- The routing blockage ring of every pattern-class macro in %CADB:
+#     [layer, x0, y0, x1, y1] DBU.  Per rule and side (the rules' R0 names,
+#     "right" being the pin edge): a strip min-width wide whose inside edge
+#     is on the macro edge, or min-space away from it (as wide as the
+#     layer's other strips, else min-space).  Top and bottom strips run over
+#     the left and right ones' width on that layer, so the ring is closed. -->
+sub dbfMacroRulesRoutingBlockages {
+return () unless ( %MACRO_RULES && @{$MACRO_RULES{rblk}} );
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+my $up = sub { return POSIX::ceil($_[0] * $dbu - 1e-6); };
+my %layW = ();
+foreach my $r ( @{$MACRO_RULES{rblk}} ) { $layW{$r->{layer}} = $r->{width} if ( defined $r->{width} && ( ! defined $layW{$r->{layer}} || $r->{width} > $layW{$r->{layer}} ) ); }
+my @out = ();
+my %missing = ();
+foreach my $inst ( sort keys %CADB ) {
+  my $M = &dbfMacroRulesMacro($inst);
+  next unless ( defined $M && &dbfMacroRulesIsPatternClass($M->{cls}) );
+  #<!-- per layer and placed side: [offset, width] -->
+  my %ring = ();
+  foreach my $r ( @{$MACRO_RULES{rblk}} ) {
+    unless ( exists $PTDB{$r->{layer}} ) { $missing{$r->{layer}} = 1; next; }
+    my ($off, $wd) = defined $r->{space} ? ( $up->($r->{space}), $up->( defined $layW{$r->{layer}} ? $layW{$r->{layer}} : $r->{space} ) )
+                                         : ( 0, $up->($r->{width}) );
+    foreach my $nm ( @{$r->{sides}} ) {
+      my $ps = &dbfMacroRulesSideOf(&dbfMacroRulesNamedSide($M->{ref}, $nm), $M->{o});
+      $ring{$r->{layer}}{$ps} = [ $off, $wd ];
+    }
+  }
+  foreach my $lay ( sort keys %ring ) {
+    my $S = $ring{$lay};
+    my $eL = exists $S->{L} ? $S->{L}[0] + $S->{L}[1] : 0;
+    my $eR = exists $S->{R} ? $S->{R}[0] + $S->{R}[1] : 0;
+    push(@out, [ $lay, $M->{x0} - $S->{L}[0] - $S->{L}[1], $M->{y0}, $M->{x0} - $S->{L}[0], $M->{y1} ]) if ( exists $S->{L} );
+    push(@out, [ $lay, $M->{x1} + $S->{R}[0], $M->{y0}, $M->{x1} + $S->{R}[0] + $S->{R}[1], $M->{y1} ]) if ( exists $S->{R} );
+    push(@out, [ $lay, $M->{x0} - $eL, $M->{y0} - $S->{B}[0] - $S->{B}[1], $M->{x1} + $eR, $M->{y0} - $S->{B}[0] ]) if ( exists $S->{B} );
+    push(@out, [ $lay, $M->{x0} - $eL, $M->{y1} + $S->{T}[0], $M->{x1} + $eR, $M->{y1} + $S->{T}[0] + $S->{T}[1] ]) if ( exists $S->{T} );
+  }
+}
+print "WARN-ALG-MC_RULES : 011 : routing-blockage layer(s) " . join(", ", sort keys %missing) . " not in the technology; no ring there\n" if ( %missing );
+return @out;
+}# sub dbfMacroRulesRoutingBlockages
+
+1;

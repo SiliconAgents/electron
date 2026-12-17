@@ -324,8 +324,25 @@ my $nPl = @PLACEMENT_BLOCKAGES;
 #<!-- and add_endcap's block enclosures (DBU already): the rows are cut
 #     there, and a reader that merges the cut rows back still keeps out -->
 my $nKo = @PHYS_KEEPOUTS;
+#<!-- the node's macro rules (library.config "macro-rules"): each rule
+#     macro's core keep-out, when add_endcap has not already cut the rows
+#     there, and the routing blockage ring around the memories.  Without the
+#     rules both lists are empty and the section is what it was. -->
+my @mrKo = ( ! $nKo && &dbfMacroRulesCoreOn ) ? &dbfMacroRulesKeepoutBoxes : ();
+my @mrRb = &dbfMacroRulesRoutingBlockages;
+my $nMr = @mrKo + @mrRb;
+$nKo += $nMr;
 if ( $nOld + $nPl + $nKo > 0 ) {
 print WRITE "BLOCKAGES " . ( $nOld + $nPl + $nKo ) . " \;\n";
+foreach my $b ( @mrKo ) {
+  my @r = map { &dbfDefRoundDBU($_) } @$b[0 .. 3];
+  print WRITE "- PLACEMENT\n  RECT ( $r[0] $r[1] ) ( $r[2] $r[3] ) \;\n";
+}
+foreach my $b ( @mrRb ) {
+  my @r = map { &dbfDefRoundDBU($_) } @$b[1 .. 4];
+  print WRITE "- LAYER $b->[0]\n  RECT ( $r[0] $r[1] ) ( $r[2] $r[3] ) \;\n";
+}
+print "INFO-PAR-DEF : 069 : macro rules: " . scalar(@mrKo) . " core keep-out(s), " . scalar(@mrRb) . " routing blockage(s) written\n" if ( $nMr );
 get_blockage($TOP_MODULE) if ( $nOld );
 foreach my $b ( @PLACEMENT_BLOCKAGES ) {
   my @r = &dbfDefBlockageDBU($b, $dbu);
