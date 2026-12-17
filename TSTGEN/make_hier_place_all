@@ -243,12 +243,56 @@ return $packMixed;
 #     bounding box within 1:3 is the area and the shape the module must have
 #     room for.  Deterministic, and cheap: a few hundred macros, forty widths. -->
 %HIER_MACRO_PACK = ();
+%HIER_MACRO_GAP = ();                           #<!-- module => [gx, gy] um, cleared with %HIER_MACRO_PACK -->
 @HIER_PACK_GRID = (0, 0);                       #<!-- site width, row height, um: set by hier_place_all -->
-sub dbfTstgenHierMacroPack {
+
+#<!-- The gap the shelf pack leaves between a module's hard macros, [x, y] in
+#     microns: with the node's macro rules loaded (read_config_file, the
+#     config's "macro-rules"), the widest macro-to-macro spacing any pair of
+#     the module's macro masters needs side by side (x) and one above the
+#     other (y), all placed N -- one gap per module, so the pack and the
+#     placement by it agree whichever macros end up neighbours.  Without
+#     rules [0, 0] and the pack is what it always was.
+#     Abutted macros left the packed band too small for the macros once
+#     legalize_flat spaced them, and it pushed them past the band's edge
+#     into the child blocks beside it. -->
+sub dbfTstgenHierMacroGaps {
 
 my ($module) = @_;
-return $HIER_MACRO_PACK{$module} if ( exists $HIER_MACRO_PACK{$module} );
+return $HIER_MACRO_GAP{$module} if ( exists $HIER_MACRO_GAP{$module} );
+my ($gx, $gy) = (0, 0);
+if ( &dbfMacroRulesOn && exists $MODULE_ALREADY{$module} ) {
+  my %n = ();
+  foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
+    my $ref = $MODULE_ALREADY{$module}->dbVNOMGetLeafInstCell($inst);
+    next unless ( defined $ref && exists $PLDB{$ref} );
+    my $class = $PLDB{$ref}->dbMdbGetClass;
+    next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
+    $n{$ref}++;
+  }
+  my @r = sort keys %n;
+  for my $i ( 0 .. $#r ) {
+    for my $j ( $i .. $#r ) {
+      next if ( $i == $j && $n{$r[$i]} < 2 );
+      my $x = &dbfMacroRulesPackGap($r[$i], $r[$j], "horizontal");
+      my $y = &dbfMacroRulesPackGap($r[$i], $r[$j], "vertical");
+      $gx = $x if ( $x > $gx ); $gy = $y if ( $y > $gy );
+    }
+  }
+}
+$HIER_MACRO_GAP{$module} = [ $gx, $gy ];
+return $HIER_MACRO_GAP{$module};
+
+}# sub dbfTstgenHierMacroGaps
+
+#<!-- a module's hard macros as the shelf pack takes them: [w, h] um, each
+#     with the module's macro gap added and snapped up to the site and row
+#     grid, tallest first -->
+sub dbfTstgenHierMacroFootprints {
+
+my ($module) = @_;
 my ($site, $rowH) = @HIER_PACK_GRID;
+my ($gx, $gy) = @{ &dbfTstgenHierMacroGaps($module) };
 my @m = ();
 foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
   my $ref = $MODULE_ALREADY{$module}->dbVNOMGetLeafInstCell($inst);
@@ -257,25 +301,77 @@ foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
   next if ( ! defined $class || $class eq "" || $class =~ m/^CORE/ );
   my @sz = $PLDB{$ref}->dbMdbGetSize;
   next unless ( @sz >= 2 && $sz[0] > 0 && $sz[1] > 0 );
-  my ($w, $h) = @sz[0, 1];
+  my ($w, $h) = ( $sz[0] + $gx, $sz[1] + $gy );
   $w = POSIX::ceil( $w / $site - 1e-9 ) * $site if ( $site > 0 );
   $h = POSIX::ceil( $h / $rowH - 1e-9 ) * $rowH if ( $rowH > 0 );
   push(@m, [ $w, $h ]);
 }
-unless ( @m ) { $HIER_MACRO_PACK{$module} = [ 0, 0, 0 ]; return $HIER_MACRO_PACK{$module}; }
 @m = sort { $b->[1] <=> $a->[1] || $b->[0] <=> $a->[0] } @m;
+return @m;
+
+}# sub dbfTstgenHierMacroFootprints
+
+#<!-- shelf pack of footprints (tallest first) into strip width $W:
+#     [used width, height, the smallest widening of W that changes the rows
+#     (undef when everything is in one row)] -->
+sub dbfTstgenHierShelf {
+
+my ($m, $W) = @_;
+my ($rowW, $rowHt, $usedW, $H) = (0, 0, 0, 0);
+my $next;
+foreach my $x ( @$m ) {
+  if ( $rowW > 0 && $rowW + $x->[0] > $W + 1e-9 ) {
+    $next = $rowW + $x->[0] if ( ! defined $next || $rowW + $x->[0] < $next );
+    $H += $rowHt; $usedW = $rowW if ( $rowW > $usedW ); ($rowW, $rowHt) = (0, 0);
+  }
+  $rowW += $x->[0]; $rowHt = $x->[1] if ( $x->[1] > $rowHt );
+}
+$H += $rowHt; $usedW = $rowW if ( $rowW > $usedW );
+return [ $usedW, $H, $next ];
+
+}# sub dbfTstgenHierShelf
+
+#<!-- A module's macros packed to a -block_targets shape, [w, h, area] um
+#     like dbfTstgenHierMacroPack, with no 1:3 limit -- a band asked for is
+#     a band:
+#       $W given      packed into that strip width (at least the widest macro)
+#       $Hfit given   the narrowest strip whose packed rows are no taller than
+#                     $Hfit; one row, the lowest there is, when none is
+#     The strip widths are walked in the order the rows change, so the
+#     narrowest is exact, not one of a sample. -->
+sub dbfTstgenHierMacroPackTo {
+
+my ($module, $W, $Hfit) = @_;
+my @m = &dbfTstgenHierMacroFootprints($module);
+return [ 0, 0, 0 ] unless ( @m );
+my $maxW = 0;
+foreach my $x ( @m ) { $maxW = $x->[0] if ( $x->[0] > $maxW ); }
+my $s;
+if ( defined $W ) {
+  $s = &dbfTstgenHierShelf(\@m, $W > $maxW ? $W : $maxW);
+}
+else {
+  my $w = $maxW;
+  $s = &dbfTstgenHierShelf(\@m, $w);
+  while ( $s->[1] > $Hfit + 1e-9 && defined $s->[2] ) { $w = $s->[2]; $s = &dbfTstgenHierShelf(\@m, $w); }
+}
+return [ $s->[0], $s->[1], $s->[0] * $s->[1] ];
+
+}# sub dbfTstgenHierMacroPackTo
+
+sub dbfTstgenHierMacroPack {
+
+my ($module) = @_;
+return $HIER_MACRO_PACK{$module} if ( exists $HIER_MACRO_PACK{$module} );
+my @m = &dbfTstgenHierMacroFootprints($module);
+unless ( @m ) { $HIER_MACRO_PACK{$module} = [ 0, 0, 0 ]; return $HIER_MACRO_PACK{$module}; }
 my ($maxW, $sumW) = (0, 0);
 foreach my $x ( @m ) { $maxW = $x->[0] if ( $x->[0] > $maxW ); $sumW += $x->[0]; }
 my ($best, $bestAny) = (undef, undef);
 my $steps = 40;
 for my $k ( 0 .. $steps ) {
   my $W = $maxW * ( $sumW / $maxW ) ** ( $k / $steps );        #<!-- geometric, from one column to one row -->
-  my ($rowW, $rowHt, $usedW, $H) = (0, 0, 0, 0);
-  foreach my $x ( @m ) {
-    if ( $rowW > 0 && $rowW + $x->[0] > $W + 1e-9 ) { $H += $rowHt; $usedW = $rowW if ( $rowW > $usedW ); ($rowW, $rowHt) = (0, 0); }
-    $rowW += $x->[0]; $rowHt = $x->[1] if ( $x->[1] > $rowHt );
-  }
-  $H += $rowHt; $usedW = $rowW if ( $rowW > $usedW );
+  my ($usedW, $H) = @{ &dbfTstgenHierShelf(\@m, $W) };
   my $a = $usedW * $H;
   my $asp = ( $usedW > $H ) ? $usedW / $H : $H / $usedW;
   $bestAny = [ $usedW, $H, $a ] if ( ! defined $bestAny || $a < $bestAny->[2] );
@@ -298,6 +394,8 @@ return $HIER_MACRO_PACK{$module};
 sub dbfTstgenHierPackPlaceMacros {
 
 my ($module, $W, $H, $site, $rowH) = @_;
+#<!-- the macro-rule gap the pack sized the module with (0 without rules) -->
+my ($gx, $gy) = @{ &dbfTstgenHierMacroGaps($module) };
 my @m = ();
 foreach my $inst ( sort keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
   next if ( $inst eq "PIN" );
@@ -311,8 +409,8 @@ foreach my $inst ( sort keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
   my @b = &dbfTstgenBboxFromCoords($V->dbPimDBGetInstRelBbox);
   next unless ( @b >= 4 && defined $b[3] && $b[2] > $b[0] && $b[3] > $b[1] );
   my ($w, $h) = ( $b[2] - $b[0], $b[3] - $b[1] );
-  my $sw = ( $site > 0 ) ? POSIX::ceil( $w / $site - 1e-9 ) * $site : $w;
-  my $sh = ( $rowH > 0 ) ? POSIX::ceil( $h / $rowH - 1e-9 ) * $rowH : $h;
+  my $sw = ( $site > 0 ) ? POSIX::ceil( ( $w + $gx ) / $site - 1e-9 ) * $site : $w + $gx;
+  my $sh = ( $rowH > 0 ) ? POSIX::ceil( ( $h + $gy ) / $rowH - 1e-9 ) * $rowH : $h + $gy;
   push(@m, { inst => $inst, w => $w, h => $h, sw => $sw, sh => $sh, cx => ( $b[0] + $b[2] ) / 2 });
 }
 return { macros => 0 } unless ( @m );
@@ -1564,7 +1662,8 @@ return scalar(@tasks);
 #     A block keeps its area, so h= sets its width.  An own region given both
 #     h= and w= takes exactly that shape; otherwise its area is
 #     ELECTRON_OWN_REGION of the free area.  A module whose shape is already
-#     fixed keeps it.
+#     fixed keeps it -- except a child mostly hard macros, which -sizing
+#     budget packs to its w=/wmax= (width) or h=/hmax= (height) term.
 #     Returns module => inst => [fx, fy, shape]. -->
 #<!-- a -block_targets shape column: "h=0.5,hmax=0.5,w=0.05" -> { h => 0.5,
 #     hmax => 0.5, w => 0.05 }; undef if a term is not one of h= w= hmax= wmax=
@@ -2677,6 +2776,7 @@ if ( $sizing ne "" && ! $budget ) {
 }
 my ($bU, $bPack, $bHalo) = (0, 1 - $mixedWs / 100, $macroHalo / 100);
 %HIER_MACRO_PACK = ();
+%HIER_MACRO_GAP = ();
 $HIER_PACK_ON = $legalizeMacros;
 my %packedShapes = ();      #<!-- modules shaped by their macro packing -->
 {
@@ -2870,6 +2970,21 @@ my $placeOne = sub {
     my %seen = ();
     my $sumBox = 0;
     my $nResized = 0;
+    #<!-- the -block_targets shape a macro-heavy child is packed to: its first
+    #     instance here (by name) whose line has w= wmax= h= or hmax=, so a
+    #     module held by several instances gets one shape whatever the hash
+    #     order.  hstack lines set the height themselves and are left to it. -->
+    my (%packTarget, %packTargetInst, %packTargetSaid) = ();
+    if ( exists $blockTargets->{$mod} ) {
+      foreach my $inst ( sort keys %{$blockTargets->{$mod}} ) {
+        next if ( $inst eq "*" || ! exists $PSEUDO_VINST_ALREADY{$mod}{$inst} );
+        my $ref = $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstCellref;
+        next unless ( defined $ref && ! exists $packTarget{$ref} );
+        my $sp = &dbfTstgenHierShapeSpec($blockTargets->{$mod}{$inst}[2]);
+        next unless ( defined $sp && ! $sp->{hstack} && grep { exists $sp->{$_} } qw(w wmax h hmax) );
+        ($packTarget{$ref}, $packTargetInst{$ref}) = ($sp, $inst);
+      }
+    }
     foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$mod}} ) {
       next if ( $inst eq "PIN" );
       my $ref = $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstCellref;
@@ -2889,7 +3004,48 @@ my $placeOne = sub {
       if ( $budget && $HIER_PACK_ON && ! ( $keepShapes && exists $sliceShape{$ref} ) ) {
         my ($pw, $ph, $pa) = @{ &dbfTstgenHierMacroPack($ref) };
         my $A = &dbfTstgenHierBudgetArea($ref, $bU, $bPack, $bHalo, \%wsMemo);
-        if ( $pa > 0 && $A > 0 && $pa >= 0.4 * $A ) {
+        if ( $pa > 0 && $A > 0 && $pa >= 0.4 * $A && exists $packTarget{$ref} ) {
+          #<!-- ... unless -block_targets gives it a shape: then that shape.
+          #     The 1:3 pack never read w= / h=, so a band asked for at 3.1:1
+          #     (about 845 x 270 um of memories) could not come out.
+          #       w= / wmax=   packed into that fraction of this module's
+          #                    width, any aspect; as tall as the area needs,
+          #                    never less than the rows
+          #       h= / hmax=   only: the narrowest strip whose rows fit that
+          #                    height, then widened until the area does
+          #       both         the width from w=; packed rows taller than the
+          #                    height term are reported (115), not squeezed
+          #     Still FIXED and still placed by the packing below. -->
+          my $sp = $packTarget{$ref};
+          my $tw = exists $sp->{w} ? $sp->{w} * $w : ( exists $sp->{wmax} ? $sp->{wmax} * $w : undef );
+          my $th = exists $sp->{hmax} ? $sp->{hmax} * $h : ( exists $sp->{h} ? $sp->{h} * $h : undef );
+          my ($W, $H);
+          if ( defined $tw ) {
+            my ($uw, $uh) = @{ &dbfTstgenHierMacroPackTo($ref, $tw, undef) };
+            $W = ( $uw > $tw ) ? $uw : $tw;
+            $H = $A / $W; $H = $uh if ( $H < $uh );
+            if ( defined $th && $uh > $th + 1e-6 && ! $packTargetSaid{$ref} ) {
+              printf("WARN-TST-HR_PL_ALL : 115 : %s (%s): its macros packed %.1f um wide come out %.1f um tall, taller than the %.1f um its block target allows\n",
+                     $ref, $packTargetInst{$ref}, $W, $uh, $th);
+            }
+          }
+          else {
+            my ($uw, $uh) = @{ &dbfTstgenHierMacroPackTo($ref, undef, $th) };
+            if ( $uh > $th + 1e-6 && ! $packTargetSaid{$ref} ) {
+              printf("WARN-TST-HR_PL_ALL : 115 : %s (%s): its macros packed %.1f um wide come out %.1f um tall, taller than the %.1f um its block target allows\n",
+                     $ref, $packTargetInst{$ref}, $uw, $uh, $th);
+            }
+            $W = ( $A / $th > $uw ) ? $A / $th : $uw;
+            $H = $A / $W; $H = $uh if ( $H < $uh );
+          }
+          $bw = ( $siteUm > 0 ) ? POSIX::ceil( $W / $siteUm - 1e-9 ) * $siteUm : $W;
+          $bh = ( $rowHum > 0 ) ? POSIX::ceil( $H / (2 * $rowHum) - 1e-9 ) * 2 * $rowHum : $H;
+          $sliceShape{$ref} = [ $bw, $bh ];
+          $packedShapes{$ref} = 1;
+          printf("INFO-TST-HR_PL_ALL : 116 : %s (%s): shaped %.1f x %.1f um by its block target, its macros packed to it\n",
+                 $ref, $packTargetInst{$ref}, $bw, $bh) unless ( $packTargetSaid{$ref}++ );
+        }
+        elsif ( $pa > 0 && $A > 0 && $pa >= 0.4 * $A ) {
           my ($W, $H) = ( $pw, $A / $pw );
           $H = $ph if ( $H < $ph );
           if ( $H > 3 * $W ) { $W = sqrt( $A / 3 ); $H = $A / $W; }

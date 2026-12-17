@@ -752,6 +752,61 @@ nangate_macro_rules:
 	grep -q "^macros: 10, cells: [1-9]" workarea/mr/mr_legal.check || { echo "nangate_macro_rules: the flow DEF has no cells"; exit 1; }
 	@echo "nangate_macro_rules: all expected results"
 
+# nangate_macro_band: a macro-heavy child (memwrap, nothing but hard macros)
+# packed to its -block_targets shape.  The packing alone takes the smallest
+# box within 1:3 and never read w= / h=: on this design it gives the twelve
+# 9.88 x 7 um TESTRAMs 2 columns x 6 rows (19.76 x 42 um) whatever the target
+# says -- the released tools, the control, do that in all three cases.
+#   w   w=0.8 of the 110 um die: one band, 8 + 4 macros in 2 rows, 79.04 x 14 um
+#       (5.6:1), in an 88.2 um wide box (116)
+#   h   h=0.15 only: the narrowest width whose rows fit 16.5 um -- 6 + 6 in
+#       2 rows, 59.28 x 14 um
+#   wh  w=0.3,h=0.15: the width from w=, 3 a row, so 4 rows 28 um tall, and
+#       the warning that this is taller than h= allows (115)
+#   rules  w=0.8 on nangate_macro_rules' ten mixed macros with its made-up
+#       node rules loaded: the pack leaves the rules' macro-to-macro spacing,
+#       1.9 um side by side (memory to macro, the widest) and 2.8 um one above
+#       the other, so the band is born with no spacing violation and
+#       legalize_flat only nudges macros onto the boundary grid (under 1 um).
+#       The control packs them abutted (19 spacing violations) and
+#       legalize_flat moves all ten, up to 11.3 um, eight past the band.
+# Checked on the written DEFs in integer DBU by check_macro_band.py (the band,
+# its rows, overlaps, gaps, die), check_keepout.py (every cell legal around
+# the halos) and check_macro_rules.py (spacing, and every rule after legalize).
+MB_RUN = cd workarea/mb/$(1) && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../../macroband/$(1).tcl > ../$(1).log 2>&1
+MB_BAND = python3 check_macro_band.py workarea/mb/$(1)/band_$(1).def mw0/ --lef $(2) > workarea/mb/$(1).band
+MB_EXPECT = grep -qF "$(2)" workarea/mb/$(1) || { echo "nangate_macro_band: expected \"$(2)\" in workarea/mb/$(1)"; exit 1; }
+nangate_macro_band:
+	mkdir -p workarea/mb/w workarea/mb/h workarea/mb/wh workarea/mb/rules
+	awk '/^module vedic_16x16/{f=1} f && /^endmodule/{print "  memwrap mw0 (.A(a[0]), .B(b[1]));"; f=0} {print}' rtls/vedic/vedic.vg | egrep -v "\(\*" > workarea/mb/vedic_mw.vg
+	{ cat workarea/mb/vedic_mw.vg; printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; for k in 0 1 2 3 4 5 6 7 8 9 10 11; do printf '  TESTRAM ram%d (.A(A));\n' $$k; done; printf 'endmodule\n'; } > workarea/mb/vedic_macros.vg
+	{ cat workarea/mb/vedic_mw.vg; printf 'module memwrap ( A, B );\n  input A;\n  input B;\n'; k=0; for m in XRAMA XRAMA XRAMA XRAMA XRAMB XRAMB XRAMC XRAMC HBLK HBLK; do printf '  %s m%d (.A(A), .B(B));\n' $$m $$k; k=$$((k+1)); done; printf 'endmodule\n'; } > workarea/mb/rules/vedic_mr.vg
+	for c in w h wh; do cp workarea/mb/vedic_macros.vg workarea/mb/$$c/; done
+	$(call MB_RUN,w) & $(call MB_RUN,h) & $(call MB_RUN,wh) & $(call MB_RUN,rules) & wait
+	for c in w h wh rules; do grep -q "INFO-ALG-LEGAL : 058 : checked: no overlaps" workarea/mb/$$c.log || { echo "nangate_macro_band: $$c not legal"; exit 1; }; done
+	$(call MB_EXPECT,w.log,INFO-TST-HR_PL_ALL : 116 : memwrap (mw0): shaped 88.2 x 14.0 um by its block target)
+	$(call MB_EXPECT,h.log,INFO-TST-HR_PL_ALL : 116 : memwrap (mw0): shaped 59.3 x 16.8 um by its block target)
+	grep -qF "WARN-TST-HR_PL_ALL : 115 : memwrap (mw0): its macros packed 33.0 um wide come out 28.0 um tall, taller than the 16.5 um its block target allows" workarea/mb/wh.log || { echo "nangate_macro_band: wh: no warning that the rows are taller than h= (115)"; exit 1; }
+	@! grep -q "HR_PL_ALL : 115" workarea/mb/w.log workarea/mb/h.log workarea/mb/rules.log || { echo "nangate_macro_band: 115 where the rows fit"; exit 1; }
+	for c in w h wh; do $(call MB_BAND,$$c,fixed_fp/testram.lef) && python3 check_keepout.py workarea/mb/$$c/band_$$c.legal.def --halo 4 1 || exit 1; done
+	$(call MB_BAND,rules,macrorules/macros.lef)
+	$(call MB_EXPECT,w.band,band: 79.04 x 14.00 um)
+	$(call MB_EXPECT,h.band,band: 59.28 x 14.00 um)
+	$(call MB_EXPECT,wh.band,band: 29.64 x 28.00 um)
+	$(call MB_EXPECT,rules.band,band: 85.88 x 14.00 um)
+	$(call MB_EXPECT,wh.band,rows: 4)
+	for c in w h rules; do grep -qx "rows: 2" workarea/mb/$$c.band || { echo "nangate_macro_band: $$c is not 2 rows"; exit 1; }; done
+	for c in w h wh rules; do grep -qx "overlaps: 0" workarea/mb/$$c.band && grep -qx "outside die: 0" workarea/mb/$$c.band || { echo "nangate_macro_band: $$c macros overlap or leave the die"; exit 1; }; done
+	$(call MB_EXPECT,rules.band,gap x: 1.900)
+	@awk '/^gap y:/ { if ($$3 + 0 < 2.8) { print "nangate_macro_band: rows only " $$3 " um apart, the rules ask 2.8"; exit 1 } }' workarea/mb/rules.band
+	python3 check_macro_rules.py --rules macrorules/rules.json --lef macrorules/macros.lef --lef library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef --family ng45 --def workarea/mb/rules/band_rules.def > workarea/mb/rules.packed.check || true
+	@! grep -q "^  T\.S\." workarea/mb/rules.packed.check || { echo "nangate_macro_band: the packed macros break spacing rules, see workarea/mb/rules.packed.check"; exit 1; }
+	python3 check_macro_rules.py --rules macrorules/rules.json --lef macrorules/macros.lef --lef library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef --family ng45 --def workarea/mb/rules/band_rules.legal.def > workarea/mb/rules.legal.check
+	grep -qx "violations: 0" workarea/mb/rules.legal.check || { echo "nangate_macro_band: rule violations after legalize_flat, see workarea/mb/rules.legal.check"; exit 1; }
+	python3 check_macro_band.py workarea/mb/rules/band_rules.legal.def mw0/ --lef macrorules/macros.lef --ref workarea/mb/rules/band_rules.def > workarea/mb/rules.legal.band
+	@awk '/^moved:/ { if ($$4 + 0 >= 1) { print "nangate_macro_band: legalize_flat moved a packed macro " $$4 " um"; exit 1 } }' workarea/mb/rules.legal.band
+	@echo "nangate_macro_band: all expected results"
+
 # Escaped names, end to end.  Synthesis writes every net a flatten builds from
 # a generate scope or an absorbed child as an escaped name, "\\g_lane[3].u.n ";
 # no other test has one, and three commands mishandled them before it existed.
@@ -934,7 +989,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_macro_halo nangate_macro_rules nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

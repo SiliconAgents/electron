@@ -1,0 +1,2 @@
+# nangate_macro_band: memwrap given only a height, 0.15 of the die (see TESTS/Makefile)
+vedic_16x16	mw0	0.5	0.1	h=0.15

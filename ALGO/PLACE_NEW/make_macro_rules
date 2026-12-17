@@ -590,6 +590,40 @@ foreach my $r ( @{$MACRO_RULES{m2m}} ) {
 return $m + 1;
 }
 
+#<!-- The gap to leave between two masters packed in rows, both placed N:
+#     $dir "horizontal" side by side, "vertical" one above the other.
+#     Microns, 0 when no rule holds for the pair (or no rules are loaded).
+#     The smallest distance every macro-to-macro rule of the pair allows,
+#     taking the rules as always applying (in a packed row the facing edges
+#     run along each other).  A distance only an "exact" value allows below
+#     the rule's min (abutted, say) needs the facing edges aligned when the
+#     rules ask for that, and a pack of mixed sizes does not promise it, so
+#     then the smallest distance at or past every such rule's min.  For
+#     hier_place_all's macro packing: the band it sizes then holds the
+#     macros at a legal spacing. -->
+sub dbfMacroRulesPackGap {
+my ($ra, $rb, $dir) = @_;
+return 0 unless ( %MACRO_RULES );
+my ($ca, $cb) = ( &dbfMacroRulesClass($ra), &dbfMacroRulesClass($rb) );
+return 0 if ( $ca eq "" || $cb eq "" );
+my $A = { ref => $ra, cls => $ca, o => "N", x0 => 0 };
+my $B = { ref => $rb, cls => $cb, o => "N", x0 => 1 };
+my @r = &dbfMacroRulesPairRules($A, $B, $dir);
+return 0 unless ( @r );
+my $d = &dbfMacroRulesStep(\@r, 0, 1);
+if ( defined $d && $MACRO_RULES{align} ) {
+  my $mn;
+  foreach my $r ( @r ) {
+    my $D = &dbfMacroRulesD($r);
+    next unless ( @{$D->{ex}} && defined $D->{min} );
+    $mn = $D->{min} if ( ! defined $mn || $D->{min} > $mn );
+  }
+  $d = &dbfMacroRulesStep(\@r, $mn, 1) if ( defined $mn && $d < $mn );
+}
+return 0 unless ( defined $d && $d > 0 );
+return $d / $GLOBAL->dbfGlobalGetDBU;
+}# sub dbfMacroRulesPackGap
+
 sub dbfMacroRulesFmt {
 my ($v) = @_;
 return join(", ", map { "$_ $v->{$_}" } sort keys %$v);
