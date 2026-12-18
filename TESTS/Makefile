@@ -550,6 +550,36 @@ nangate_flatten_below:
 	python3 ../3RDBIN/netlist_flatten_below --verify workarea/vedic_noattr.vg workarea/vedic_fb.v.gz --top vedic_16x16 | tee -a workarea/flatten_below.log | grep -q "same connectivity" || { echo "nangate_flatten_below: --verify found a difference"; exit 1; }
 	@echo "nangate_flatten_below: all expected results"
 
+# nangate_dissolve: netlist_flatten_below --dissolve, one level taken out and its child blocks kept.
+# vedic_2x2 holds 8 cells and two halfAdder blocks and is instantiated 4 times in vedic_4x4: dissolved,
+# vedic_4x4 holds the 32 cells as \V1/_04_ ... and the 8 halfAdders as blocks \V1/H0 ..., every leaf
+# cell and every block instance (211, per instance) still there.  A second run dissolves vedic_8x8
+# and, inside it, vedic_4x4 -- a dissolved level in a dissolved level, 20 instances in the flat tree,
+# their adders and vedic_2x2s landing in the top.  --verify on both: the same flat circuit.  yosys
+# reads the first and finds halfAdder kept, vedic_2x2 gone and the flattened cell count unchanged.
+# Then hier_place_all places it: 10 modules, not 11, and check_dissolve.py finds, independently of
+# electron, the original netlist's 3617 leaf instances in the legal DEF and no overlap in integer
+# DBU.  On a netlist_flatten_below without --dissolve the first command fails on the argument.
+DS_EXPECT = grep -qF "$(1)" workarea/dissolve.log || { echo "nangate_dissolve: expected \"$(1)\" in workarea/dissolve.log"; exit 1; }
+nangate_dissolve:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_noattr.vg
+	python3 ../3RDBIN/netlist_flatten_below workarea/vedic_noattr.vg workarea/vedic_dissolved.v --top vedic_16x16 --dissolve vedic_2x2 > workarea/dissolve.log 2>&1 || { cat workarea/dissolve.log; exit 1; }
+	python3 ../3RDBIN/netlist_flatten_below workarea/vedic_noattr.vg workarea/vedic_dissolved2.v --top vedic_16x16 --dissolve vedic_8x8 --dissolve vedic_4x4 >> workarea/dissolve.log 2>&1 || { cat workarea/dissolve.log; exit 1; }
+	grep -qF "dissolved vedic_2x2: 4 instance statement(s) replaced, 64 instance(s) in the flat tree; 10 modules written (0 not reached, dropped); 3617 leaf cells, 3617 before; 211 blocks, 211 before" workarea/dissolve.log || { cat workarea/dissolve.log; echo "nangate_dissolve: unexpected result"; exit 1; }
+	grep -qF "dissolved vedic_4x4 vedic_8x8: 4 instance statement(s) replaced, 20 instance(s) in the flat tree; 9 modules written (0 not reached, dropped); 3617 leaf cells, 3617 before; 255 blocks, 255 before" workarea/dissolve.log || { cat workarea/dissolve.log; echo "nangate_dissolve: unexpected result"; exit 1; }
+	for v in vedic_dissolved vedic_dissolved2; do python3 ../3RDBIN/netlist_flatten_below --verify workarea/vedic_noattr.vg workarea/$$v.v --top vedic_16x16 | tee -a workarea/dissolve.log | grep -q "3617 leaf cells, 10423 pin bits, 3649 nets -- same connectivity" || { echo "nangate_dissolve: --verify found a difference in $$v.v"; exit 1; }; done
+	grep -qF 'halfAdder \V1/H0 (' workarea/vedic_dissolved.v && ! grep -q "^module vedic_2x2" workarea/vedic_dissolved.v || { echo "nangate_dissolve: halfAdder not kept as a block, or vedic_2x2 not gone"; exit 1; }
+	cd workarea && yosys -p "read_liberty -lib ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -noautowire vedic_dissolved.v; hierarchy -check -top vedic_16x16; stat; flatten -noscopeinfo; stat" > dissolve.yosys.log 2>&1 || { echo "nangate_dissolve: vedic_dissolved.v does not parse, see workarea/dissolve.yosys.log"; exit 1; }
+	grep -A20 "^=== vedic_4x4 ===" workarea/dissolve.yosys.log | grep -qE "^ +8 +halfAdder$$" || { echo "nangate_dissolve: yosys does not see 8 halfAdder blocks in vedic_4x4"; exit 1; }
+	grep -E " cells$$" workarea/dissolve.yosys.log | tail -1 | grep -qE "^ +3617 cells$$" || { echo "nangate_dissolve: yosys flattens it to another cell count"; exit 1; }
+	cd workarea ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_dissolve.tcl >> dissolve.log 2>&1
+	$(call DS_EXPECT,INFO-TST-HR_PL_ALL : 016 : 10 module(s) placed)
+	$(call DS_EXPECT,INFO-TST-HR_PL_ALL : 013 : [10/10] halfAdder)
+	$(call DS_EXPECT,INFO-ALG-LEGAL : 058 : checked: no overlaps among 4233 cell(s))
+	python3 check_dissolve.py workarea/vedic_noattr.vg vedic_16x16 workarea/vedic_16x16.dissolve.legal.def | tee -a workarea/dissolve.log | grep -qF "check_dissolve: 4233 instances, the netlist's 3617 and 616 assign buffers, 0 overlaps -- OK" || { echo "nangate_dissolve: check_dissolve.py failed, see workarea/dissolve.log"; exit 1; }
+	@echo "nangate_dissolve: all expected results"
+
 # nangate_recurse_qp legalized module by module (hier_place_all --legalize) and
 # repaired with legalize_flat --incremental instead of a full flat pass.  Fails
 # unless every module was legalized, the repair ran, and 3RDBIN/def_check_legal
@@ -1011,7 +1041,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
