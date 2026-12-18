@@ -902,23 +902,33 @@ my $writeBack = sub {
     return;
   }
   my $reOriented = 0;
+  #<!-- One %CADB lookup per cell instead of four, and the row orientation
+  #     rule looked up per (orientation, row orientation) pair instead of
+  #     recomputed per cell: dbfLegalOrientForRow is a pure function of the
+  #     two and builds three tables on every call, millions of calls for a
+  #     handful of distinct answers.  3.7 s -> 3.0 s for 600,000 cells. -->
+  my $place = ( exists $PLACE{$TOP_MODULE} ) ? $PLACE{$TOP_MODULE} : undef;
+  my %orientFor = ();               #<!-- "was\trow" => dbfLegalOrientForRow(was, row) -->
   foreach my $n ( @$locs ) {
     my ($inst, $x, $y) = @$n;
-    $CADB{$inst}->dbCadbSetLoc($x, $y);
-    $CADB{$inst}->dbCadbSetStatus(PLACED);
+    my $c = $CADB{$inst};
+    $c->dbCadbSetLoc($x, $y);
+    $c->dbCadbSetStatus(PLACED);
     #<!-- and the orientation the row it landed in requires -->
     if ( exists $rowOrient{$y} ) {
-      my $was = $CADB{$inst}->dbCadbGetOrient;
-      my $now = &dbfLegalOrientForRow($was, $rowOrient{$y});
+      my $was = $c->dbCadbGetOrient;
+      my $k = ( defined $was ? "=$was" : "u" ) . "\t" . $rowOrient{$y};
+      my $now = $orientFor{$k};
+      $now = $orientFor{$k} = &dbfLegalOrientForRow($was, $rowOrient{$y}) unless ( defined $now );
       if ( ! defined $was || $was ne $now ) {
-        $CADB{$inst}->dbCadbSetOrient($now);
+        $c->dbCadbSetOrient($now);
         $reOriented++;
       }
     }
     #<!-- the placer keeps a parallel location for flops and reads it back, so it
     #     has to agree with CADB or a later placer step undoes this -->
-    if ( exists $PLACE{$TOP_MODULE} && $PLACE{$TOP_MODULE}->dbPlaceGetIsInstFlop($inst) ) {
-      $PLACE{$TOP_MODULE}->dbPlaceSetFlopLoc($inst, $x, $y);
+    if ( defined $place && $place->dbPlaceGetIsInstFlop($inst) ) {
+      $place->dbPlaceSetFlopLoc($inst, $x, $y);
     }
   }
   if ( $reOriented > 0 ) {
@@ -1638,9 +1648,19 @@ if ( $multiNoRoom > 0 ) {
 #     Capacity is the FREE width in the bin, not the bin width, so a bin half
 #     covered by a macro counts as half a bin and cells are not driven into
 #     obstacles. -->
+#<!-- Bin capacity and load are arrays indexed [row index][bin index], not
+#     hashes keyed "row,bin": the row assignment reads them several times per
+#     candidate segment and built and hashed the key string every time.  With
+#     the closure below gone too, the phase went 33 s -> 21 s on a synthetic
+#     600,000-cell block (40 blockages, 203,040 fixed taps, 11,176 cells
+#     searched again in 2D), the written DEF byte-identical.  Nothing walks
+#     them in key order, so the change is invisible in the result; an entry
+#     the hash never had is an undef here, and every reader already tests
+#     "defined" on the capacity. -->
 my $dbin = 0;
-my %binCap = ();       #<!-- "rowIdx,binIdx" => free width in dbu -->
-my %binLoad = ();
+my @binCap = map { [] } @rowY;   #<!-- [rowIdx][binIdx] => free width in dbu, undef if none -->
+my @binLoad = ();
+my @binLo = ();                  #<!-- [binIdx] => left edge, $binX0 + $bi * $dbin -->
 my $binX0 = 0;
 my $nBins = 0;
 if ( $dbinUm >= 0 ) {
@@ -1692,10 +1712,11 @@ if ( $dbinUm >= 0 ) {
           my $hi = $lo + $dbin;
           $lo = $a if ( $a > $lo );
           $hi = $b if ( $b < $hi );
-          $binCap{"$r,$bi"} += ($hi - $lo) if ( $hi > $lo );
+          $binCap[$r][$bi] += ($hi - $lo) if ( $hi > $lo );
         }
       }
     }
+    @binLo = map { $binX0 + $_ * $dbin } ( 0 .. $nBins - 1 );
     printf("INFO-ALG-LEGAL : 039 : local density cap on, %d column(s) of %.2f um, up to %d row(s) away\n",
            $nBins, $dbin / $dbu, $dbinRows);
   }
@@ -1770,8 +1791,11 @@ my $abacus = sub {
 #     suffer, plus what it would cost the cells already there.  Trying every row
 #     for every cell is the textbook Abacus and is too slow here, so the search
 #     is a window of -rows either side of the cell's own row. -->
-my %inSeg = ();        #<!-- "y,segIdx" => [ [inst,w,tx], ... ] -->
-my %segFree = ();      #<!-- "y,segIdx" => remaining width -->
+#<!-- [rowIdx][segIdx], not "y,segIdx" strings: one row index per y, so the
+#     same cells and widths, without a key built and hashed per candidate. -->
+my @inSeg = ();        #<!-- [rowIdx][segIdx] => [ [inst,w,tx], ... ] -->
+my @segFree = ();      #<!-- [rowIdx][segIdx] => remaining width -->
+my @segR = map { $seg{$_} } @rowY;   #<!-- [rowIdx] => $seg{$rowY[rowIdx]}, the same list -->
 
 #<!-- tallest first: a double height cell has fewer rows that will take it, so
 #     let it choose before the single height ones fill them -->
@@ -1814,7 +1838,7 @@ my @newLoc = ();
 #     segment between it and a gap.  Per row, nextLive/prevLive point at the
 #     nearest segment that may still be live, path compressed as dead ones are
 #     passed. -->
-my (%nextLive, %prevLive);
+my (@nextLive, @prevLive);     #<!-- [rowIdx] => [ ... ] -->
 my $minW;
 my $liveR = sub {
   my ($nx, $s, $ns) = @_;
@@ -1831,29 +1855,32 @@ my $liveL = sub {
   return $r;
 };
 my $killSeg = sub {
-  my ($y, $s) = @_;
-  $nextLive{$y}[$s] = $s + 1;
-  $prevLive{$y}[$s] = $s - 1;
+  my ($r, $s) = @_;
+  $nextLive[$r][$s] = $s + 1;
+  $prevLive[$r][$s] = $s - 1;
 };
 my $rowsAndAbacus = sub {
-  %inSeg = ();
-  %segFree = ();
-  %binLoad = ();
-  %nextLive = ();
-  %prevLive = ();
+  @inSeg = ();
+  @segFree = ();
+  @binLoad = map { [] } @rowY;
+  @nextLive = ();
+  @prevLive = ();
   $minW = undef;
   foreach my $m ( @single ) {
     $minW = $m->[6] if ( ! defined $minW || $m->[6] < $minW );
   }
   $minW = 1 unless ( defined $minW && $minW > 0 );
-  foreach my $y ( @rowY ) {
-    my $ns = @{$seg{$y}};
-    $nextLive{$y} = [ 0 .. $ns - 1 ];
-    $prevLive{$y} = [ 0 .. $ns - 1 ];
+  for ( my $r = 0 ; $r < $nRows ; $r++ ) {
+    my $segs = $segR[$r];
+    my $ns = @$segs;
+    $nextLive[$r] = [ 0 .. $ns - 1 ];
+    $prevLive[$r] = [ 0 .. $ns - 1 ];
+    $segFree[$r] = [];
+    $inSeg[$r] = [];
     for ( my $s = 0 ; $s < $ns ; $s++ ) {
-      $segFree{"$y,$s"} = $seg{$y}[$s][1] - $seg{$y}[$s][0];
-      $inSeg{"$y,$s"} = [];
-      $killSeg->($y, $s) if ( $segFree{"$y,$s"} < $minW );
+      $segFree[$r][$s] = $segs->[$s][1] - $segs->[$s][0];
+      $inSeg[$r][$s] = [];
+      $killSeg->($r, $s) if ( $segFree[$r][$s] < $minW );
     }
   }
   $noRoom = 0;
@@ -1949,18 +1976,20 @@ foreach my $m ( @byY ) {
   #     bounded at -dbin_rows (see the head of the file for why it must).
   #     --no_2d_search restores the old search. -->
   my $capWin = ($dbinRows < $rowWin) ? $dbinRows : $rowWin;
-  my ($pickKey, $pickCost, $pickBin, $pickR, $pickTx);
+  #<!-- the pick is (row index, segment index, bin index), what used to be the
+  #     keys "y,seg" and "row,bin"; $pickS defined is "a pick was made" -->
+  my ($pickS, $pickCost, $pickBi, $pickR, $pickTx);
   my @tries = ( $dbin > 0 ) ? ( $search2d ? (1, 3, 0) : (1, 0) ) : (0);
   foreach my $try ( @tries ) {
   my $useCap = $try;
   if ( $try == 3 ) {
-    next unless ( defined $pickKey && $pickCost > $far );
+    next unless ( defined $pickS && $pickCost > $far );
     $useCap = 2;
     $retried++;
   }
-  elsif ( defined $pickKey ) { last; }
+  elsif ( defined $pickS ) { last; }
   else {
-  ($pickKey, $pickCost, $pickBin, $pickR, $pickTx) = (undef, undef, undef, undef, undef);
+  ($pickS, $pickCost, $pickBi, $pickR, $pickTx) = (undef, undef, undef, undef, undef);
   }
   #<!-- the capped attempt looks only $dbinRows rows out; the fallback below
   #     uses the full -rows window, so the bound can never leave a cell
@@ -1968,7 +1997,7 @@ foreach my $m ( @byY ) {
   my $win = ( $useCap == 1 ) ? $capWin : $rowWin;
   my $ext = ( $search2d && $useCap != 1 ) ? 1 : 0;
   for ( my $d = 0 ; $d < $nRows ; $d++ ) {
-    last if ( $d > $win && ! ( $ext && ( ! defined $pickKey || $pickCost > $far ) ) );
+    last if ( $d > $win && ! ( $ext && ( ! defined $pickS || $pickCost > $far ) ) );
     foreach my $r ( ($best - $d), ($best + $d) ) {
       next if ( $d > 0 && $r == $best );
       next if ( $r < 0 || $r >= $nRows );
@@ -1990,7 +2019,7 @@ foreach my $m ( @byY ) {
       #     kept the FIRST segment at the lowest cost, so on the right an equal
       #     cost never displaces the best (stop at >=) and on the left it does
       #     (stop only at >).  Checked byte for byte against the old scan. -->
-      my $segs = $seg{$y};
+      my $segs = $segR[$r];
       my $ns = @$segs;
       my $dy = abs($y - $ty);
       my ($lo2, $hi2) = (0, $ns);
@@ -1999,12 +2028,44 @@ foreach my $m ( @byY ) {
         if ( $segs->[$mid][1] > $tx ) { $hi2 = $mid; } else { $lo2 = $mid + 1; }
       }
       my ($rbCost, $rbS, $rbBi, $rbTx);
-      my $tryS = sub {
-        my ($s) = @_;
-        my $k = "$y,$s";
-        return if ( $segFree{$k} < $w );
+      #<!-- ONE LOOP, NO CLOSURE.  This was two loops -- right of $lo2, then
+      #     left of it -- each calling a closure built afresh for every row of
+      #     every cell, with a "y,s" key and "r,bi" keys built and hashed per
+      #     segment.  Same visiting order and the same stop tests: right from
+      #     $lo2 until a segment cannot win (>=), then left from $lo2 - 1 (>),
+      #     and the body is the old closure with "return" as "last SEG".  The
+      #     live-segment lookups skip the call when the segment is itself live,
+      #     which is exactly when the call returned it unchanged. -->
+      my ($nxL, $pvL) = ( $nextLive[$r], $prevLive[$r] );
+      my ($sfR, $bcR, $blR) = ( $segFree[$r], $binCap[$r], $binLoad[$r] );
+      my $left = 0;
+      my $s = $lo2;
+      $s = $liveR->($nxL, $s, $ns) if ( $s < $ns && $nxL->[$s] != $s );
+      while ( 1 ) {
+        if ( ! $left ) {
+          my $stop = ( $s >= $ns ) ? 1 : 0;
+          unless ( $stop ) {
+            my $lb = ( $segs->[$s][0] > $tx ) ? $segs->[$s][0] - $tx + $dy : $dy;
+            $stop = 1 if ( defined $rbCost && $lb >= $rbCost );
+            $stop = 1 if ( defined $pickCost && $lb >= $pickCost );
+          }
+          if ( $stop ) {
+            $left = 1;
+            $s = $lo2 - 1;
+            $s = $liveL->($pvL, $s) if ( $s >= 0 && $pvL->[$s] != $s );
+            next;
+          }
+        }
+        else {
+          last if ( $s < 0 );
+          my $lb = $tx - ( $segs->[$s][1] - $w ) + $dy;
+          last if ( defined $rbCost && $lb > $rbCost );
+          last if ( defined $pickCost && $lb >= $pickCost );
+        }
+      SEG: {
+        last SEG if ( $sfR->[$s] < $w );
         my ($sx0, $sx1) = @{$segs->[$s]};
-        return if ( $sx1 - $sx0 < $w );
+        last SEG if ( $sx1 - $sx0 < $w );
         #<!-- where in this segment it wants to be, and what that costs -->
         my $wx = $tx;
         $wx = $sx0 if ( $wx < $sx0 );
@@ -2019,8 +2080,8 @@ foreach my $m ( @byY ) {
           $bi = 0 if ( $bi < 0 );
           $bi = $nBins - 1 if ( $bi > $nBins - 1 );
           if ( $useCap ) {
-            my $cap = $binCap{"$r,$bi"};
-            my $full = ( ! defined $cap || $binLoad{"$r,$bi"} + $w > $cap ) ? 1 : 0;
+            my $cap = $bcR->[$bi];
+            my $full = ( ! defined $cap || $blR->[$bi] + $w > $cap ) ? 1 : 0;
             if ( $full && $useCap == 2 ) {
               #<!-- attempt 3: the nearest bin of this segment with room,
               #     walked out both ways from the full one, and the cell aimed
@@ -2035,7 +2096,7 @@ foreach my $m ( @byY ) {
                 my $any = 0;
                 foreach my $b ( $bi - $k, $bi + $k ) {
                   next if ( $b < $bs0 || $b > $bs1 );
-                  my $lo = $binX0 + $b * $dbin;
+                  my $lo = $binLo[$b];
                   my $hi = $lo + $dbin;
                   $lo = $sx0 if ( $sx0 > $lo );
                   $hi = $sx1 if ( $sx1 < $hi );
@@ -2045,8 +2106,8 @@ foreach my $m ( @byY ) {
                   next if ( defined $rbCost && $lb >= $rbCost );
                   next if ( defined $pickCost && $lb >= $pickCost );
                   $any = 1;
-                  my $c = $binCap{"$r,$b"};
-                  next unless ( defined $c && $binLoad{"$r,$b"} + $w <= $c );
+                  my $c = $bcR->[$b];
+                  next unless ( defined $c && $blR->[$b] + $w <= $c );
                   my $x = $tx;
                   $x = $hi - $w if ( $x > $hi - $w );
                   $x = $lo if ( $x < $lo );
@@ -2055,34 +2116,30 @@ foreach my $m ( @byY ) {
                 }
                 last unless ( $any );
               }
-              return unless ( defined $bb );
+              last SEG unless ( defined $bb );
               ($bi, $wx, $tgt) = ($bb, $bx, $bx);
             }
-            elsif ( $full ) { return; }
+            elsif ( $full ) { last SEG; }
           }
         }
         my $cost = abs($wx - $tx) + $dy;
         if ( ! defined $rbCost || $cost < $rbCost || ( $cost == $rbCost && $s < $rbS ) ) {
           ($rbCost, $rbS, $rbBi, $rbTx) = ($cost, $s, $bi, $tgt);
         }
-      };
-      my ($nxL, $pvL) = ( $nextLive{$y}, $prevLive{$y} );
-      for ( my $s = $liveR->($nxL, $lo2, $ns) ; $s < $ns ; $s = $liveR->($nxL, $s + 1, $ns) ) {
-        my $lb = ( $segs->[$s][0] > $tx ) ? $segs->[$s][0] - $tx + $dy : $dy;
-        last if ( defined $rbCost && $lb >= $rbCost );
-        last if ( defined $pickCost && $lb >= $pickCost );
-        $tryS->($s);
-      }
-      for ( my $s = $liveL->($pvL, $lo2 - 1) ; $s >= 0 ; $s = $liveL->($pvL, $s - 1) ) {
-        my $lb = $tx - ( $segs->[$s][1] - $w ) + $dy;
-        last if ( defined $rbCost && $lb > $rbCost );
-        last if ( defined $pickCost && $lb >= $pickCost );
-        $tryS->($s);
+      }#SEG
+        if ( $left ) {
+          $s--;
+          $s = $liveL->($pvL, $s) if ( $s >= 0 && $pvL->[$s] != $s );
+        }
+        else {
+          $s++;
+          $s = $liveR->($nxL, $s, $ns) if ( $s < $ns && $nxL->[$s] != $s );
+        }
       }
       if ( defined $rbCost && ( ! defined $pickCost || $rbCost < $pickCost ) ) {
         $pickCost = $rbCost;
-        $pickKey = "$y,$rbS";
-        $pickBin = ( defined $rbBi ) ? "$r,$rbBi" : undef;
+        $pickS = $rbS;
+        $pickBi = $rbBi;
         $pickR = $r;
         $pickTx = $rbTx;
       }
@@ -2107,19 +2164,18 @@ foreach my $m ( @byY ) {
   }
   }#foreach useCap
 
-  unless ( defined $pickKey ) {
+  unless ( defined $pickS ) {
     $noRoom++;
     next;
   }
   $pastWin++ if ( abs($pickR - $best) > $rowWin );
   $walked++ if ( $pickTx != $tx );
-  push(@{$inSeg{$pickKey}}, [$inst, $w, $pickTx]);
-  $segFree{$pickKey} -= $w;
-  if ( $segFree{$pickKey} < $minW ) {
-    my ($py, $ps) = split(/,/, $pickKey);
-    $killSeg->($py, $ps);
+  push(@{$inSeg[$pickR][$pickS]}, [$inst, $w, $pickTx]);
+  $segFree[$pickR][$pickS] -= $w;
+  if ( $segFree[$pickR][$pickS] < $minW ) {
+    $killSeg->($pickR, $pickS);
   }
-  $binLoad{$pickBin} += $w if ( defined $pickBin );
+  $binLoad[$pickR][$pickBi] += $w if ( defined $pickBi );
   #<!-- how many cells the cap pushed off their nearest row, and how far -->
   if ( defined $pickR && $pickR != $best ) {
     $movedRow++;
@@ -2131,12 +2187,12 @@ foreach my $m ( @byY ) {
 
 #--------------------------- solve and write back --------------------------#
 $phaseDone->("assigning cells to row segments");
-foreach my $y ( @rowY ) {
-  for ( my $s = 0 ; $s < @{$seg{$y}} ; $s++ ) {
-    my $k = "$y,$s";
-    my $cells = $inSeg{$k};
+for ( my $r = 0 ; $r < $nRows ; $r++ ) {
+  my $y = $rowY[$r];
+  for ( my $s = 0 ; $s < @{$segR[$r]} ; $s++ ) {
+    my $cells = $inSeg[$r][$s];
     next unless ( @$cells );
-    my ($sx0, $sx1) = @{$seg{$y}[$s]};
+    my ($sx0, $sx1) = @{$segR[$r][$s]};
     my @sorted = sort { $a->[2] <=> $b->[2] } @$cells;
     my @out = $abacus->(\@sorted, $sx0, $sx1);
 
@@ -2347,8 +2403,13 @@ if ( $reportOnly ) {
   return;
 }
 
+#<!-- timed like the phases above: the check and the write-back were 232 s
+#     of a 1078 s run on a 2.5M-cell block, and nothing said so -->
+$tPhase = time();
 $selfCheck->(\@newLoc) unless ( $sink );
+$phaseDone->("checking the result");
 $writeBack->(\@newLoc);
+$phaseDone->("writing the result back");
 
 my $t1 = new Benchmark;
 print "Command legalize_flat took:",timestr(timediff($t1,$t0)),"\n";
