@@ -918,6 +918,19 @@ nangate_def_names:
 	python3 check_def_names.py workarea/def_names/dn_legal.def workarea/def_names/dn_flat.v workarea/def_names/dn_rb.def | tee workarea/def_names/check.log | grep -qF "check_def_names: 42 components (42 under an escaped instance), " || { cat workarea/def_names/check.log; echo "nangate_def_names: unexpected result"; exit 1; }
 	@echo "nangate_def_names: escaped path elements written plain in DEF and netlist, read back in place"
 
+# Several pins of one cell on one net, in the DEF.  elaborate keeps one pin
+# per cell per net in %NETS_ALREADY, so write_def wrote A1 of an AND2 whose A1
+# and A2 are tied and left A2 off the net -- a router leaves it unconnected
+# (13 receiving pins on a 2.1M-cell block).  write_def now takes the pins from
+# the cell's own pin map.  check_def_pins.py compares, independently of
+# electron, every pin connection of the flat netlist with the DEF's NETS:
+# four cells here have two or three pins on one net.
+nangate_def_pins:
+	mkdir -p workarea/def_pins && find workarea/def_pins -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	cd workarea/def_pins && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../defpins/def_pins.tcl > run.log 2>&1
+	python3 check_def_pins.py workarea/def_pins/dp_legal.def workarea/def_pins/dp_flat.v | tee workarea/def_pins/check.log | grep -qF "check_def_pins: 22 pin connection(s), 4 cell(s) with several pins on one net, all in the DEF on the same net -- OK" || { cat workarea/def_pins/check.log; echo "nangate_def_pins: unexpected result"; exit 1; }
+	@echo "nangate_def_pins: every pin of a cell on a shared net is in the DEF"
+
 # The legal notice (UTILS/make_notice), AGPL-3.0 5(d).  Checked: all three
 # tools print it exactly once, just before "MSG : 000", and it is line 1 of a
 # DEF, a netlist and a clones table electron wrote -- files the targets this
@@ -1060,7 +1073,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

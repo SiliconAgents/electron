@@ -742,6 +742,34 @@ sub dbfDefName {
   return $n;
 }#sub dbfDefName
 
+#<!-- The "( inst pin )" lines of one cell on one net: every pin of the cell
+#     that is on the net.  %NETS_ALREADY{$net}{$inst} holds ONE pin per
+#     instance -- elaborate overwrites it when a second pin of the same cell
+#     lands on the same net -- so a cell with A1 and A2 tied together was
+#     written with one of them, and a router left the other unconnected
+#     (13 receiving pins on a 2.1M-cell block).  The cell's own pin -> net
+#     map, %COMP_ALREADY{$inst}, has them all; write_sgraph reads it for the
+#     same reason.  The recorded pin is kept even when the map does not list
+#     it (a power pin, a map not filled in), so nothing written before is
+#     lost. -->
+sub dbfDefNetPins {
+  my ($net, $inst) = @_;
+  my $rec = $NETS_ALREADY{$net}{$inst};
+  my @pins = ();
+  my %seen = ();
+  my $map = $COMP_ALREADY{$inst};
+  if ( ref($map) eq "HASH" ) {
+    foreach my $p ( sort keys %$map ) {
+      next if ( $p eq "cellref" || $p eq "master" );
+      next unless ( defined $map->{$p} && !ref($map->{$p}) && $map->{$p} eq $net );
+      push(@pins, $p) unless ( $seen{$p}++ );
+    }
+  }
+  push(@pins, $rec) if ( defined $rec && $rec ne "" && !$seen{$rec}++ );
+  my $name = &dbfDefName($inst);
+  return join("", map { "\t\( $name $_ \)\n" } @pins);
+}#sub dbfDefNetPins
+
 #<!-- "+ SOURCE DIST " for a cell the netlist does not have -- a boundary,
 #     tap, wall or fill cell (%FP_PHYSICAL_ONLY) -- else "".  Without it a
 #     place-and-route tool reading the DEF against the netlist drops the
@@ -834,7 +862,7 @@ foreach my $netName (keys %NETS_ALREADY){
         print WRITE "\t\( PIN $NETS_ALREADY{$netName}{$instance} \)\n";
                                                              }
         else {
-        print WRITE "\t\( " . &dbfDefName($instance) . " $NETS_ALREADY{$netName}{$instance} \)\n";
+        print WRITE &dbfDefNetPins($netName, $instance);
              }
                                                              }# for each instance attached
         if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
@@ -876,7 +904,7 @@ foreach my $netName (keys %NETS_ALREADY){
         if ( $netType == 1 || $netType == 2 ) { 
            print WRITE "  - " . &dbfDefName($netName) . "\n";
            foreach $instance ( keys %{$NETS_ALREADY{$netName}} ){
-           print WRITE "\t\( " . &dbfDefName($instance) . " $NETS_ALREADY{$netName}{$instance} \)\n";
+           print WRITE &dbfDefNetPins($netName, $instance);
                                                                 }# for each instance attached
            if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
                 my @routes = $NETS_ROUTING_ALREADY{$netName}->dbNetRoutingDBGetSpecialRoute;
@@ -923,7 +951,7 @@ sub get_list_nets_new {
         print WRITE "\t\( PIN $NETS_ALREADY{$netName}{$instance} \)\n";
       }
       else {
-        print WRITE "\t\( " . &dbfDefName($instance) . " $NETS_ALREADY{$netName}{$instance} \)\n";
+        print WRITE &dbfDefNetPins($netName, $instance);
       }
     }# for each instance attached
     if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
