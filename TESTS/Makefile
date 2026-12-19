@@ -899,6 +899,25 @@ nangate_ungroup_escaped:
 	grep -qF 'bt_assign_buf_0 (' workarea/ungroup_esc/ug_buf.v && ! grep -q "^assign" workarea/ungroup_esc/ug_buf.v || { echo "nangate_ungroup_escaped: set_write_assign_as_buffer left an assign"; exit 1; }
 	@echo "nangate_ungroup_escaped: escaped nets survive ungroup, both ways of writing assigns parse"
 
+# Escaped names inside a hierarchical path, in the DEF and the flat netlist.
+# elaborate keeps an escaped instance name's backslash when it builds the flat
+# path, u_a/\g_blk.u_x/_123_; write_def wrote that as it was and
+# write_verilog --flat as one escaped identifier with the inner backslash a
+# literal character, so a tool reading both matched none of those cells (1.15M
+# of a 1.47M-cell block).  Both now write the path without the escapes, and
+# read_def maps the clean names back.  Checked by check_def_names.py, not by
+# electron: no backslash in a DEF name, the DEF's components and nets are the
+# flat netlist's, yosys parses the netlist, and the DEF read back onto a fresh
+# elaborate puts every component where it was.  (yosys reads it with implicit
+# wires: write_verilog --flat declares none, as it never has.)
+nangate_def_names:
+	mkdir -p workarea/def_names && find workarea/def_names -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	cd workarea/def_names && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../escaped/def_names.tcl > run.log 2>&1
+	cd workarea/def_names && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../escaped/def_names_rb.tcl > readback.log 2>&1
+	cd workarea/def_names && yosys -q -p "read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog dn_flat.v; hierarchy -check -top def_top; check -assert" > yosys.log 2>&1 || { echo "nangate_def_names: dn_flat.v does not parse, see workarea/def_names/yosys.log"; exit 1; }
+	python3 check_def_names.py workarea/def_names/dn_legal.def workarea/def_names/dn_flat.v workarea/def_names/dn_rb.def | tee workarea/def_names/check.log | grep -qF "check_def_names: 42 components (42 under an escaped instance), " || { cat workarea/def_names/check.log; echo "nangate_def_names: unexpected result"; exit 1; }
+	@echo "nangate_def_names: escaped path elements written plain in DEF and netlist, read back in place"
+
 # The legal notice (UTILS/make_notice), AGPL-3.0 5(d).  Checked: all three
 # tools print it exactly once, just before "MSG : 000", and it is line 1 of a
 # DEF, a netlist and a clones table electron wrote -- files the targets this
@@ -1041,7 +1060,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

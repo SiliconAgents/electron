@@ -687,7 +687,7 @@ foreach $pinName ( keys %{$PORTS_ALREADY{$moduleName}} ) {
         my @netName = $PORTS_ALREADY{$moduleName}{$pinName}->dbPortGetConn;
         my $dir = $PORTS_ALREADY{$moduleName}{$pinName}->dbPortGetDir;
         my $signal = $PORTS_ALREADY{$moduleName}{$pinName}->dbPortGetSignal;
-        print WRITE "\- $pinName \+ NET $netName[0] \+ DIRECTION $dir \+ USE $signal \n";
+        print WRITE "\- $pinName \+ NET " . &dbfDefName($netName[0]) . " \+ DIRECTION $dir \+ USE $signal \n";
         my @loc = $PORTS_ALREADY{$moduleName}{$pinName}->dbPortGetLoc;
         my $status = $PORTS_ALREADY{$moduleName}{$pinName}->dbPortGetStatus;
         print "DBG-PAR-DEF : 001 : $pinName : @loc : $status\n" if ($DEBUG == 300);
@@ -725,6 +725,23 @@ foreach $pinName ( keys %{$PORTS_ALREADY{$moduleName}} ) {
                                                        }#foreach
 }# sub dbgGetPortsDB
 
+#<!-- The name a DEF should carry for a flat instance or net: the escape
+#     backslash taken off the start of every hierarchy element.  elaborate
+#     joins the path with "/" and keeps an escaped name's backslash, so the
+#     internal name is u_a/\g_blk.u_x/_123_ -- and on a 1.47M-cell
+#     block 1,152,334 components went out like that.  The backslash is
+#     Verilog's escape syntax, not part of the name; a DEF reader takes it as
+#     DEF's own escape, a netlist reader as a literal, and the two disagreed
+#     on every such cell.  Only the written name changes: the session's keys,
+#     the sgraph and Photon's ECO files keep the internal one, and read_def
+#     maps the clean name back. -->
+sub dbfDefName {
+  my ($n) = @_;
+  return $n if ( !defined $n || index($n, "\\") < 0 );
+  $n =~ s{(^|/)\\}{$1}g;
+  return $n;
+}#sub dbfDefName
+
 #<!-- "+ SOURCE DIST " for a cell the netlist does not have -- a boundary,
 #     tap, wall or fill cell (%FP_PHYSICAL_ONLY) -- else "".  Without it a
 #     place-and-route tool reading the DEF against the netlist drops the
@@ -744,7 +761,7 @@ $only = undef unless ( ref($only) eq "ARRAY" );
 foreach $instance ( $only ? @$only : keys %COMP_ALREADY ) {
         if( exists $CADB{$instance} ){
         my $cellref =  $CADB{$instance}->dbCadbGetCellref;
-        print WRITE "- $instance $cellref \n";
+        print WRITE "- " . &dbfDefName($instance) . " $cellref \n";
       #  if( exists $CADB{$instance} ){
            my @loc = $CADB{$instance}->dbCadbGetLoc; 
            my $status = $CADB{$instance}->dbCadbGetStatus; 
@@ -765,7 +782,7 @@ foreach $instance ( $only ? @$only : keys %COMP_ALREADY ) {
 sub get_componentDb_with_unconnected_instance {
 foreach my $instance ( keys %CADB ) {
   my $cellref =  $CADB{$instance}->dbCadbGetCellref;
-  print WRITE "- $instance $cellref \n";
+  print WRITE "- " . &dbfDefName($instance) . " $cellref \n";
   my @loc = $CADB{$instance}->dbCadbGetLoc; 
   my $status = $CADB{$instance}->dbCadbGetStatus; 
   my $orient = $CADB{$instance}->dbCadbGetOrient;
@@ -811,13 +828,13 @@ foreach my $netName (keys %NETS_ALREADY){
         my $netType = 0;
         if ( exists $NADB{$netName} ) {$netType = $NADB{$netName}->dbNadbGetNetType;}
         if ( $netType == 0 ) { 
-        print WRITE "  - $netName\n";
+        print WRITE "  - " . &dbfDefName($netName) . "\n";
         foreach $instance ( keys %{$NETS_ALREADY{$netName}} ){
         if ( exists $PORTS_ALREADY{$TOP_MODULE}{$instance} ) { 
         print WRITE "\t\( PIN $NETS_ALREADY{$netName}{$instance} \)\n";
                                                              }
         else {
-        print WRITE "\t\( $instance $NETS_ALREADY{$netName}{$instance} \)\n";
+        print WRITE "\t\( " . &dbfDefName($instance) . " $NETS_ALREADY{$netName}{$instance} \)\n";
              }
                                                              }# for each instance attached
         if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
@@ -857,9 +874,9 @@ foreach my $netName (keys %NETS_ALREADY){
         my $netType = 0;
         if ( exists $NADB{$netName} ) {$netType = $NADB{$netName}->dbNadbGetNetType;}
         if ( $netType == 1 || $netType == 2 ) { 
-           print WRITE "  - $netName\n";
+           print WRITE "  - " . &dbfDefName($netName) . "\n";
            foreach $instance ( keys %{$NETS_ALREADY{$netName}} ){
-           print WRITE "\t\( $instance $NETS_ALREADY{$netName}{$instance} \)\n";
+           print WRITE "\t\( " . &dbfDefName($instance) . " $NETS_ALREADY{$netName}{$instance} \)\n";
                                                                 }# for each instance attached
            if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
                 my @routes = $NETS_ROUTING_ALREADY{$netName}->dbNetRoutingDBGetSpecialRoute;
@@ -900,13 +917,13 @@ sub get_list_nets_new {
         next;
       }
     }
-    print WRITE "  - $netName\n";
+    print WRITE "  - " . &dbfDefName($netName) . "\n";
     foreach $instance ( keys %{$NETS_ALREADY{$netName}} ){
       if ( exists $PORTS_ALREADY{$TOP_MODULE}{$instance} ) { 
         print WRITE "\t\( PIN $NETS_ALREADY{$netName}{$instance} \)\n";
       }
       else {
-        print WRITE "\t\( $instance $NETS_ALREADY{$netName}{$instance} \)\n";
+        print WRITE "\t\( " . &dbfDefName($instance) . " $NETS_ALREADY{$netName}{$instance} \)\n";
       }
     }# for each instance attached
     if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
@@ -969,7 +986,7 @@ sub get_list_spnets_new {
     my $netType = 0;
     if ( exists $NADB{$netName} ) {$netType = $NADB{$netName}->dbNadbGetNetType;}
     if ( $netType == 1 || $netType == 2 ) { 
-      print WRITE "  - $netName\n";
+      print WRITE "  - " . &dbfDefName($netName) . "\n";
       if ( exists $NETS_ROUTING_ALREADY{$netName} ) {
         my @routes = $NETS_ROUTING_ALREADY{$netName}->dbNetRoutingDBGetSpecialRoute;
         my @fixed_routes = $NETS_ROUTING_ALREADY{$netName}->dbNetRoutingDBGetFixedRoute;
@@ -1342,6 +1359,7 @@ my $t0 = new Benchmark;
 my $noOfArguments = @_;
 @COMPONENTS = (\%COMP_ALREADY, \%COMP_NEW_ADDED, \%COMP_NEW_NO_LOGIC);
 my $READ_COMPONENTS = 0;
+my $escIndex;   # backslash-free name -> session name, built on the first miss
 my $READ_NETS = 0;
 my $READ_FILLS = 0;
 my $READ_SPNETS = 0;
@@ -1627,6 +1645,21 @@ if( $line =~ /-/){
   my $known = ( exists $COMP_ALREADY{$instance} && exists $CADB{$instance} ) ? $instance : undef;
    $instance =~ s/\\//g;
   $known = $instance if ( !defined $known && exists $COMP_ALREADY{$instance} && exists $CADB{$instance} );
+  #<!-- a DEF write_def wrote: escape backslashes off (dbfDefName), while
+  #     the session's name keeps them -- find it by its name with every
+  #     backslash removed, which is what the line above was left with -->
+  if ( !defined $known ) {
+    if ( !defined $escIndex ) {
+      $escIndex = {};
+      foreach my $k ( keys %CADB ) {
+        next if ( index($k, "\\") < 0 );
+        ( my $s = $k ) =~ s/\\//g;
+        $escIndex->{$s} = $k unless ( exists $escIndex->{$s} );
+      }
+    }
+    my $k = $escIndex->{$instance};
+    $known = $k if ( defined $k && exists $COMP_ALREADY{$k} );
+  }
   if ( defined $known ) {
     $instance = $known;
     $CADB{$instance}->dbCadbSetCellref($cellref);

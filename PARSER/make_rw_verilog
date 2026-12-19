@@ -589,7 +589,16 @@ if ( $flat == 1 ) {
     return $n if ( exists $portBit{$n} );                    # bit of a bus port
     return $n if ( $n =~ /^\d+'[bBhHdDoO][0-9a-fA-FxXzZ_]+$/ ); # a constant
     $n =~ s/\s+$//;
-    return ( $n =~ /^\\/ ? $n : "\\" . $n ) . " ";
+    #<!-- the flat name is a hierarchical path whose elements may each be
+    #     an escaped name, and elaborate keeps their backslashes: written
+    #     as one escaped identifier, u_a/\g_blk.u_x/_123_ came out
+    #     as \u_a/\g_blk.u_x/_123_ with the inner backslash a
+    #     literal character, so no tool matched it to the DEF's
+    #     u_a/g_blk.u_x/_123_.  Take the escapes off each element
+    #     (as write_def does, dbfDefName) and escape the whole name once. -->
+    $n =~ s{(^|/)\\}{$1}g;
+    return $n if ( $n =~ /^[A-Za-z_][A-Za-z0-9_\$]*$/ );
+    return "\\" . $n . " ";
   };
   print WRITE "module $moduleName\(" . join(", ", map { $name->($_) } @portOrder) . "\)\;\n\n";
   foreach my $p ( @portOrder ) {
