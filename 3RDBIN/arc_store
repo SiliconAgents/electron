@@ -35,11 +35,16 @@ cells synthesis must not use -- two-row variants that are only legal on one
 row of each pair, which only a legalizer that knows it can place -- and a
 "family" column saying which cells may replace each other.
 
-    arc_store ... --wire-model
+    arc_store ... --wire-model [--stack S]
 
 prints the node's "wire-model": a table of R and C per micron by net length
 and pin density, calibrated on routed designs, which Photon's estimate uses in
-place of the two constants above.  Exits 1 when the node has none.
+place of the two constants above.  Exits 1 when the node has none.  A node
+whose routing depends on its metal stack keeps one table per stack in
+"wire-models" ({"<stack>": path}); --stack S prints that one.  An empty S, or
+a node with no table for S, prints "wire-model"; when the node has tables for
+other stacks it says so on stderr, so a misspelt stack is seen rather than
+quietly timed on the default.
 
     arc_store ... --layer L --cell-family F --clock-tree KEY
 
@@ -77,6 +82,8 @@ def main():
     ap.add_argument("--layer", default="")
     ap.add_argument("--wire-rc", action="store_true", help="print the node's wire ohm/um and fF/um")
     ap.add_argument("--wire-model", action="store_true", help="print the node's calibrated wire model table")
+    ap.add_argument("--stack", default="",
+                    help="with --wire-model: the metal stack, for a node with one table per stack")
     ap.add_argument("--cell-sizing", action="store_true", help="print the layer's cell-sizing table")
     ap.add_argument("--opt-cell-sizing", action="store_true",
                     help="print the layer's opt-cell-sizing table, or its cell-sizing table when it has none")
@@ -90,6 +97,15 @@ def main():
             continue
         if a.wire_model:
             m = n.get("wire-model")
+            stack = a.stack.strip()
+            if stack:
+                per = n.get("wire-models") or {}
+                if per.get(stack):
+                    m = per[stack]
+                elif per:  # one table for every stack is not worth a note
+                    sys.stderr.write(f"arc_store: {a.foundry} {a.node} has no wire model for stack "
+                                     f"{stack!r} (has: {' '.join(sorted(per))}); "
+                                     f"using its wire-model\n")
             if not m:
                 return 1
             print(expand(m))

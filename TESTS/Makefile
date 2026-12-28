@@ -954,6 +954,24 @@ nangate_merge_assigns:
 	[ "$$(grep -c '^ *assign ' workarea/assigns/as_merge_hier.v)" = 3 ] || { echo "nangate_merge_assigns: want the 3 port-joining assigns in the rewritten hierarchy, got $$(grep -c '^ *assign ' workarea/assigns/as_merge_hier.v)"; exit 1; }
 	@echo "nangate_merge_assigns: 5 assigns merged, 3 port-joining kept, equivalent, DEF and netlist agree"
 
+# nangate_wire_stack: SPARKSTA_WIRE_MODEL_OF's 4th argument picks the node's
+# table for that metal stack ("wire-models"); an empty, absent or unknown stack
+# gives "wire-model", and a node with neither gives nothing.  A synthetic
+# config: no table is read, only the paths the config names are printed.
+WS_CFG = wirestack/stack.config
+WS_EQ = @got='$(1)'; [ "$$got" = '$(2)' ] || { echo "nangate_wire_stack: $(3): got '$$got', want '$(2)'"; exit 1; }
+nangate_wire_stack:
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n1,6Y),/models/n1_6Y.tsv,stack 6Y)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n1,8Y),$(ELECTRON)/models/n1_8Y.tsv,stack 8Y through ELECTRON_HOME)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n1,),/models/n1_default.tsv,empty stack)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n1),/models/n1_default.tsv,no 4th argument)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n1, ),/models/n1_default.tsv,blank stack)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n1,10Y),/models/n1_default.tsv,unknown stack)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n2,6Y),/models/n2_default.tsv,node without wire-models)
+	$(call WS_EQ,$(call SPARKSTA_WIRE_MODEL_OF,$(WS_CFG),fdry,n3,6Y),,node without any wire model)
+	@ELECTRON_HOME=$(ELECTRON) python3 $(ELECTRON)/3RDBIN/arc_store --config $(WS_CFG) --foundry fdry --node n1 --wire-model --stack 10Y 2>&1 >/dev/null | grep -qF "no wire model for stack '10Y' (has: 6Y 8Y)" || { echo "nangate_wire_stack: an unknown stack was not reported on stderr"; exit 1; }
+	@echo "nangate_wire_stack: 6Y, 8Y, empty, absent, blank and unknown stacks pick the right table; an unknown one is reported"
+
 # The legal notice (UTILS/make_notice), AGPL-3.0 5(d).  Checked: all three
 # tools print it exactly once, just before "MSG : 000", and it is line 1 of a
 # DEF, a netlist and a clones table electron wrote -- files the targets this
@@ -1096,7 +1114,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

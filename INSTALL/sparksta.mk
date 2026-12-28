@@ -134,8 +134,10 @@ SPARKSTA_WIRE_OF = $(shell ELECTRON_HOME=$(ELECTRON) python3 $(ELECTRON)/3RDBIN/
 # $(call SPARKSTA_CELLS_OF,config,foundry,node,layer)
 SPARKSTA_CELLS_OF = $(shell ELECTRON_HOME=$(ELECTRON) python3 $(ELECTRON)/3RDBIN/arc_store --config $(1) --foundry $(2) --node $(3) --layer $(4) --cell-sizing)
 # The node's calibrated wire model, for SPARKSTA_WIRE_MODEL; empty if none.
-# $(call SPARKSTA_WIRE_MODEL_OF,config,foundry,node)
-SPARKSTA_WIRE_MODEL_OF = $(shell ELECTRON_HOME=$(ELECTRON) python3 $(ELECTRON)/3RDBIN/arc_store --config $(1) --foundry $(2) --node $(3) --wire-model)
+# stack (optional, e.g. 6Y) picks the node's table for that metal stack from
+# "wire-models"; empty, or a stack the node has no table for, gives "wire-model".
+# $(call SPARKSTA_WIRE_MODEL_OF,config,foundry,node[,stack])
+SPARKSTA_WIRE_MODEL_OF = $(shell ELECTRON_HOME=$(ELECTRON) python3 $(ELECTRON)/3RDBIN/arc_store --config $(1) --foundry $(2) --node $(3) --wire-model --stack '$(strip $(4))')
 
 # $(call SPARKSTA,sgraph,store,corner,period_ns,out.tsv)
 # Photon writes its tables gzipped: out.tsv lands as out.tsv.gz, and so do
