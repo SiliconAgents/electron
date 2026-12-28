@@ -1,0 +1,244 @@
+#<!-- merge_assign_nets: an assign that only renames a net becomes one net,
+#     not a cell.
+#
+#     read_verilog holds "assign out = in" as a buffer instance,
+#     bt_assign_buf_N, and from there each step took it its own way:
+#     placement gave it a site, write_sgraph a node Photon timed and sized,
+#     repair_drive treated it as a wire, and write_verilog wrote it as an
+#     assign or, after set_write_assign_as_buffer, as a cell.  On a 2.1M-cell
+#     block that was 114,417 assign buffers -- almost every D1 buffer of the
+#     handoff, 2,748 um2, and a buffer delay on every path through one.
+#     Removing them in the writer alone failed: the netlist then disagreed
+#     with the placement and the timing graph, and 190 net names no longer
+#     read back.
+#
+#     So the decision is made once, in the module definitions, before
+#     elaborate: every step after sees the same nets.  The assigns of a
+#     definition are grouped by the nets they join (a chain b = a; c = b is
+#     one group), and a group
+#       with two or more port bits   keeps its buffers -- a feedthrough, two
+#                                    ports on one net, or one net driving
+#                                    several output ports: FC buffers those
+#                                    too (fix_multiple_port_nets makes them
+#                                    real cells)
+#       with one port bit            becomes one net named after the port
+#       with no port bit             becomes one net named after its driver,
+#                                    the net no assign of the group drives
+#       with no single driver        keeps its buffers (a loop, or two
+#                                    assigns driving one net)
+#     A pin connected to a merged bit is rewritten bit by bit, as ungroup
+#     does, so a whole-bus connection with one bit merged becomes a
+#     concatenation.  Wires of dropped nets stay declared, unconnected.
+#     -report lists every name dropped and the name that replaced it.
+#
+#     Run after read_verilog and before elaborate. -->
+#------------------------------------------------------------------------------------------#
+sub merge_assign_nets {
+
+my $report = "";
+my $dry = 0;
+
+my $noOfArguments = @_;
+if ( $noOfArguments > 0 && ( $_[0] eq '-h' || $_[0] eq '-help' ) ) {
+  print "Usage : merge_assign_nets [-report <file>] [-dry_run]\n";
+  print "        Makes each assign that only renames a net one net instead of a\n";
+  print "        buffer: the module definitions are rewritten, so elaborate,\n";
+  print "        placement, write_sgraph and write_verilog all see the same nets.\n";
+  print "        Assigns that put two or more ports on one net (a feedthrough,\n";
+  print "        port to port, one net to several output ports) stay buffers.\n";
+  print "        The surviving name is the port's when the net has one, else the\n";
+  print "        driver's.  Run after read_verilog, before elaborate.\n";
+  print "        -report   write every merged name and its survivor, every kept assign\n";
+  print "        -dry_run  report what would change, change nothing\n";
+  return;
+}
+for(my $i = 0; $i < $noOfArguments; $i++){
+  if($_[$i] eq "-report"){$report = $_[$i+1];}
+  if($_[$i] eq "-dry_run"){$dry = 1;}
+}
+unless ( keys %MODULE_ALREADY ) {
+  print "ERROR-PAR-MG_AS_NT : 001 : no netlist; run read_verilog first\n";
+  return;
+}
+if ( keys %CADB ) {
+  print "ERROR-PAR-MG_AS_NT : 002 : the design is elaborated already; run merge_assign_nets after read_verilog and before elaborate\n";
+  return;
+}
+my ($aIn, $aOut) = ( $GLOBAL->dbfGlobalGetBufForAssignIn, $GLOBAL->dbfGlobalGetBufForAssignOut );
+if ( !defined $aIn || $aIn eq "" || !defined $aOut || $aOut eq "" ) {
+  print "ERROR-PAR-MG_AS_NT : 003 : no assign buffer is set, so read_verilog made no assign buffers\n";
+  return;
+}
+
+#<!-- how many times each definition is instantiated under the top, to
+#     report instances as well as definitions -->
+my %copies = ();
+if ( defined $TOP_MODULE && exists $MODULE_ALREADY{$TOP_MODULE} ) {
+  my $walk;
+  $walk = sub {
+    my ($m) = @_;
+    $copies{$m}++;
+    foreach my $h ( $MODULE_ALREADY{$m}->dbVNOMGetHierInst ) {
+      my $c = $MODULE_ALREADY{$m}->dbVNOMGetHierInstCell($h);
+      next unless ( exists $MODULE_ALREADY{$c} );
+      next if ( $MODULE_ALREADY{$c}->dbVNOMGetClass == 11 );
+      $walk->($c);
+    }
+  };
+  $walk->($TOP_MODULE);
+}
+
+#<!-- a bit is a port bit of the definition: "y[3]", "\a.b [3]", "y" -->
+my $isPort = sub {
+  my ($mod, $x) = @_;
+  my $base = $x;
+  $base =~ s/\s*\[-?\d+\]$//;
+  $base =~ s/\s+$//;
+  foreach my $n ( $base, ( $base =~ /^\\(.*)$/ ) ) {
+    return 1 if ( $mod->dbVNOMHasOutput($n) || $mod->dbVNOMHasInput($n) || $mod->dbVNOMHasBidi($n) );
+  }
+  return 0;
+};
+#<!-- one bit, in the form array_of_blasted_expr gives -->
+my $bit = sub {
+  my ($m, $x) = @_;
+  my @b = &array_of_blasted_expr($x, $m);
+  return ( @b == 1 ) ? $b[0] : undef;
+};
+#<!-- the identifiers of a line, for a cheap test of whether it can name a
+#     merged net at all -->
+my $baseOf = sub {
+  my ($x) = @_;
+  $x =~ s/\s*\[-?\d+\]$//;
+  $x =~ s/\s+$//;
+  $x =~ s/^\\//;
+  return $x;
+};
+
+my $fh;
+if ( $report ne "" ) {
+  open($fh, ">", $report) or do { print "ERROR-PAR-MG_AS_NT : 004 : cannot write $report : $!\n"; return; };
+  print $fh "#kind\tmodule\tassign\tnet\tsurvivor_or_reason\n";
+}
+my ($nAsg, $nMerged, $nKept, $nMods, $iMerged, $iKept) = (0, 0, 0, 0, 0, 0);
+my %why = ();
+
+foreach my $m ( sort keys %MODULE_ALREADY ) {
+  my $mod = $MODULE_ALREADY{$m};
+  next if ( $mod->dbVNOMGetClass == 11 );
+  my @lines = $mod->dbVNOMGetConn;
+  #<!-- this definition's assigns: inst -> [in bit, out bit] -->
+  my %asg = ();
+  foreach my $line ( @lines ) {
+    my ($c, $inst) = ( split(/\s+/, $line) )[0, 1];
+    next unless ( defined $inst && $mod->dbVNOMHasLeafInst($inst) && $GLOBAL->dbfGlobalCheckAssignInstance($inst) );
+    my ($in, $out) = ( &dbfConnPinExpr($line, $aIn), &dbfConnPinExpr($line, $aOut) );
+    next unless ( defined $in && defined $out );
+    my ($bi, $bo) = ( $bit->($m, $in), $bit->($m, $out) );
+    next unless ( defined $bi && defined $bo );
+    $asg{$inst} = [$bi, $bo];
+  }
+  next unless ( keys %asg );
+  $nAsg += scalar(keys %asg);
+  my $k = $copies{$m} || 0;
+
+  #<!-- groups: union-find over the bits the assigns join -->
+  my %par = ();
+  my $find;
+  $find = sub { my ($x) = @_; $par{$x} = $x unless ( exists $par{$x} ); return $par{$x} eq $x ? $x : ( $par{$x} = $find->($par{$x}) ); };
+  foreach my $i ( keys %asg ) {
+    my ($ra, $rb) = ( $find->($asg{$i}[0]), $find->($asg{$i}[1]) );
+    $par{$ra} = $rb if ( $ra ne $rb );
+  }
+  my (%members, %insts, %driven) = ();
+  foreach my $x ( keys %par ) { push(@{$members{$find->($x)}}, $x); }
+  foreach my $i ( keys %asg ) {
+    my $r = $find->($asg{$i}[0]);
+    push(@{$insts{$r}}, $i);
+    $driven{$r}{$asg{$i}[1]}++;
+  }
+
+  my %ren = ();     # dropped bit -> survivor bit
+  my %drop = ();    # assign instances to remove
+  foreach my $r ( sort keys %members ) {
+    my @mem = sort @{$members{$r}};
+    my @ports = grep { $isPort->($mod, $_) } @mem;
+    my @roots = grep { !exists $driven{$r}{$_} } @mem;
+    my $twice = grep { $driven{$r}{$_} > 1 } keys %{$driven{$r}};
+    my $w = "";
+    if    ( @ports > 1 )             { $w = "ports"; }
+    elsif ( @roots != 1 || $twice )  { $w = "driver"; }
+    if ( $w ne "" ) {
+      $why{$w} += scalar(@{$insts{$r}});
+      $nKept += scalar(@{$insts{$r}});
+      $iKept += scalar(@{$insts{$r}}) * $k;
+      if ( $fh ) { print $fh "kept\t$m\t$_\t$asg{$_}[1] = $asg{$_}[0]\t" . ( $w eq "ports" ? "joins ports " . join(" ", @ports) : "no single driver" ) . "\n" foreach ( sort @{$insts{$r}} ); }
+      next;
+    }
+    my $sv = ( @ports == 1 ) ? $ports[0] : $roots[0];
+    foreach my $x ( @mem ) {
+      next if ( $x eq $sv );
+      $ren{$x} = $sv;
+      print $fh "merged\t$m\t\t$x\t$sv\n" if ( $fh );
+    }
+    $drop{$_} = 1 foreach ( @{$insts{$r}} );
+    $nMerged += scalar(@{$insts{$r}});
+    $iMerged += scalar(@{$insts{$r}}) * $k;
+  }
+  next unless ( keys %drop );
+  $nMods++;
+  next if ( $dry );
+
+  #<!-- rewrite the definition: assigns out, every pin on a dropped bit
+  #     onto its survivor -->
+  my %bases = ();
+  $bases{$baseOf->($_)} = 1 foreach ( keys %ren );
+  my @keep = ();
+  foreach my $line ( @lines ) {
+    my ($c, $inst) = ( split(/\s+/, $line) )[0, 1];
+    next if ( defined $inst && exists $drop{$inst} );
+    my $hit = 0;
+    while ( $line =~ /\\(\S+)|([A-Za-z_][A-Za-z0-9_\$]*)/g ) {
+      my $t = defined $1 ? $1 : $2;
+      $t =~ s/\[-?\d+\]$// if ( defined $1 );
+      if ( exists $bases{$t} ) { $hit = 1; last; }
+    }
+    if ( $hit ) {
+      foreach my $pe ( &dbfConnPins($line) ) {
+        my ($pin, $x) = @$pe;
+        next unless ( defined $x && $x =~ /\S/ );
+        my @b = &array_of_blasted_expr($x, $m);
+        next unless ( grep { exists $ren{$_} } @b );
+        my @nb = map { &dbfVerilogNetToken($m, exists $ren{$_} ? $ren{$_} : $_) } @b;
+        my $nx = ( @nb == 1 ) ? $nb[0] : "{" . join(",", @nb) . "}";
+        $line = &dbfConnSetPinExpr($line, $pin, $nx);
+      }
+    }
+    push(@keep, $line);
+  }
+  $mod->{conn} = [@keep];
+  my $area = $mod->dbVNOMGetArea;
+  foreach my $inst ( keys %drop ) {
+    my $c = $mod->dbVNOMGetLeafInstCell($inst);
+    my @s = ( defined $c && exists $PLDB{$c} ) ? $PLDB{$c}->dbMdbGetSize : (0, 0);
+    $area -= $s[0] * $s[1];
+    delete ${$mod->{Lchild}}{$inst};
+  }
+  $mod->dbVNOMSetArea($area);
+}
+close($fh) if ( defined $fh );
+#<!-- leaf and hierarchy areas are recomputed from the definitions on demand -->
+unless ( $dry ) {
+  foreach my $m ( keys %MODULE_ALREADY ) {
+    $MODULE_ALREADY{$m}->dbVNOMSetLeafArea(0);
+    $MODULE_ALREADY{$m}->dbVNOMSetHierArea(0);
+  }
+}
+
+my $kept = join(", ", map { "$why{$_} " . ( $_ eq "ports" ? "joining two or more ports" : "with no single driver" ) } sort keys %why);
+print "INFO-PAR-MG_AS_NT : 005 : " . ( $dry ? "would merge " : "merged " ) . "$nMerged of $nAsg assign(s) into their nets, in $nMods module definition(s)" .
+      ( keys %copies ? ", $iMerged in the design's instances" : "" ) . "; $nKept kept as buffers" . ( $kept ne "" ? " ($kept)" : "" ) .
+      ( keys %copies ? ", $iKept in the design's instances" : "" ) . "\n";
+}#sub merge_assign_nets
+
+1;

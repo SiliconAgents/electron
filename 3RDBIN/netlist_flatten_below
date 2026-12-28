@@ -2,6 +2,7 @@
 """Dissolve the small modules of a gate-level netlist into their parents.
 
     netlist_flatten_below <in.v[.gz]> <out.v[.gz]> --top <module> --below 2000
+    netlist_flatten_below <in.v[.gz]> <out.v[.gz]> --top <module> --dissolve <module> [--dissolve ...]
     netlist_flatten_below --verify <a.v[.gz]> <b.v[.gz]> --top <module>
 
 WHAT IT IS FOR
@@ -38,6 +39,27 @@ module comes out as one `assign` per bit in the parent.
 
 What is not dissolved is written back statement for statement as it was read,
 apart from the instances that were replaced.
+
+--dissolve: ONE LEVEL, ITS BLOCKS KEPT
+
+--below takes away whole small subtrees.  --dissolve takes away one level and
+nothing under it: a module holding sixteen memory-bank blocks, four compute
+blocks, a crossbar block and some glue logic is replaced, in its parent, by
+those 21 instances -- still instances of their modules, now siblings of the
+parent's other children -- and by its own cells and nets, under the names
+above (`\\u_be/g_bank[0].u_bank `, `\\u_be/<net> `), so no flat name changes.
+Every other module is written back as it was read.  On a 1.3M-cell partition
+that was what let a floorplan put the crossbar between the rows of banks.
+
+It works by MODULE, not by instance: every instance of the module is
+dissolved, in every parent that holds one.  A netlist from place and route is
+uniquified, so there a module is one instance; in a netlist that is not, name
+a module used four times and all four go.  A dissolved module inside another
+dissolved module goes too, its blocks landing in the nearest kept ancestor.
+The top cannot be dissolved, and a module not instantiated under --top is an
+error.  The run checks its own output -- the same leaf cells and the same
+number of block instances, counted per instance -- and --verify, below, proves
+the connectivity.
 
 --verify
 
@@ -268,9 +290,12 @@ class Inliner:
     """walks a dissolved instance down to its leaf cells, calling back with
     each leaf instance and each assign, in the names of the module it lands in"""
 
-    def __init__(self, mods, leaf_cb, assign_cb):
+    def __init__(self, mods, leaf_cb, assign_cb, keep=()):
         self.mods, self.leaf_cb, self.assign_cb = mods, leaf_cb, assign_cb
         self.new_nets = {}       # name in the parent -> range or None
+        # modules met as instances, not walked into: --dissolve keeps the
+        # child blocks of the level it dissolves, and they reach leaf_cb
+        self.keep = keep
 
     def portmap(self, child, conns, fmap):
         pm = {}
@@ -298,7 +323,7 @@ class Inliner:
                 continue
             path = prefix + '/' + bare(name) if prefix else bare(name)
             conns = connections(stmt, mod)
-            if typ in self.mods:
+            if typ in self.mods and typ not in self.keep:
                 child = self.mods[typ]
                 pm = self.portmap(child, conns, fmap)
                 self.walk(child, path, self.renamer(child, path, pm))
@@ -423,6 +448,122 @@ def flatten_below(mods, top, below, out):
         raise NetlistError("leaf cell count changed: %d -> %d" % (size[top], leaves_in))
 
 
+def dissolve_level(mods, top, gone, out):
+    """every instance of a module in `gone` replaced, in its parent, by that
+    module's own cells and nets and by its child blocks, still instances of
+    their modules; every other module written back as it was read"""
+    for g in sorted(gone):
+        if g not in mods:
+            raise NetlistError("--dissolve %s: no such module" % g)
+        if g == top:
+            raise NetlistError("--dissolve %s: it is the top, there is no parent to dissolve it into" % g)
+    keep = set(mods) - gone
+    order, post, seen = [], [], set()
+
+    # through the dissolved modules too: their children are blocks of the parent now
+    def visit(m):
+        if m in seen:
+            return
+        seen.add(m)
+        for kind, _, typ, _ in mods[m].stmts:
+            if kind == 'inst' and typ in mods:
+                visit(typ)
+        post.append(m)
+        if m not in gone:
+            order.append(m)
+    visit(top)
+    # how many times each module occurs in the flat tree: a module dissolved
+    # inside another dissolved one goes once per instance of its ancestors
+    occ = dict.fromkeys(post, 0)
+    occ[top] = 1
+    for m in reversed(post):
+        for kind, _, typ, _ in mods[m].stmts:
+            if kind == 'inst' and typ in mods:
+                occ[typ] += occ[m]
+    if gone - seen:
+        raise NetlistError("--dissolve %s: not instantiated under %s"
+                           % (' '.join(sorted(gone - seen)), top))
+    size = subtree_sizes(mods)
+    bmemo = {}
+
+    def blocks_in(m):
+        """instances of kept modules in m's subtree, counted per instance"""
+        if m not in bmemo:
+            bmemo[m] = sum((typ in keep) + blocks_in(typ)
+                           for kind, _, typ, _ in mods[m].stmts if kind == 'inst' and typ in mods)
+        return bmemo[m]
+    op = gzip.open if out.endswith('.gz') else open
+    dissolved, own = 0, {}
+    with op(out, 'wt') as f:
+        f.write("// netlist_flatten_below: %s dissolved into their parents, their child blocks kept\n"
+                % ' '.join(sorted(gone)))
+        for m in order:
+            mod = mods[m]
+            body, extra = [], []
+            names, insts = mod.names, mod.insts
+            cells, held = [0], []
+
+            def leaf(typ, path, conns):
+                if path in insts:
+                    raise NetlistError("module %s already has an instance %s" % (m, path))
+                # the type token as it was read: an escaped module name keeps its backslash
+                body.append('%s %s ( %s ) ;\n' % (typ, esc(path), ' , '.join(
+                    '.%s ( %s )' % (p, expr_text(b)) for p, b in conns)))
+                if typ in mods:
+                    held.append(typ)
+                else:
+                    cells[0] += 1
+
+            def assign(lb, rb):
+                if lb[0] == '':
+                    raise NetlistError("module %s: an assign to a constant after dissolving" % m)
+                body.append('assign %s = %s ;\n' % (bit_text(lb), bit_text(rb)))
+            il = Inliner(mods, leaf, assign, keep)
+            f.write(mod.header + '\n')
+            for kind, stmt, typ, name in mod.stmts:
+                if kind == 'decl':
+                    f.write(stmt.strip('\n') + ';\n')
+            for kind, stmt, typ, name in mod.stmts:
+                if kind == 'inst' and typ in gone:
+                    path = bare(name)
+                    child = mods[typ]
+                    pm = il.portmap(child, connections(stmt, mod), lambda b: b)
+                    il.walk(child, path, il.renamer(child, path, pm))
+                    dissolved += 1
+                elif kind != 'decl':
+                    extra.append(stmt.strip('\n') + ';\n')
+            for n, rng in il.new_nets.items():
+                if bare(n) in names or n in names:
+                    raise NetlistError("module %s already has a net %s" % (m, n))
+                f.write('wire %s%s ;\n' % ('[%d:%d] ' % rng if rng else '', n))
+            f.writelines(extra)
+            f.writelines(body)
+            f.write('endmodule\n\n')
+            own[m] = (sum(1 for k, _, t, _ in mod.stmts if k == 'inst' and t not in mods) + cells[0],
+                      [t for k, _, t, _ in mod.stmts if k == 'inst' and t in keep] + held)
+    memo = {}
+
+    def written(m):
+        """(leaf cells, blocks) under m in the output, counted per instance"""
+        if m not in memo:
+            c, b = own[m][0], len(own[m][1])
+            for t in own[m][1]:
+                wc, wb = written(t)
+                c, b = c + wc, b + wb
+            memo[m] = (c, b)
+        return memo[m]
+    leaves, blocks = written(top)
+    sys.stderr.write("dissolved %s: %d instance statement(s) replaced, %d instance(s) in the flat tree; "
+                     "%d modules written (%d not reached, dropped); "
+                     "%d leaf cells, %d before; %d blocks, %d before\n"
+                     % (' '.join(sorted(gone)), dissolved, sum(occ[g] for g in gone), len(order),
+                        len(mods) - len(seen), leaves, size[top], blocks, blocks_in(top)))
+    if leaves != size[top]:
+        raise NetlistError("leaf cell count changed: %d -> %d" % (size[top], leaves))
+    if blocks != blocks_in(top):
+        raise NetlistError("block count changed: %d -> %d" % (blocks_in(top), blocks))
+
+
 def pin_nets(path, top):
     """every leaf pin bit -> its net class, and every leaf instance -> its cell"""
     mods = read_netlist(path)
@@ -500,8 +641,11 @@ def main():
     ap.add_argument('inp', help='netlist to read (.v or .v.gz)')
     ap.add_argument('out', help='netlist to write, or with --verify the one to compare against')
     ap.add_argument('--top', required=True)
-    ap.add_argument('--below', type=int, default=2000,
+    ap.add_argument('--below', type=int, default=None,
                     help='dissolve a module whose subtree has fewer leaf cells (default 2000)')
+    ap.add_argument('--dissolve', action='append', metavar='MODULE',
+                    help='dissolve every instance of MODULE into its parent, keeping its child '
+                         'modules as blocks (repeatable; instead of --below)')
     ap.add_argument('--verify', action='store_true',
                     help='compare the connectivity of the two netlists instead')
     a = ap.parse_args()
@@ -512,7 +656,12 @@ def main():
         mods = read_netlist(a.inp)
         if a.top not in mods:
             raise NetlistError("no module %s in %s" % (a.top, a.inp))
-        flatten_below(mods, a.top, a.below, a.out)
+        if a.dissolve:
+            if a.below is not None:
+                raise NetlistError("--dissolve and --below are two different modes; give one")
+            dissolve_level(mods, a.top, set(a.dissolve), a.out)
+        else:
+            flatten_below(mods, a.top, 2000 if a.below is None else a.below, a.out)
     except NetlistError as e:
         sys.stderr.write("netlist_flatten_below: %s\n" % e)
         return 2

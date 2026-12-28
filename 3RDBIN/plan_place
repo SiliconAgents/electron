@@ -405,7 +405,7 @@ cd {d} && apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /pro
                                                           ("PHOTON_CELL_FUNCS", s.get("cell_funcs", ""))) if v)
     r = sh(f"source /etc/profile.d/modules.sh; module load flow >/dev/null 2>&1; {env}bsub -q {a.queue} -n 16 "
            f"-R 'select[mem>={a.server_mem}] rusage[mem={a.server_mem}] span[hosts=1]' -J plan_photon "
-           f"-o {d}/server.%J.out apptainer exec --bind /proj_pd:/proj_pd --bind /proj:/proj --bind /tmp:/tmp {a.sif} "
+           f"-o {d}/server.%J.out apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /proj:/proj --bind /tmp:/tmp {a.sif} "
            f"spark-shell --master local[16] --driver-memory {int(a.server_mem) - 8}g "
            f"--jars {a.pyspark}/scala/build/photon.jar -i {srv}", executable="/bin/bash")
     s["server_job"] = re.search(r"Job <(\d+)>", r.stdout).group(1)
@@ -893,7 +893,7 @@ def legal_eval(dirs, module, targets, work, sif, tag):
                 if n in targets:
                     f[4], f[5] = f"{targets[n][0] * W:.6f}", f"{targets[n][1] * H:.6f}"
             fh.write("\t".join(f) + "\n")
-    r = sh(f"apptainer exec --bind /proj_pd:/proj_pd --bind /proj:/proj {sif} bash -c "
+    r = sh(f"apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /proj:/proj {sif} bash -c "
            f"{shlex.quote(f'PATH=/usr/bin:$PATH python3 {HERE}/block_legalize {src} {dst} --aspect 8')}")
     if not os.path.isfile(dst):
         return None, r.stdout[-300:] + r.stderr[-300:]

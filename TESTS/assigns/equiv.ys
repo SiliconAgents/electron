@@ -1,0 +1,24 @@
+# nangate_merge_assigns: is the netlist merge_assign_nets rewrote the same
+# circuit as the one read?  Cells come from the liberty with their functions,
+# both sides are flattened, and every output and register is proved equal.
+read_liberty -ignore_miss_func ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib
+read_verilog ../../assigns/assigns.v
+hierarchy -top asg_top
+flatten
+rename asg_top gold
+design -stash gold
+
+read_liberty -ignore_miss_func ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib
+read_verilog as_merge_hier.v
+hierarchy -top asg_top
+flatten
+rename asg_top gate
+design -stash gate
+
+design -copy-from gold -as gold gold
+design -copy-from gate -as gate gate
+equiv_make gold gate eq
+hierarchy -top eq
+equiv_simple -seq 2
+equiv_induct
+equiv_status -assert

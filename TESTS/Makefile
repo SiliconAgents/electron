@@ -550,6 +550,36 @@ nangate_flatten_below:
 	python3 ../3RDBIN/netlist_flatten_below --verify workarea/vedic_noattr.vg workarea/vedic_fb.v.gz --top vedic_16x16 | tee -a workarea/flatten_below.log | grep -q "same connectivity" || { echo "nangate_flatten_below: --verify found a difference"; exit 1; }
 	@echo "nangate_flatten_below: all expected results"
 
+# nangate_dissolve: netlist_flatten_below --dissolve, one level taken out and its child blocks kept.
+# vedic_2x2 holds 8 cells and two halfAdder blocks and is instantiated 4 times in vedic_4x4: dissolved,
+# vedic_4x4 holds the 32 cells as \V1/_04_ ... and the 8 halfAdders as blocks \V1/H0 ..., every leaf
+# cell and every block instance (211, per instance) still there.  A second run dissolves vedic_8x8
+# and, inside it, vedic_4x4 -- a dissolved level in a dissolved level, 20 instances in the flat tree,
+# their adders and vedic_2x2s landing in the top.  --verify on both: the same flat circuit.  yosys
+# reads the first and finds halfAdder kept, vedic_2x2 gone and the flattened cell count unchanged.
+# Then hier_place_all places it: 10 modules, not 11, and check_dissolve.py finds, independently of
+# electron, the original netlist's 3617 leaf instances in the legal DEF and no overlap in integer
+# DBU.  On a netlist_flatten_below without --dissolve the first command fails on the argument.
+DS_EXPECT = grep -qF "$(1)" workarea/dissolve.log || { echo "nangate_dissolve: expected \"$(1)\" in workarea/dissolve.log"; exit 1; }
+nangate_dissolve:
+	mkdir -p workarea
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_noattr.vg
+	python3 ../3RDBIN/netlist_flatten_below workarea/vedic_noattr.vg workarea/vedic_dissolved.v --top vedic_16x16 --dissolve vedic_2x2 > workarea/dissolve.log 2>&1 || { cat workarea/dissolve.log; exit 1; }
+	python3 ../3RDBIN/netlist_flatten_below workarea/vedic_noattr.vg workarea/vedic_dissolved2.v --top vedic_16x16 --dissolve vedic_8x8 --dissolve vedic_4x4 >> workarea/dissolve.log 2>&1 || { cat workarea/dissolve.log; exit 1; }
+	grep -qF "dissolved vedic_2x2: 4 instance statement(s) replaced, 64 instance(s) in the flat tree; 10 modules written (0 not reached, dropped); 3617 leaf cells, 3617 before; 211 blocks, 211 before" workarea/dissolve.log || { cat workarea/dissolve.log; echo "nangate_dissolve: unexpected result"; exit 1; }
+	grep -qF "dissolved vedic_4x4 vedic_8x8: 4 instance statement(s) replaced, 20 instance(s) in the flat tree; 9 modules written (0 not reached, dropped); 3617 leaf cells, 3617 before; 255 blocks, 255 before" workarea/dissolve.log || { cat workarea/dissolve.log; echo "nangate_dissolve: unexpected result"; exit 1; }
+	for v in vedic_dissolved vedic_dissolved2; do python3 ../3RDBIN/netlist_flatten_below --verify workarea/vedic_noattr.vg workarea/$$v.v --top vedic_16x16 | tee -a workarea/dissolve.log | grep -q "3617 leaf cells, 10423 pin bits, 3649 nets -- same connectivity" || { echo "nangate_dissolve: --verify found a difference in $$v.v"; exit 1; }; done
+	grep -qF 'halfAdder \V1/H0 (' workarea/vedic_dissolved.v && ! grep -q "^module vedic_2x2" workarea/vedic_dissolved.v || { echo "nangate_dissolve: halfAdder not kept as a block, or vedic_2x2 not gone"; exit 1; }
+	cd workarea && yosys -p "read_liberty -lib ../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog -noautowire vedic_dissolved.v; hierarchy -check -top vedic_16x16; stat; flatten -noscopeinfo; stat" > dissolve.yosys.log 2>&1 || { echo "nangate_dissolve: vedic_dissolved.v does not parse, see workarea/dissolve.yosys.log"; exit 1; }
+	grep -A20 "^=== vedic_4x4 ===" workarea/dissolve.yosys.log | grep -qE "^ +8 +halfAdder$$" || { echo "nangate_dissolve: yosys does not see 8 halfAdder blocks in vedic_4x4"; exit 1; }
+	grep -E " cells$$" workarea/dissolve.yosys.log | tail -1 | grep -qE "^ +3617 cells$$" || { echo "nangate_dissolve: yosys flattens it to another cell count"; exit 1; }
+	cd workarea ; PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../nangate_dissolve.tcl >> dissolve.log 2>&1
+	$(call DS_EXPECT,INFO-TST-HR_PL_ALL : 016 : 10 module(s) placed)
+	$(call DS_EXPECT,INFO-TST-HR_PL_ALL : 013 : [10/10] halfAdder)
+	$(call DS_EXPECT,INFO-ALG-LEGAL : 058 : checked: no overlaps among 4233 cell(s))
+	python3 check_dissolve.py workarea/vedic_noattr.vg vedic_16x16 workarea/vedic_16x16.dissolve.legal.def | tee -a workarea/dissolve.log | grep -qF "check_dissolve: 4233 instances, the netlist's 3617 and 616 assign buffers, 0 overlaps -- OK" || { echo "nangate_dissolve: check_dissolve.py failed, see workarea/dissolve.log"; exit 1; }
+	@echo "nangate_dissolve: all expected results"
+
 # nangate_recurse_qp legalized module by module (hier_place_all --legalize) and
 # repaired with legalize_flat --incremental instead of a full flat pass.  Fails
 # unless every module was legalized, the repair ran, and 3RDBIN/def_check_legal
@@ -869,6 +899,61 @@ nangate_ungroup_escaped:
 	grep -qF 'bt_assign_buf_0 (' workarea/ungroup_esc/ug_buf.v && ! grep -q "^assign" workarea/ungroup_esc/ug_buf.v || { echo "nangate_ungroup_escaped: set_write_assign_as_buffer left an assign"; exit 1; }
 	@echo "nangate_ungroup_escaped: escaped nets survive ungroup, both ways of writing assigns parse"
 
+# Escaped names inside a hierarchical path, in the DEF and the flat netlist.
+# elaborate keeps an escaped instance name's backslash when it builds the flat
+# path, u_a/\g_blk.u_x/_123_; write_def wrote that as it was and
+# write_verilog --flat as one escaped identifier with the inner backslash a
+# literal character, so a tool reading both matched none of those cells (1.15M
+# of a 1.47M-cell block).  Both now write the path without the escapes, and
+# read_def maps the clean names back.  Checked by check_def_names.py, not by
+# electron: no backslash in a DEF name, the DEF's components and nets are the
+# flat netlist's, yosys parses the netlist, and the DEF read back onto a fresh
+# elaborate puts every component where it was.  (yosys reads it with implicit
+# wires: write_verilog --flat declares none, as it never has.)
+nangate_def_names:
+	mkdir -p workarea/def_names && find workarea/def_names -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	cd workarea/def_names && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../escaped/def_names.tcl > run.log 2>&1
+	cd workarea/def_names && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../escaped/def_names_rb.tcl > readback.log 2>&1
+	cd workarea/def_names && yosys -q -p "read_liberty -lib ../../library/NangateOpenCellLibrary_PDKv1_2_v2008_10_slow_conditional_ecsm.lib; read_verilog dn_flat.v; hierarchy -check -top def_top; check -assert" > yosys.log 2>&1 || { echo "nangate_def_names: dn_flat.v does not parse, see workarea/def_names/yosys.log"; exit 1; }
+	python3 check_def_names.py workarea/def_names/dn_legal.def workarea/def_names/dn_flat.v workarea/def_names/dn_rb.def | tee workarea/def_names/check.log | grep -qF "check_def_names: 42 components (42 under an escaped instance), " || { cat workarea/def_names/check.log; echo "nangate_def_names: unexpected result"; exit 1; }
+	@echo "nangate_def_names: escaped path elements written plain in DEF and netlist, read back in place"
+
+# Several pins of one cell on one net, in the DEF.  elaborate keeps one pin
+# per cell per net in %NETS_ALREADY, so write_def wrote A1 of an AND2 whose A1
+# and A2 are tied and left A2 off the net -- a router leaves it unconnected
+# (13 receiving pins on a 2.1M-cell block).  write_def now takes the pins from
+# the cell's own pin map.  check_def_pins.py compares, independently of
+# electron, every pin connection of the flat netlist with the DEF's NETS:
+# four cells here have two or three pins on one net.
+nangate_def_pins:
+	mkdir -p workarea/def_pins && find workarea/def_pins -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	cd workarea/def_pins && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../defpins/def_pins.tcl > run.log 2>&1
+	python3 check_def_pins.py workarea/def_pins/dp_legal.def workarea/def_pins/dp_flat.v | tee workarea/def_pins/check.log | grep -qF "check_def_pins: 22 pin connection(s), 4 cell(s) with several pins on one net, all in the DEF on the same net -- OK" || { cat workarea/def_pins/check.log; echo "nangate_def_pins: unexpected result"; exit 1; }
+	@echo "nangate_def_pins: every pin of a cell on a shared net is in the DEF"
+
+# merge_assign_nets: an assign that only renames a net becomes one net.
+# read_verilog makes every assign a buffer instance, and placement, Photon,
+# repair_drive and write_verilog each treated it differently -- 114,417 of
+# them on a 2.1M-cell block, almost every D1 buffer of its handoff.  One of
+# each kind here (assigns/assigns.v lists them): five merged per copy of the
+# design, three kept because they join ports (a feedthrough, one net to two
+# output ports).  Checked: the command's count; yosys proves the rewritten
+# hierarchical netlist equal to the one read, outputs and register; the placed
+# DEF has 6 assign buffers where the control without the command has 13, and
+# check_def_pins.py finds DEF and flat netlist connected alike in both; the
+# rewritten hierarchy keeps only the three assigns that join ports.
+AS_RUN = cd workarea/assigns && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../assigns/assigns_$(1).tcl > $(1).log 2>&1
+nangate_merge_assigns:
+	mkdir -p workarea/assigns && find workarea/assigns -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	$(call AS_RUN,merge)
+	$(call AS_RUN,plain)
+	grep -qF "INFO-PAR-MG_AS_NT : 005 : merged 5 of 8 assign(s) into their nets, in 2 module definition(s), 7 in the design's instances; 3 kept as buffers (3 joining two or more ports), 6 in the design's instances" workarea/assigns/merge.log || { grep MG_AS_NT workarea/assigns/merge.log; echo "nangate_merge_assigns: unexpected count"; exit 1; }
+	cd workarea/assigns && yosys -q -s ../../assigns/equiv.ys > equiv.log 2>&1 || { echo "nangate_merge_assigns: the rewritten netlist is not equivalent, see workarea/assigns/equiv.log"; exit 1; }
+	[ "$$(grep -c '^ *- [^ ]*bt_assign_buf' workarea/assigns/as_merge.def)" = 6 ] && [ "$$(grep -c '^ *- [^ ]*bt_assign_buf' workarea/assigns/as_plain.def)" = 13 ] || { echo "nangate_merge_assigns: assign buffers in the DEF: $$(grep -c bt_assign_buf workarea/assigns/as_merge.def) merged, $$(grep -c bt_assign_buf workarea/assigns/as_plain.def) control (want 6 and 13)"; exit 1; }
+	for v in merge plain; do python3 check_def_pins.py workarea/assigns/as_$$v.def workarea/assigns/as_$${v}_flat.v | grep -q -- "-- OK$$" || { echo "nangate_merge_assigns: DEF and flat netlist disagree ($$v)"; exit 1; }; done
+	[ "$$(grep -c '^ *assign ' workarea/assigns/as_merge_hier.v)" = 3 ] || { echo "nangate_merge_assigns: want the 3 port-joining assigns in the rewritten hierarchy, got $$(grep -c '^ *assign ' workarea/assigns/as_merge_hier.v)"; exit 1; }
+	@echo "nangate_merge_assigns: 5 assigns merged, 3 port-joining kept, equivalent, DEF and netlist agree"
+
 # The legal notice (UTILS/make_notice), AGPL-3.0 5(d).  Checked: all three
 # tools print it exactly once, just before "MSG : 000", and it is line 1 of a
 # DEF, a netlist and a clones table electron wrote -- files the targets this
@@ -1011,7 +1096,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
