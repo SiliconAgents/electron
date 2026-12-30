@@ -11,6 +11,9 @@
   plan_place try    <plan dir> targets <patch.tsv> <module,module,...>   (a hand-written plan; those placed again)
   plan_place try    <plan dir> replace <module,module,...>   (placed again, plan unchanged; undone from saved state)
   plan_place boost  <plan dir> [--rounds 4] [--paths 3000]   (worst paths' detours -> replace tries, repeated)
+  plan_place audit  <plan dir> [--level 3] [--rounds 3] [--per_round 2] [--frac 0.5]
+                    [--min_coherence 0.5] [--min_pull 10] [--skip <glob>[,<glob>]] [--screen_only]
+                    (Photon's placement audit -> blocks moved by their pull, screened, tried; repeated)
   plan_place suggest --blockpairs <tsv> --blocks <place dir> --top <m> [--module m ...]
   plan_place explore <plan dir> [--modules 2] [--target 0.9] [--no_size]
   plan_place apply  --kb <dir> --netlist <v> --top <m> --out <dir> [--growth <file>]
@@ -65,6 +68,23 @@ each an -only re-place of the module; then, if the module is still over the
 target demand/supply, more area for it through -block_growth (a full
 re-place).  Each try is judged on the module's overflow, the die's demand and
 TNS; it writes plan.ungroup, plan.block_growth and plan.placer.
+
+audit asks the Photon server for its placement audit of the design as it
+stands (repeaters out): each failing path is logic, far, compact or detour,
+and each block, cut at --level, has a pull (where its cells on failing paths
+want it, um) and a coherence (how much they agree, 0..1).  A coherent block
+with a pull of --min_pull um or more is a candidate, ranked by deficit x pull
+x coherence; a block's own-logic row moves its "*" region.  The move is
+--frac of the pull, clamped inside the parent, written as a -block_targets
+patch (<plan dir>/audit/r<k>_c<i>.targets.tsv), screened rigidly on the
+server (moveby, wns, audit, moveby undo -- seconds), and the best screened
+moves are tried with `try targets` (placed again, sized, kept past the
+noise).  Each round's tables stay in <plan dir>/audit/.  Torn blocks (low
+coherence, their own far paths) are listed in status to reshape or split,
+never moved.  --skip passes startpoint globs to the audit for paths out of
+scope; reset is not skipped by default -- time it through a multicycle in the
+SDC, since skipping a startpoint drops its endpoints instead of timing them.
+--screen_only stops after the screen: no session needed, no re-place.
 
 Everything is logged to <plan dir>/plan.log -- `tail -f` it.  status shows
 the table of tries and the plan so far; stop writes the plan
@@ -510,7 +530,7 @@ def spec_drop(spec_file, parent, insts):
     return True
 
 
-def do_try(d, s, action, mods, paths):
+def do_try(d, s, action, mods, paths, meta=None):
     kind = action[0]
     bad = check_session(d, s)
     if bad:
@@ -580,6 +600,8 @@ def do_try(d, s, action, mods, paths):
         lines = [f"hier_place_all {place}" + (f" -replace {repl}" if repl else " -depth 0")]
         s["arrange_redo"] = lines
         desc = f"targets {os.path.basename(patch)}: {len(new)} line(s), placed again: {repl or '(top only)'}"
+        if len(action) > 3:
+            desc += f" ({action[3]})"
         owner_mod = s["top"]
         moved = set(k[1] for k in keys)
         plan = {"links": 0, "pulls": 0, "cost_now": 0.0}
@@ -688,6 +710,13 @@ def do_try(d, s, action, mods, paths):
           if kind in ("arrange", "targets", "replace") else \
           {"type": "flatten", "params": {"child": f.get(action[2], {}).get("fingerprint", ""),
                                          "child_pins_per_cell": f.get(action[2], {}).get("pins_per_cell", 0)}}
+    #<!-- a caller that knows more than the action says (audit: the block it
+    #     moved, its pull and coherence) records that, numbers only -->
+    if meta:
+        om = f.get(meta.get("owner", ""), {})
+        owner = {k: om[k] for k in ("fingerprint", "cells", "own_cells", "children", "copies", "depth", "port_bits",
+                                    "pins_per_cell") if k in om} or owner
+        act = {"type": "arrange", "params": meta.get("params", {})}
     kb_add(s, [{"record": "trial", "session": s["session"], "trial": tag,
                 "owner_kind": "none" if kind == "control" else ("arrangement" if kind in ("arrange", "targets", "replace") else "cells"), "owner": owner, "action": act,
                 "before": before, "after": {k: after[k] for k in ("wns", "tns", "violating", "tns_logic", "tns_placement") if k in after},
@@ -1407,6 +1436,369 @@ def cmd_boost(a):
     cmd_status(a)
 
 
+# ------------------------------------------------------------------ audit --
+#<!-- audit: Photon's placement audit, asked of the live server, turned into
+#     block moves.  The audit times the design as it stands (after every
+#     moveby), takes the repeaters out, and sorts each failing path as logic
+#     (fails with no wire), far (its two ends too far apart), compact (too many
+#     stages for the distance) or detour (the cells between wander).  Per block,
+#     cut at -level, it says where the block's cells on failing paths want the
+#     block to go (pull, um, deficit-weighted) and how much they agree
+#     (coherence, |sum of pulls| / sum of |pulls|).  On a 3M-instance tile's
+#     place_opt graph, reset timed through a multicycle: TNS -77.2k, of it far
+#     -46.1k and detour -10.1k -- wire a block move can reach -- and logic only
+#     -11.3k.  At level 3 several blocks' own logic pulled 60-100 um at
+#     coherence 0.72-0.97, while one pipeline block pulled every way at once
+#     (0.16) and held most of its own far paths.  Per round:
+#
+#       1. audit <dir>/audit/r<k> -level L on the server; both tables read
+#       2. candidates: a block with a frame and a parent in the block layouts,
+#          coherence >= --min_coherence, |pull| >= --min_pull um, ranked by
+#          deficit x |pull| x coherence.  A block's own-logic row (cut above
+#          -level, or a prefix of other rows) is its "*" region, a target of
+#          that block's own module
+#       3. target: the centre now + --frac x pull, clamped inside the parent's
+#          box, as a fraction of it -- a -block_targets patch line (the line it
+#          replaces keeps its shape columns)
+#       4. screen: the move made rigidly on the server (moveby SHIFT for a
+#          block, INST for an own region's cells), wns and audit again, undone.
+#          Only a candidate whose screened TNS improves goes on.  Seconds each.
+#       5. try: the best --per_round screened, one at a time, through the
+#          targets try -- the module placed again, the server moved with it,
+#          sized, kept only past twice the control's noise
+#
+#     until a round keeps nothing.  A torn block -- low coherence, its own far
+#     paths -- is listed in status to reshape or split, never moved.  --skip
+#     goes to the audit for paths the user rules out; reset is NOT skipped by
+#     default: skipping a startpoint drops whole endpoints rather than timing
+#     them again, so reset belongs in the SDC as a multicycle. -->
+def read_tsv(path):
+    """a Photon table, gzipped or not: a list of dicts by its header"""
+    p = path if os.path.isfile(path) or not os.path.isfile(path + ".gz") else path + ".gz"
+    if not os.path.isfile(p):
+        return []
+    with (gzip.open(p, "rt") if p.endswith(".gz") else open(p)) as fh:
+        hdr = fh.readline().rstrip("\n").split("\t")
+        return [dict(zip(hdr, l.rstrip("\n").split("\t"))) for l in fh if l.strip()]
+
+
+def audit_tables(prefix):
+    blocks = []
+    for r in read_tsv(prefix + ".audit_blocks.tsv"):
+        b = {"block": r["block"]}
+        for k in ("cells", "self_far"):
+            b[k] = int(float(r.get(k, 0) or 0))
+        for k in ("cx_um", "cy_um", "deficit_ns", "zigzag_um", "pull_dx_um", "pull_dy_um", "coherence"):
+            b[k] = float(r.get(k, 0) or 0)
+        b["pull_um"] = math.hypot(b["pull_dx_um"], b["pull_dy_um"])
+        blocks.append(b)
+    pairs = []
+    for r in read_tsv(prefix + ".audit_pairs.tsv"):
+        p = {"start": r["start_block"], "end": r["end_block"], "deficit_ns": float(r.get("deficit_ns", 0) or 0)}
+        for k in ("failing", "logic", "far", "compact", "detour"):
+            p[k] = int(float(r.get(k, 0) or 0))
+        pairs.append(p)
+    return blocks, pairs
+
+
+def audit_reply(lines):
+    """the audit reply's totals: failing paths, TNS, and TNS by class"""
+    out = {"classes": {}}
+    for l in lines:
+        m = re.search(r"audit: ([\d,]+) failing path\(s\), TNS (-?[\d.]+) now", l)
+        if m:
+            out["paths"] = int(m.group(1).replace(",", "")); out["tns"] = float(m.group(2))
+        m = re.match(r"\s+(logic|far|compact|detour)\s+(\d+)\s+(-?[\d.]+)\s*$", l)
+        if m:
+            out["classes"][m.group(1)] = {"paths": int(m.group(2)), "tns": float(m.group(3))}
+    return out
+
+
+def audit_dbu(d, s, given):
+    """the design's DBU per micron, for the moves files: given, else the first
+    line of any moves file the session wrote, else a DEF's UNITS line"""
+    if given:
+        return int(given)
+    for sub in (d, os.path.join(d, "levels")):
+        try:
+            names = sorted(os.listdir(sub))
+        except OSError:
+            continue
+        for f in names:
+            if f.endswith(".moves"):
+                try:
+                    m = re.match(r"DBU\s+(\d+)", open(os.path.join(sub, f)).readline())
+                except OSError:
+                    m = None
+                if m:
+                    return int(m.group(1))
+    for dd in s.get("blocks_dirs", [d]):
+        try:
+            names = sorted(os.listdir(dd))
+        except OSError:
+            continue
+        for f in names:
+            if f.endswith((".def", ".def.gz")):
+                op = gzip.open if f.endswith(".gz") else open
+                with op(os.path.join(dd, f), "rt") as fh:
+                    for i, l in enumerate(fh):
+                        m = re.search(r"UNITS\s+DISTANCE\s+MICRONS\s+(\d+)", l)
+                        if m:
+                            return int(m.group(1))
+                        if i > 200:
+                            break
+    return None
+
+
+def audit_parent(p, frames):
+    """the placed block a block path sits in: the longest frame path above it"""
+    best = ""
+    for q in frames:
+        if q and p.startswith(q + "/") and len(q) > len(best):
+            best = q
+    return best
+
+
+def targets_line(targets_file, module, child, raw, fx, fy):
+    """the patch line for (module, child): the session's own line with its
+    centre replaced -- its shape columns kept, its spelling kept, so the try's
+    key matches it -- else a new line"""
+    if targets_file and os.path.isfile(targets_file):
+        for l in open(targets_file):
+            f = l.rstrip("\n").split("\t")
+            if l.startswith("#") or len(f) < 4 or f[0].strip() != module:
+                continue
+            n = f[1].strip()
+            if (n == "*" and child == "*") or n.replace("\\", "") == child:
+                f[2], f[3] = f"{fx:.4f}", f"{fy:.4f}"
+                if len(f) > 4 and f[-1].lstrip().startswith("#"):
+                    f[-1] = "# audit"
+                return "\t".join(f)
+    return f"{module}\t{raw}\t{fx:.4f}\t{fy:.4f}"
+
+
+def audit_candidates(blocks, frames, dirs, top, level, targets_file, frac, min_coh, min_pull):
+    """block moves from the audit's blocks table: (candidates ranked best
+    first, torn blocks, skipped blocks with the reason)"""
+    names = {b["block"] for b in blocks}
+    cands, torn, skipped = [], [], []
+    for b in blocks:
+        p = b["block"]
+        if p in ("(port)", "(top)"):
+            #<!-- the top's own cells: no instance prefix holds them alone, so
+            #     no rigid screen can move them -->
+            if p == "(top)" and b["pull_um"] >= min_pull and b["coherence"] >= min_coh:
+                skipped.append((p, "the top's own logic: nothing to screen it with"))
+            continue
+        if b["coherence"] < min_coh:
+            if b["deficit_ns"] > 0:
+                torn.append(b)
+            continue
+        if b["pull_um"] < min_pull:
+            continue
+        if p not in frames or frames[p][3] is None:
+            skipped.append((p, "no frame in the block layouts")); continue
+        #<!-- a row cut above -level holds only the block's own cells when the
+        #     block has child blocks; a leaf block's row is the whole block -->
+        mine, _ = read_blocks(dirs, frames[p][0])
+        own = any(n.startswith(p + "/") for n in names) or \
+            (p.count("/") + 1 < level and bool(mine) and any(n != "*" for n in mine))
+        dx, dy = frac * b["pull_dx_um"], frac * b["pull_dy_um"]
+        if own:
+            mod = frames[p][0]
+            kids, box = read_blocks(dirs, mod)
+            if not kids or "*" not in kids:
+                skipped.append((p, f"own logic, but {mod}'s layout has no region for it")); continue
+            ox, oy = frames[p][1], frames[p][2]
+            W, H = box
+            _, _, x, y, w, h = kids["*"]
+            pmod, child, raw, holder = mod, "*", "*", p
+            repl = "" if mod == top else mod
+        else:
+            q = audit_parent(p, frames)
+            pmod = frames[q][0]
+            kids, box = read_blocks(dirs, pmod)
+            child = p[len(q) + 1:] if q else p
+            if not kids or child not in kids:
+                skipped.append((p, f"not a block of {pmod}'s layout")); continue
+            ox, oy = frames[q][1], frames[q][2]
+            W, H = box
+            raw, _, x, y, w, h = kids[child]
+            holder = q
+            #<!-- the parent's layout changes, so the parent is placed again;
+            #     under the top, the moved block's insides instead (its pins face
+            #     new partners), as arrange does -->
+            repl = (kids[child][1] or "") if pmod == top else pmod
+        cx, cy = ox + x + w / 2, oy + y + h / 2
+        nx = min(max(cx + dx, ox + min(w, W) / 2), ox + W - min(w, W) / 2)
+        ny = min(max(cy + dy, oy + min(h, H) / 2), oy + H - min(h, H) / 2)
+        if math.hypot(nx - cx, ny - cy) < 1e-3:
+            skipped.append((p, "already against its parent's edge in the pull's direction")); continue
+        fx, fy = (nx - ox) / W, (ny - oy) / H
+        cands.append({"block": p, "own": own, "module": pmod, "child": child, "raw": raw, "holder": holder,
+                      "repl": repl, "cx": cx, "cy": cy, "nx": nx, "ny": ny, "shift": (nx - cx, ny - cy),
+                      "fx": fx, "fy": fy, "line": targets_line(targets_file, pmod, child, raw, fx, fy),
+                      "deficit_ns": b["deficit_ns"], "pull_um": b["pull_um"], "coherence": b["coherence"],
+                      "self_far": b["self_far"], "score": b["deficit_ns"] * b["pull_um"] * b["coherence"]})
+    cands.sort(key=lambda c: -c["score"])
+    torn.sort(key=lambda b: -b["deficit_ns"])
+    return cands, torn, skipped
+
+
+def audit_moves(c, frames, dbu, cells_of):
+    """the candidate made rigidly, as moveby lines: a block's SHIFT in every
+    instance of its parent module, or an own region's cells as INST lines
+    (cells_of(prefix) -> [(clean name, x um, y um)])"""
+    dx, dy = c["shift"]
+    holders = sorted(q for q, f in frames.items() if f[0] == frames[c["holder"]][0]) or [c["holder"]]
+    lines, want = [], 0
+    for q in holders:
+        if c["child"] == "*":
+            for n, x, y in cells_of(q):
+                if "/" in n[len(q) + 1:]:
+                    continue                     # a child block's cell: not the own region's
+                lines.append(f"INST {n} {int(round((x + dx) * dbu))} {int(round((y + dy) * dbu))}")
+                want += 1
+        else:
+            rq = frames[q][5] if q else ""
+            lines.append(f"SHIFT {(rq + '/') if rq else ''}{c['raw']} {int(round(dx * dbu))} {int(round(dy * dbu))}")
+    return lines, want, len(holders)
+
+
+def server_cells(s):
+    """cells_of for audit_moves: every cell under a prefix from the server's
+    where, clean names and um, as moveby places them"""
+    def run(prefix):
+        cells = []
+        for l in pq(s, f"where {prefix}/* -n 100000000"):
+            m = re.match(r"\s+(-?[\d.]+)\s+(-?[\d.]+)\s+\S+\s+\S+\s+(\S+)", l)
+            if m:
+                cells.append((m.group(3), float(m.group(1)), float(m.group(2))))
+        return cells
+    return run
+
+
+def cmd_audit(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    if not os.path.exists(s.get("ep", "")):
+        log(d, f"refused: no Photon server ({s.get('ep')} is gone)"); return 1
+    if not a.screen_only:
+        bad = check_session(d, s)
+        if bad:
+            log(d, "refused: " + bad); return 1
+        if not s.get("targets"):
+            log(d, "refused: the audit's moves are -block_targets lines, and this session was started without one "
+                   "(--screen_only screens them without a session)"); return 1
+    dbu = audit_dbu(d, s, a.dbu)
+    if not dbu:
+        log(d, "refused: no DBU -- no moves file in the plan and no DEF beside the placement; give --dbu"); return 1
+    dirs = s.get("blocks_dirs", [d])
+    os.makedirs(os.path.join(d, "audit"), exist_ok=True)
+    mods, paths = structure(s["netlist"], s["top"]) if not a.screen_only else (None, None)
+    opts = f" -level {a.level}" + (f" -skip {a.skip}" if a.skip else "")
+    log(d, f"audit: level {a.level}, up to {a.rounds} round(s), {a.per_round} tried a round; frac {a.frac}, "
+           f"coherence >= {a.min_coherence}, pull >= {a.min_pull} um" + (f"; skip {a.skip}" if a.skip else "") +
+           ("; screen only" if a.screen_only else ""))
+    for r in range(1 if a.screen_only else a.rounds):
+        s = load(d)
+        k = len(s.get("audit", []))
+        prefix = f"{d}/audit/r{k}"
+        t0 = time.time()
+        rep = audit_reply(pq(s, f"audit {prefix}{opts}"))
+        blocks, pairs = audit_tables(prefix)
+        if not any(os.path.isfile(prefix + ".audit_blocks.tsv" + z) for z in ("", ".gz")):
+            log(d, f"audit r{k}: no blocks table at {prefix}.audit_blocks.tsv -- is the server's Photon new enough?"); return 1
+        if not blocks:
+            log(d, f"audit r{k}: nothing fails -- no block to move"); break
+        cl = rep.get("classes", {})
+        log(d, f"audit r{k}: {rep.get('paths', 0):,} failing path(s), TNS {rep.get('tns', 0):.1f}; " +
+               ", ".join(f"{c} {cl[c]['tns']:.1f}" for c in ("logic", "far", "compact", "detour") if c in cl) +
+               f" [{time.time() - t0:.0f} s]")
+        for p in sorted(pairs, key=lambda p: -p["deficit_ns"])[:3]:
+            log(d, f"   pair {p['start']} -> {p['end']}: {p['failing']:,} failing, {p['far']:,} far, {p['deficit_ns']:.1f} ns")
+        frames = block_frames(dirs, s["top"])
+        if len(frames) <= 1:
+            log(d, "audit: no block layouts (<module>.blocks.placed.tsv) to move blocks in -- "
+                   "a placement with --legalize_blocks and -block_targets writes them"); return 1
+        cands, torn, skipped = audit_candidates(blocks, frames, dirs, s["top"], a.level, s.get("targets", ""),
+                                                a.frac, a.min_coherence, a.min_pull)
+        for b in torn[:a.torn]:
+            log(d, f"   torn: {b['block']} coherence {b['coherence']:.2f}, {b['deficit_ns']:.1f} ns, "
+                   f"self_far {b['self_far']:,} -- {'reshape' if b['self_far'] else 'split'} it, do not move it")
+        for p, why in skipped[:10]:
+            log(d, f"   skipped: {p}: {why}")
+        rnd = {"round": k, "prefix": prefix, "level": a.level, "skip": a.skip, "audit": rep, "candidates": [],
+               "torn": [{x: b[x] for x in ("block", "coherence", "deficit_ns", "self_far", "zigzag_um")} for b in torn[:a.torn]],
+               "skipped": [list(x) for x in skipped]}
+        if not cands:
+            s.setdefault("audit", []).append(rnd); save(d, s)
+            log(d, "audit: no coherent block with a pull to follow -- stopping"); break
+        # screen: each move made rigidly on the server, timed, undone
+        base = now(s)
+        log(d, f"audit r{k}: {len(cands)} candidate(s); screening the best {min(len(cands), a.screen)} from TNS {base['tns']:.1f}")
+        cells_of = server_cells(s)
+        screened = []
+        for i, c in enumerate(cands[:a.screen]):
+            lines, want, copies = audit_moves(c, frames, dbu, cells_of)
+            mf = f"{prefix}_c{i}.moves"
+            with open(mf, "w") as fh:
+                fh.write(f"DBU {dbu}\n" + "".join(l + "\n" for l in lines))
+            pf = f"{prefix}_c{i}.targets.tsv"
+            open(pf, "w").write(c["line"] + "\n")
+            mv = pq(s, f"moveby {mf}")
+            m = now(s)
+            au = audit_reply(pq(s, f"audit {prefix}_c{i}{opts}"))
+            pq(s, "moveby undo")
+            placed = next((int(x.group(1).replace(",", "")) for x in (re.search(r"([\d,]+) cell\(s\) placed", l) for l in mv) if x), 0)
+            c.update({"tag": f"c{i}", "patch": pf, "moves": mf, "copies": copies,
+                      "screened": m, "screened_audit": au, "gain": (m["tns"] - base["tns"]) / abs(base["tns"]) if base["tns"] else 0.0})
+            short = f"; only {placed:,} of {want:,} cells found by name" if c["child"] == "*" and placed < want else ""
+            what = f"{c['block']}{' (own logic)' if c['own'] else ''}"
+            log(d, f"   screen c{i} {what}: pull {c['pull_um']:.0f} um at coherence {c['coherence']:.2f}, "
+                   f"moved {c['shift'][0]:+.1f},{c['shift'][1]:+.1f} um -> {c['module']} {c['child']} "
+                   f"{c['fx']:.4f} {c['fy']:.4f}{f' (x{copies} copies)' if copies > 1 else ''}: "
+                   f"TNS {base['tns']:.1f} -> {m['tns']:.1f} ({c['gain'] * 100:+.2f}%)" +
+                   (f", far {au['classes']['far']['tns']:.1f}" if "far" in au.get("classes", {}) else "") + short)
+            rec = {x: c[x] for x in ("block", "own", "module", "child", "line", "repl", "patch", "fx", "fy",
+                                     "pull_um", "coherence", "deficit_ns", "score", "gain", "tag")}
+            rec.update({"screened_tns": m["tns"], "shift_um": [round(c["shift"][0], 2), round(c["shift"][1], 2)]})
+            rnd["candidates"].append(rec)
+            if m["tns"] > base["tns"]:
+                screened.append(c)
+        back = now(s)
+        if abs(back["tns"] - base["tns"]) > max(1e-6, abs(base["tns"]) * 1e-6):
+            log(d, f"   warning: the server did not come back to where the screens started (TNS {back['tns']:.1f}, was {base['tns']:.1f})")
+        screened.sort(key=lambda c: -c["gain"])
+        s = load(d)
+        s.setdefault("audit", []).append(rnd); save(d, s)
+        if not screened:
+            log(d, "audit: no screened move improves TNS -- stopping"); break
+        log(d, f"audit r{k}: {len(screened)} screened move(s) improve TNS; best {screened[0]['block']} {screened[0]['gain'] * 100:+.2f}%")
+        if a.screen_only:
+            break
+        kept = False
+        for c in screened[:a.per_round]:
+            note = (f"audit r{k} {c['tag']}: {c['block']}{' own logic' if c['own'] else ''}, pull {c['pull_um']:.0f} um, "
+                    f"coherence {c['coherence']:.2f}, screened {c['gain'] * 100:+.2f}%")
+            meta = {"owner": c["module"] if c["own"] else (c["repl"] if c["module"] == s["top"] else
+                                                           kids_module(dirs, c["module"], c["child"])),
+                    "params": {"source": "audit", "level": a.level, "own_logic": c["own"], "pull_um": round(c["pull_um"], 1),
+                               "coherence": round(c["coherence"], 3), "deficit_ns": round(c["deficit_ns"], 1),
+                               "frac": a.frac, "screened_gain": round(c["gain"], 4)}}
+            do_try(d, s, ("targets", c["patch"], c["repl"], note), mods, paths, meta=meta)
+            s = load(d)
+            rec = s["tries"][-1]
+            for x in s["audit"][-1]["candidates"]:
+                if x["tag"] == c["tag"]:
+                    x["try"] = rec["tag"]; x["verdict"] = rec.get("verdict")
+            save(d, s)
+            if rec.get("verdict") == "accepted":
+                kept = True; break
+        if not kept:
+            log(d, "audit: nothing kept this round -- stopping"); break
+    cmd_status(a)
+
+
 # ------------------------------------------------------------ the levels --
 def spec_set(spec_file, module, tree):
     """the module's line in the floorplan spec: `<module> : <cut tree>`"""
@@ -2077,6 +2469,20 @@ def cmd_status(a):
             print(f"{r['seq']:<4} {r['before']['tns']:11.1f} {r['after']['tns']:11.1f} {r['after']['wns']:9.4f}  {m}  {r['spec_line']}")
         if s.get("stale"):
             print("stale (a parent was redone): " + ", ".join(sorted(s["stale"])))
+    for r in s.get("audit", []):
+        cl = r["audit"].get("classes", {})
+        print(f"audit r{r['round']} level {r['level']}: TNS {r['audit'].get('tns', 0):.1f} (" +
+              ", ".join(f"{c} {cl[c]['tns']:.1f}" for c in ("logic", "far", "compact", "detour") if c in cl) +
+              f"); tables {r['prefix']}.audit_*.tsv")
+        for c in r["candidates"]:
+            print(f"   {c['tag']:<4} {c['block']}{' (own logic)' if c['own'] else ''}: pull {c['pull_um']:.0f} um, "
+                  f"coherence {c['coherence']:.2f} -> {c['module']} {c['child']} {c['fx']:.4f} {c['fy']:.4f}; "
+                  f"screened {c['gain'] * 100:+.2f}%" + (f"; try {c['try']} {c.get('verdict')}" if c.get("try") else ""))
+    if s.get("audit"):
+        torn = s["audit"][-1]["torn"]
+        print("torn (reshape or split, not moved): " + ("; ".join(
+            f"{b['block']} coherence {b['coherence']:.2f}, {b['deficit_ns']:.0f} ns, self_far {b['self_far']:,} -> "
+            f"{'reshape' if b['self_far'] else 'split'}" for b in torn) or "none"))
     print("plan: ungroup " + (", ".join(f"{c} in {p}" for p, c in s["ungrouped"]) or "nothing yet"))
 
 
@@ -2163,6 +2569,23 @@ def main():
     x.add_argument("--paths", type=int, default=3000, help="worst endpoints traced per round (default 3000)")
     x.add_argument("--per_round", type=int, default=2, help="units tried in a round before giving up on it (default 2)")
     x.set_defaults(f=cmd_boost)
+    x = sp.add_parser("audit", help="Photon's placement audit -> coherent blocks moved by their pull, screened on the "
+                                    "server, tried as -block_targets patches; repeated")
+    x.add_argument("dir")
+    x.add_argument("--level", type=int, default=3, help="hierarchy depth the audit cuts blocks at (default 3)")
+    x.add_argument("--rounds", type=int, default=3, help="rounds of audit, screen and try (default 3)")
+    x.add_argument("--per_round", type=int, default=2, help="screened moves tried in a round before giving up on it (default 2)")
+    x.add_argument("--frac", type=float, default=0.5, help="the part of the pull a move follows (default 0.5)")
+    x.add_argument("--min_coherence", type=float, default=0.5, help="below it a block is torn: listed, not moved (default 0.5)")
+    x.add_argument("--min_pull", type=float, default=10.0, help="the smallest pull worth a move, um (default 10)")
+    x.add_argument("--screen", type=int, default=6, help="the best N candidates screened on the server a round (default 6)")
+    x.add_argument("--skip", default="", help="startpoint globs the audit leaves out, comma separated (out-of-scope "
+                   "paths; time reset through a multicycle in the SDC rather than skipping it)")
+    x.add_argument("--torn", type=int, default=8, help="torn blocks listed a round (default 8)")
+    x.add_argument("--dbu", default="", help="DBU per micron, when the plan has no moves file or DEF to read it from")
+    x.add_argument("--screen_only", action="store_true",
+                   help="one round: audit, pick and screen on the server, write the patches; no re-place, no session")
+    x.set_defaults(f=cmd_audit)
     x = sp.add_parser("level"); x.add_argument("dir"); x.add_argument("module")
     x.add_argument("--tree", default="", help="the module's cut tree, written to plan.spec before placing")
     x.add_argument("--note", default=""); x.set_defaults(f=cmd_level)

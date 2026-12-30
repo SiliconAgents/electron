@@ -714,6 +714,29 @@ Each `level` call records the timing impact of placing that module, with the
 Photon server moved alongside it (`moveby`). Re-doing a level marks all levels
 below it stale.
 
+**`plan_place audit`** — blocks moved where the failing paths pull them:
+
+```bash
+plan_place audit <plan_dir> --level 3 --rounds 3 --per_round 2 --frac 0.5 \
+    --min_coherence 0.5 --min_pull 10 [--skip '<glob>,<glob>'] [--screen_only]
+```
+
+Each round asks the Photon server for its placement audit of the design as it
+stands, repeaters out: every failing path is *logic* (fails with no wire),
+*far* (its ends too far apart), *compact* or *detour*, and every block cut at
+`--level` has a **pull** (where its cells on failing paths want it, um) and a
+**coherence** (0..1, how much those cells agree). A coherent block with a pull
+of at least `--min_pull` um is moved `--frac` of the way, clamped inside its
+parent, as a `-block_targets` patch line; a block's own-logic row moves its
+`*` region. Each move is screened rigidly on the server (seconds), and the
+best screened ones are tried with `try targets`: placed again, sized, kept only
+past the control's noise. Torn blocks (low coherence) are listed in `status`
+to reshape or split, never moved. The tables of every round stay in
+`<plan_dir>/audit/`. Needs a session started with `-block_targets` (block
+layouts); `--screen_only` audits, picks and screens without re-placing.
+`--skip` leaves out startpoints the user rules out of scope; reset is not
+skipped by default — time it through a multicycle in the SDC instead.
+
 ### `synth_trials` — learning synthesis methods
 
 ```bash

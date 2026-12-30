@@ -1,0 +1,5 @@
+BOX	100	100	0.2	2.8
+BLOCK	A	20	20	20	50	1	0	ma
+BLOCK	B	40	80	70	50	1	0	mb
+BLOCK	C	20	20	20	80	1	0	mc
+BLOCK	__own__	10	10	5	5	1	0	top_m
