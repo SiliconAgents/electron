@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""A stand-in for plan_place's electron session, for nangate_plan_walk.
+
+  fake_session.py <plan dir> <fixture dir>
+
+Follows <plan dir>/cmd as the real session does (one `source <tcl>` a line)
+and answers the three things a level asks of it:
+  hier_place_all -only M | -depth 0 (M = the top) ... -block_targets <f>
+      compares M's lines in <f> (a block with no line: where it started)
+      with what it last placed and moves the difference: a child block by a SHIFT of each of its instances, M's own
+      region ("*") by INST lines for the cells directly under each instance
+      of M (positions from cells.tsv), fraction x M's box from M.blocks.tsv
+  write_moves [-all] -output <f>      the moves since the last write_moves
+  shell echo DONE_<tag>               the line, into <plan dir>/session.log
+`exit`, or a minute with nothing to do, ends it.
+
+Two files in <plan dir> make it misbehave, for the walk's checks:
+  session_skew.tsv   <module> <child> <dfx> <dfy>: a block placed somewhere
+                     other than its line asks for (a line that is not where
+                     the block started), so a move the screen liked is placed
+                     wrong and makes its paths worse
+  session_drift      every placement of the top moves block C 1 um more: a
+                     re-place that is not deterministic
+"""
+import os
+import re
+import sys
+import time
+
+d, fix = sys.argv[1], sys.argv[2]
+DBU = 1000
+
+
+def read_blocks(m):
+    box, kids = None, {}
+    p = os.path.join(fix, f"{m}.blocks.tsv")
+    if not os.path.isfile(p):
+        return None, {}
+    for l in open(p):
+        f = l.rstrip("\n").split("\t")
+        if f[0] == "BOX":
+            box = (float(f[1]), float(f[2]))
+        elif f[0] == "BLOCK" and f[1] != "__own__":
+            kids[f[1]] = f[8]
+    return box, kids
+
+
+# instance paths of every module, from the top's block files
+paths, todo = {"top_m": [""]}, ["top_m"]
+while todo:
+    m = todo.pop()
+    for q in paths[m]:
+        for inst, cm in read_blocks(m)[1].items():
+            paths.setdefault(cm, []).append((q + "/" if q else "") + inst)
+            if cm not in todo:
+                todo.append(cm)
+# what was last placed: the fixture's targets, an own region at its placed centre
+last = {}
+for l in open(os.path.join(fix, "block_targets.tsv")):
+    f = l.rstrip("\n").split("\t")
+    last[(f[0], f[1])] = (float(f[2]), float(f[3]))
+for m in paths:
+    box, _ = read_blocks(m)
+    pl = os.path.join(fix, f"{m}.blocks.placed.tsv")
+    if box and os.path.isfile(pl):
+        for l in open(pl):
+            f = l.split()
+            if f[1] == "__own__":
+                last.setdefault((m, "*"), ((float(f[2]) + float(f[4]) / 2) / box[0], (float(f[3]) + float(f[5]) / 2) / box[1]))
+first = dict(last)          # where a block goes when its line is taken out again
+pos = {}
+for l in open(os.path.join(fix, "cells.tsv")):
+    n, x, y = l.split()
+    pos[n] = [float(x), float(y)]
+pending = []
+skew = {}
+if os.path.isfile(os.path.join(d, "session_skew.tsv")):
+    for l in open(os.path.join(d, "session_skew.tsv")):
+        f = l.split()
+        skew[(f[0], f[1])] = (float(f[2]), float(f[3]))
+
+
+def place(m, targets):
+    box, _ = read_blocks(m)
+    want = {}
+    for l in open(targets):
+        f = l.rstrip("\n").split("\t")
+        if not l.startswith("#") and len(f) >= 4 and f[0] == m:
+            want[f[1]] = (float(f[2]), float(f[3]))
+    for (mm, c), xy in first.items():
+        if mm == m and c not in want:
+            want[c] = xy                  # no line: the placer's own place, as at the start
+    for c, xy in list(want.items()):
+        k = skew.get((m, c))
+        if k and xy != first.get((m, c)):
+            want[c] = (xy[0] + k[0], xy[1] + k[1])
+    if m == "top_m" and os.path.isfile(os.path.join(d, "session_drift")):
+        pending.append(f"SHIFT C {DBU} 0")
+    for child, new in sorted(want.items()):
+        f = [m, child]
+        old = last.get((m, f[1]), new)
+        dx, dy = (new[0] - old[0]) * box[0], (new[1] - old[1]) * box[1]
+        last[(m, f[1])] = new
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            continue
+        for q in paths[m]:
+            if f[1] == "*":
+                for n in sorted(pos):
+                    if n.startswith(q + "/") and "/" not in n[len(q) + 1:]:
+                        pos[n] = [pos[n][0] + dx, pos[n][1] + dy]
+                        pending.append(f"INST {n} {int(round(pos[n][0] * DBU))} {int(round(pos[n][1] * DBU))}")
+            else:
+                pending.append(f"SHIFT {(q + '/') if q else ''}{f[1]} {int(round(dx * DBU))} {int(round(dy * DBU))}")
+
+
+def run(tcl):
+    global pending
+    for l in open(tcl):
+        f = l.split()
+        if not f:
+            continue
+        if f[0] == "hier_place_all":
+            m = f[f.index("-only") + 1] if "-only" in f else "top_m"
+            place(m, f[f.index("-block_targets") + 1])
+        elif f[0] == "write_moves":
+            open(f[f.index("-output") + 1], "w").write(f"DBU {DBU}\n" + "".join(x + "\n" for x in pending))
+            pending = []
+        elif f[:2] == ["shell", "echo"]:
+            with open(os.path.join(d, "session.log"), "a") as fh:
+                fh.write(" ".join(f[2:]) + "\n")
+
+
+seen, idle = 0, time.time()
+while time.time() - idle < 60:
+    lines = open(os.path.join(d, "cmd")).read().splitlines()
+    for l in lines[seen:]:
+        if l.strip() == "exit":
+            sys.exit(0)
+        m = re.match(r"source (\S+)", l)
+        if m:
+            run(m.group(1))
+        idle = time.time()
+    seen = len(lines)
+    time.sleep(0.2)
