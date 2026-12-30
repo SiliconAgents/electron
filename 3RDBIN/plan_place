@@ -460,8 +460,14 @@ cd {d} && apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /pro
         for f in ("photon.sca", "wireplan.sca", "size.sca", "repeat.sca", "photon_server.sca"):
             fh.write(open(os.path.join(a.pyspark, "scala", f)).read())
     # bsub hands the job its environment, and apptainer the container's
+    #<!-- the JVM held to the job's 16 slots: its common pool and GC otherwise
+    #     size to the whole machine (45-49 threads on 8 slots in the tile
+    #     flow), and a node whose other slots are busy then takes minutes
+    #     instead of seconds -- the kit caps its Photon the same way -->
+    jvm = "-XX:ActiveProcessorCount=16 -Djava.util.concurrent.ForkJoinPool.common.parallelism=15"
     env = "".join(f"{k}={shlex.quote(v)} " for k, v in (("PHOTON_CASE", s["case"]), ("PHOTON_CLOCK_SLEW", s["clock_slew"]),
-                                                          ("PHOTON_CELL_FUNCS", s.get("cell_funcs", ""))) if v)
+                                                          ("PHOTON_CELL_FUNCS", s.get("cell_funcs", "")),
+                                                          ("SPARK_SUBMIT_OPTS", jvm)) if v)
     r = sh(f"source /etc/profile.d/modules.sh; module load flow >/dev/null 2>&1; {env}bsub -q {a.queue} -n 16 "
            f"-R 'select[mem>={a.server_mem}] rusage[mem={a.server_mem}] span[hosts=1]' -J plan_photon "
            f"-o {d}/server.%J.out apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /proj:/proj --bind /tmp:/tmp {a.sif} "
