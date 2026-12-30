@@ -96,6 +96,13 @@ my $config = parse_config($config_file);
     &dbfMacroRulesLoad(&dbfConfigMacroRulesFile($config, $foundry, $tech_node),
                        @$families ? $families->[0]{name} : "");
     my $lefs_skipped = 0;
+    #<!-- a LEF listed twice (one file under two VT keys) is read once: the
+    #     second read rewrote the same cells and cost a fifth of the LEF time
+    #     on one tile's config (46 of 215 reads).  Once per MODE: one LEF
+    #     may be both the technology LEF and the cell LEF (Nangate's is), read
+    #     once -tech only and once -tech dont -->
+    my %lefRead = ();
+    my $lefRepeat = 0;
 
     my $output_file = "load_lefs.tcl";
 
@@ -136,6 +143,7 @@ my $config = parse_config($config_file);
                                    $file_group->{tech} : [$file_group->{tech}];
 
                     foreach my $lef_file (@$tech_files) {
+                        if ( $lefRead{"only\0$lef_file"}++ ) { $lefRepeat++; next; }
                         print $fh "read_lef -lef $lef_file -tech only\n";
                         &read_lef(-lef,$lef_file,-tech,only);
                         $found_lefs++;
@@ -154,6 +162,7 @@ my $config = parse_config($config_file);
 
                             foreach my $lef_file (@$stdcell_lef_files) {
                                 if ( ! &dbfConfigInCellFamily($lef_file) ) { $lefs_skipped++; next; }
+                                if ( $lefRead{"dont\0$lef_file"}++ ) { $lefRepeat++; next; }
                                 print $fh "read_lef -lef $lef_file -tech dont\n";
                                 &read_lef(-lef,$lef_file,-tech,dont);
                                 $found_lefs++;
@@ -166,6 +175,7 @@ my $config = parse_config($config_file);
 
                         foreach my $lef_file (@$stdcell_lef_files) {
                             if ( ! &dbfConfigInCellFamily($lef_file) ) { $lefs_skipped++; next; }
+                            if ( $lefRead{"dont\0$lef_file"}++ ) { $lefRepeat++; next; }
                             print $fh "read_lef -lef $lef_file -tech dont\n";
                             &read_lef(-lef,$lef_file,-tech,dont);
                             $found_lefs++;
@@ -179,6 +189,7 @@ my $config = parse_config($config_file);
                                          $file_group->{'macro-lefs'} : [$file_group->{'macro-lefs'}];
 
                     foreach my $lef_file (@$macro_lef_files) {
+                        if ( $lefRead{"dont\0$lef_file"}++ ) { $lefRepeat++; next; }
                         print $fh "read_lef -lef $lef_file -tech dont\n";
                         &read_lef(-lef,$lef_file,-tech,dont);
                         $found_lefs++;
@@ -227,6 +238,7 @@ my $config = parse_config($config_file);
                                           $io_lef_group->{$vt_type} : [$io_lef_group->{$vt_type}];
 
                         foreach my $lef_file (@$io_lef_files) {
+                            if ( $lefRead{"dont\0$lef_file"}++ ) { $lefRepeat++; next; }
                             print $fh "read_lef -lef $lef_file -tech dont\n";
                             &read_lef(-lef,$lef_file,-tech,dont);
                             $found_lefs++;
@@ -266,6 +278,7 @@ my $config = parse_config($config_file);
         $lef_types .= " and " . join(" and ", @extra_types);
     }
     print "Generated $output_file with $found_lefs read_lef commands ($lef_types)\n";
+    print "INFO-PAR-CONFIG : 021 : $lefRepeat LEF(s) listed more than once in the config, read once\n" if ( $lefRepeat );
     if ( @$families ) {
         print "INFO-PAR-CONFIG : 007 : cell famil" . ( @$families > 1 ? "ies " : "y " ) .
               join(", ", map { $_->{name} } @$families) .

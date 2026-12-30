@@ -1414,7 +1414,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1810,6 +1810,22 @@ nangate_multirow_rows:
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../rowstart/multirow_fpdef.tcl > multirow_fpdef.log 2>&1
 	python3 rowstart/check_multirow.py workarea/multirow.legal.def workarea/multirow.reread.def workarea/multirow.fpdef.def workarea/multirow.fpmade.def
 	@echo "nangate_multirow_rows: site rows made, kept and written once; placement sees the base rows only"
+
+# nangate_lef_once: read_config_file reads a LEF listed twice only once
+# (lefonce/lefonce.config lists Nangate's LEF and rowstart/tall.lef under two
+# VT keys).  Once per mode, though: Nangate's one LEF is the tech LEF and the
+# cell LEF both, and must still be read as each.  Checks: three read_lef
+# commands, not five; two repeats reported; write_lef byte-identical to three
+# plain read_lefs (lefonce/plain.tcl), both with the hash seed pinned:
+# write_lef walks a hash.  A few seconds.
+nangate_lef_once:
+	mkdir -p workarea/lefonce
+	cd workarea && PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../lefonce/once.tcl > lefonce/once.log 2>&1
+	cd workarea && PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../lefonce/plain.tcl > lefonce/plain.log 2>&1
+	grep -q "Generated load_lefs.tcl with 3 read_lef commands" workarea/lefonce/once.log || { echo "nangate_lef_once: not three read_lef commands"; grep "Generated load_lefs" workarea/lefonce/once.log; exit 1; }
+	grep -q "INFO-PAR-CONFIG : 021 : 2 LEF(s) listed more than once in the config, read once" workarea/lefonce/once.log || { echo "nangate_lef_once: the repeats were not reported"; exit 1; }
+	test -s workarea/lefonce/once.lef && cmp -s workarea/lefonce/once.lef workarea/lefonce/plain.lef || { echo "nangate_lef_once: write_lef differs from three plain read_lefs"; exit 1; }
+	@echo "nangate_lef_once: all expected results"
 
 # Boundary cells and well taps from the cell family's physical-cells recipe
 # (physcells/physcells.config, physcells/phys.lef's stand-ins for a library's
