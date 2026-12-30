@@ -288,11 +288,14 @@ nangate_plan_audit:
 # (plan_audit/netlist.v) puts mb (B1, B2) under the top with leaves ma, mc, me
 # and md (D1).  With --min_cells 2 --min_share 0.03:
 #   same   the top placed twice with nothing changed: the same; walk goes on
+#   diag   each wave is diagnosed first: blame (plan_audit/blame.owners.tsv:
+#          A-C 60 ns at the top, B's own logic 20 ns) and the worst paths
+#          (plan_audit/worst.tsv: through A and C)
 #   wave 0 top_m: of the audit's moves only A is the top's (B's own region and
 #          B/B1 are mb's); A's paths 100 -> 90 ns, kept.  mb queued (16% of
 #          the deficit: B, B/B1, B/B2); md (2.5%) not; ma, mc, me leaves
-#   wave 1 mb: B/B1 screened -0.51%, not placed; B's own region 30 -> 24 ns,
-#          kept; mb1, mb2 leaves
+#   wave 1 mb: B/B1 is charged nothing and on no worst path: not screened;
+#          B's own region 30 -> 24 ns, kept; mb1, mb2 leaves
 #   torn   E at the top, B/B2 at mb: listed, never moved
 # No control re-place anywhere.  The same walk again finds nothing to do.
 # Then three more plans:
@@ -302,6 +305,9 @@ nangate_plan_audit:
 #   _back  the session places A 20% of the top's width off its line: A's
 #          paths 100 -> 110 ns, rejected, its line put back and the top placed
 #          again (TNS -1000); mb's move still kept (-994)
+#   _wns   a worst path through B/B1, whose move leaves TNS as it is and
+#          takes WNS -0.5 -> -0.45: screened, placed with B's own region,
+#          kept on WNS with its paths no worse
 #   _drift every placement of the top moves C: the walk stops before wave 0
 # A plan not started with --no_place is refused.  About 90 s, no LSF.
 # PLAN_PLACE=<an older plan_place> runs the same checks on it (the control).
@@ -325,6 +331,9 @@ nangate_plan_walk:
 	$(call PW_RUN,$(PW),,walk)
 	$(call PW_EXPECT,$(PW),the top placed twice with nothing changed: the same layout and the same timing)
 	$(call PW_EXPECT,$(PW),wave 0: top_m (12 cells))
+	$(call PW_EXPECT,$(PW),blame: logic -100.0 (fails with no wire: synthesis's)$(COMMA) placement -900.0; charged arrangement 60.0 ns$(COMMA) own-vs-block 20.0 ns$(COMMA) cells 15.0 ns)
+	$(call PW_EXPECT,$(PW),worst 2 path(s) go through: C (2$(COMMA) slack -0.500)$(COMMA) A (1$(COMMA) slack -0.500))
+	test -s $(PW)/walk/w0.diagnosis.json -a -s $(PW)/blame/w1.owners.tsv || { echo "nangate_plan_walk: the diagnosis was not kept"; exit 1; }
 	$(call PW_EXPECT,$(PW),audit level 1: TNS -1000.0)
 	$(call PW_EXPECT,$(PW),torn: E coherence 0.30$(COMMA) 20.0 ns$(COMMA) self_far 0 -- split it$(COMMA) do not move it)
 	$(call PW_EXPECT,$(PW),top_m: screening 1 move(s) from TNS -1000.0)
@@ -337,7 +346,8 @@ nangate_plan_walk:
 	$(call PW_EXPECT,$(PW),wave 1: mb (5 cells))
 	$(call PW_EXPECT,$(PW),audit level 2: TNS -990.0)
 	$(call PW_EXPECT,$(PW),torn: B/B2 coherence 0.20$(COMMA) 80.0 ns$(COMMA) self_far 7 -- reshape it$(COMMA) do not move it)
-	$(call PW_EXPECT,$(PW),screen c0 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -990.0 -> -995.0 (-0.51%))
+	$(call PW_EXPECT,$(PW),not screened: B/B1: blame charges no wire to it and no worst path goes through it -- none of its 50.0 ns is placement a move can fix)
+	$(call PW_EXPECT,$(PW),mb: screening 1 move(s) from TNS -990.0)
 	$(call PW_EXPECT,$(PW),accepted: B (own logic): its failing paths 30.0 -> 24.0 ns)
 	$(call PW_EXPECT,$(PW),wave 1: TNS -990.0 -> -984.0$(COMMA) 1 of 1 kept)
 	$(call PW_EXPECT,$(PW),not walked: mb1: a leaf: no child blocks to arrange)
@@ -371,6 +381,13 @@ nangate_plan_walk:
 	grep -qxF "$$(printf 'top_m\tA\t0.20\t0.50\th=0.2')" $(PW)_back/plan.block_targets.tsv || { echo "nangate_plan_walk: A's line was not put back"; cat $(PW)_back/plan.block_targets.tsv; exit 1; }
 	$(call PW_TNS,$(PW)_back,-994.0)
 	test `grep -c '"verdict": "rejected"' $(PW)_back/kb/trials.jsonl` = 1 || { echo "nangate_plan_walk: the rejected move is not in the knowledge base"; exit 1; }
+	$(call PW_SETUP,$(PW)_wns,true)
+	printf 'SHIFT\tA\t1\t0\nSHIFT\tB/B1\t0\t0\nOWN\tB\t-1\t0\nWNS\tB/B1\t0\t-0.01\n' > $(PW)_wns/photon.ep.want.tsv
+	{ cat plan_audit/worst.tsv ; printf 'B/B1/x1/D\t-0.5000\tB/B1/x1/CK B/B1/x1/D\n' ; } > $(PW)_wns/photon.ep.worst.tsv
+	$(call PW_RUN,$(PW)_wns,,walk)
+	$(call PW_EXPECT,$(PW)_wns,screen c1 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -990.0 -> -990.0 (+0.00%)$(COMMA) WNS -0.5000 -> -0.4500)
+	$(call PW_EXPECT,$(PW)_wns,accepted: B/B1: WNS -0.5000 -> -0.4500$(COMMA) its failing paths 50.0 -> 50.0 ns)
+	$(call PW_EXPECT,$(PW)_wns,wave 1: TNS -990.0 -> -984.0$(COMMA) 2 of 2 kept)
 	$(call PW_SETUP,$(PW)_drift,true)
 	touch $(PW)_drift/session_drift
 	$(call PW_WALK,$(PW)_drift,,walk) ; test $$rc != 0 || { echo "nangate_plan_walk: a session that is not deterministic was walked"; exit 1; }
