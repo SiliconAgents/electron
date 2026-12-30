@@ -17,8 +17,10 @@
   plan_place suggest --blockpairs <tsv> --blocks <place dir> --top <m> [--module m ...]
   plan_place explore <plan dir> [--modules 2] [--target 0.9] [--no_size]
   plan_place apply  --kb <dir> --netlist <v> --top <m> --out <dir> [--growth <file>]
+  plan_place verify <plan dir> --tile <tile dir> [--base_targets <tsv>] [--make '<args>']
+  plan_place verify <plan dir> --report
   plan_place status <plan dir>
-  plan_place stop   <plan dir>
+  plan_place stop   <plan dir> [--save] [--verify <tile dir>]
 
 Level walk -- plan one level of the hierarchy at a time, top down:
   plan_place start  <plan dir> ... --no_place --graph <synth_opt.sgraph>
@@ -99,6 +101,14 @@ never moved.  --skip passes startpoint globs to the audit for paths out of
 scope; reset is not skipped by default -- time it through a multicycle in the
 SDC, since skipping a startpoint drops its endpoints instead of timing them.
 --screen_only stops after the screen: no session needed, no re-place.
+
+verify judges a plan through the flow rather than the predictor: the plan's
+block targets and the ones it started from each go through the tile's own
+make place place_opt sta, as two sibling tiles under <plan dir>/verify/ (the
+tile's Makefile and scripts copied, its synthesis linked, the session's
+electron and Photon), on LSF.  --report compares the two final Photon
+summaries and the session's prediction.  A plan with ungroups or a changed
+floorplan spec is refused: the kit takes neither as a knob.
 
 Everything is logged to <plan dir>/plan.log -- `tail -f` it.  status shows
 the table of tries and the plan so far; stop writes the plan
@@ -315,7 +325,8 @@ def cmd_start(a):
     open(spec, "w").write(open(a.spec).read())
     s = {"dir": d, "top": a.top, "netlist": os.path.abspath(a.netlist), "kb": os.path.abspath(a.kb),
          "electron": a.electron, "pyspark": a.pyspark, "sif": a.sif, "spec": spec,
-         "ep": os.path.join(d, "photon.ep"), "tries": [], "ungrouped": [], "session": f"plan-{int(time.time())}"}
+         "ep": os.path.join(d, "photon.ep"), "tries": [], "ungrouped": [], "session": f"plan-{int(time.time())}",
+         "spec_from": os.path.abspath(a.spec)}
     log(d, f"plan_place start: {a.top}, netlist {a.netlist}")
     #<!-- the server times what make sta times: the block's SDC (port delays,
     #     exceptions, set_case_analysis), the pins held for the run's mode, the
@@ -337,6 +348,7 @@ def cmd_start(a):
     mt = re.search(r"-block_targets\s+(\S+)", s["place_args"])
     if mt and os.path.isfile(mt.group(1)):
         s["targets"] = os.path.join(d, "plan.block_targets.tsv")
+        s["targets_from"] = os.path.abspath(mt.group(1))      # verify's baseline
         shutil.copy(mt.group(1), s["targets"])
         s["place_args"] = s["place_args"].replace(mt.group(0), f"-block_targets {s['targets']}")
     pre = []
@@ -2209,6 +2221,176 @@ def cmd_walk(a):
     return 0
 
 
+# ---------------------------------------------------------------- verify --
+#<!-- verify: the plan judged by the flow, not by the predictor.  A plan's
+#     every decision is Photon's prediction -- ideal repeaters, sizing in a
+#     room place_opt does not have, and in a walk the blocks below each module
+#     not even placed -- and on a 3M-cell tile a plan predicted +6.8% came out
+#     -0.7% through the real place_opt.  So the plan and the placement it
+#     started from each go through the tile's own make place place_opt sta, as
+#     two sibling tiles under <plan dir>/verify/{base,plan}: the tile's Makefile
+#     (an include made absolute) and scripts/ copied, workarea/synth (and
+#     floorplan) linked to the tile's -- the same netlist, no synthesis --
+#     BLOCK_TARGETS the only difference, the session's electron and Photon for
+#     both.  The kit pins the hash seed, so the two differ only by the plan.
+#     A plan that dissolves instances or changes the floorplan spec is refused:
+#     the kit takes neither as a knob, and a verify that silently left them
+#     out would judge a different plan. -->
+def verify_jobs_done(out):
+    """an LSF output file's end: (finished, ok)"""
+    t = tail(out, 20000)
+    if "Successfully completed." in t:
+        return True, True
+    if re.search(r"Exited with (exit code|signal)", t):
+        return True, False
+    return False, False
+
+
+def photon_line(out):
+    """the last Photon summary in a run's output: the sta that ends the run"""
+    best = None
+    for l in tail(out, 4000000).splitlines():
+        m = re.search(r"photon: period\s+(\S+)\s+WNS\s+(-?[\d.]+)\s+TNS\s+(-?[\d.]+)\s+([\d,]+) violating", l)
+        if m:
+            best = {"period": float(m.group(1)), "wns": float(m.group(2)), "tns": float(m.group(3)),
+                    "violating": int(m.group(4).replace(",", ""))}
+    return best
+
+
+def predicted(s):
+    """what the plan said it would gain: (start TNS, end TNS) of the session"""
+    wp = s.get("walkplan")
+    if wp and wp.get("done"):
+        start = wp["blocks"][wp["done"][0]]["start"]["tns"]
+        return start, wp["blocks"][wp["done"][-1]]["end"]["tns"]
+    start = (s.get("baseline") or {}).get("tns")
+    kept = [t for t in s.get("tries", []) if t.get("verdict") == "accepted" and "after" in t]
+    return start, (kept[-1]["after"]["tns"] if kept else start)
+
+
+def sibling_tile(tile, dst, log_fn):
+    """a copy of the tile to run the flow in: Makefile (includes absolute),
+    scripts/, and its synthesis (and floorplan) linked.  None, or why not."""
+    mk = os.path.join(tile, "Makefile")
+    if not os.path.isfile(mk):
+        return f"{tile} has no Makefile"
+    if not os.path.isdir(os.path.join(tile, "workarea", "synth")):
+        return f"{tile} has no workarea/synth to place from (run make synth there first)"
+    os.makedirs(os.path.join(dst, "workarea"), exist_ok=True)
+    out, loose = [], []
+    for l in open(mk):
+        m = re.match(r"^(\s*-?include\s+)(\S+)(.*)$", l)
+        if m and not m.group(2).startswith(("/", "$")):
+            l = f"{m.group(1)}{os.path.normpath(os.path.join(tile, m.group(2)))}{m.group(3)}\n"
+        elif re.search(r"(^|[\s=])\.\./", l) and not l.lstrip().startswith("#"):
+            loose.append(l.strip())
+        out.append(l)
+    if loose:
+        return "the tile's Makefile names paths relative to it, which a copy elsewhere would not find: " + "; ".join(loose[:3])
+    open(os.path.join(dst, "Makefile"), "w").write("".join(out))
+    if os.path.isdir(os.path.join(tile, "scripts")):
+        shutil.rmtree(os.path.join(dst, "scripts"), ignore_errors=True)
+        shutil.copytree(os.path.join(tile, "scripts"), os.path.join(dst, "scripts"))
+    for sub in ("synth", "floorplan"):
+        src, ln = os.path.join(tile, "workarea", sub), os.path.join(dst, "workarea", sub)
+        if os.path.isdir(src) and not os.path.lexists(ln):
+            os.symlink(os.path.abspath(src), ln)
+    return None
+
+
+def cmd_verify(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    vd = os.path.join(d, "verify")
+    if a.report:
+        return verify_report(d, s, a)
+    tile = os.path.abspath(a.tile) if a.tile else ""
+    if not tile:
+        log(d, "refused: verify needs --tile <the tile directory the plan is for>"); return 1
+    if s.get("ungrouped"):
+        log(d, "refused: the plan dissolves instances (" + ", ".join(f"{c} in {p}" for p, c in s["ungrouped"][:3]) +
+               "), and make place takes no list of them; verify a plan of block targets only"); return 1
+    if s.get("spec_from") and os.path.isfile(s["spec_from"]) and \
+            open(s["spec_from"]).read().strip() != open(s["spec"]).read().strip():
+        log(d, f"refused: the plan changed the floorplan spec ({s['spec']} differs from {s['spec_from']}), "
+               "and make place takes no spec as a knob"); return 1
+    if not s.get("spec_from"):
+        log(d, "   note: this plan was started before the spec's source was recorded; its spec is assumed unchanged")
+    base_t = os.path.abspath(a.base_targets) if a.base_targets else s.get("targets_from", "")
+    if not base_t or not os.path.isfile(base_t):
+        log(d, "refused: no targets to verify against -- the plan does not record where its targets came from; "
+               "give --base_targets <the tile's block targets>"); return 1
+    if not s.get("targets") or not os.path.isfile(s["targets"]):
+        log(d, "refused: the plan has no block targets"); return 1
+    sides = {}
+    for side, tgt in (("base", base_t), ("plan", s["targets"])):
+        dst = os.path.join(vd, side)
+        why = sibling_tile(tile, dst, lambda m: log(d, m))
+        if why:
+            log(d, "refused: " + why); return 1
+        mine = os.path.join(dst, "scripts", f"{side}.block_targets.tsv")
+        shutil.copy(tgt, mine)
+        make = (f"make -C {shlex.quote(dst)} place place_opt sta BLOCK_TARGETS={shlex.quote(mine)}"
+                + ("" if a.tile_tools else f" ELECTRON={shlex.quote(s['electron'])} PYSPARK={shlex.quote(s['pyspark'])}")
+                + (f" {a.make}" if a.make else ""))
+        open(os.path.join(dst, "verify.cmd"), "w").write(make + "\n")
+        out = os.path.join(dst, "workarea", "verify.%J.lsf.out")
+        if a.no_submit:
+            sides[side] = {"dir": dst, "targets": mine, "make": make, "job": "", "out": ""}
+            continue
+        r = sh(f"source /etc/profile.d/modules.sh >/dev/null 2>&1; module load flow >/dev/null 2>&1; "
+               f"bsub -q {a.queue} -n {a.cores} -R 'select[mem>={a.mem}] rusage[mem={a.mem}] span[hosts=1]' "
+               f"-J plan_verify_{side} -o {shlex.quote(out)} {shlex.quote(make)}", executable="/bin/bash")
+        m = re.search(r"Job <(\d+)>", r.stdout)
+        if not m:
+            log(d, f"refused: bsub did not take the {side} run: {(r.stdout + r.stderr).strip()}"); return 1
+        sides[side] = {"dir": dst, "targets": mine, "make": make, "job": m.group(1), "out": out.replace("%J", m.group(1))}
+    s = load(d)
+    s["verify"] = {"tile": tile, "sides": sides, "base_targets": base_t, "predicted": list(predicted(s))}
+    save(d, s)
+    for side, v in sides.items():
+        log(d, f"verify {side}: " + (f"LSF job {v['job']}" if v["job"] else "not submitted (--no_submit)") + f"; {v['make']}")
+    if not a.no_submit:
+        log(d, f"verify: two runs of make place place_opt sta (an hour or more each on a large tile); "
+               f"plan_place verify {d} --report when they are done")
+    return 0
+
+
+def verify_report(d, s, a):
+    v = s.get("verify")
+    if not v:
+        log(d, "no verify runs: plan_place verify <dir> --tile <tile> first"); return 1
+    res = {}
+    for side in ("base", "plan"):
+        x = v["sides"].get(side, {})
+        if not x.get("out"):
+            log(d, f"verify {side}: never submitted"); return 1
+        done, ok = verify_jobs_done(x["out"])
+        if not done:
+            log(d, f"verify {side}: LSF job {x['job']} still running ({x['out']})"); return 2
+        p = photon_line(x["out"])
+        if not ok or not p:
+            log(d, f"verify {side}: the run failed or printed no Photon summary -- see {x['out']}"); return 1
+        res[side] = p
+    b, p = res["base"], res["plan"]
+    gain = (p["tns"] - b["tns"]) / abs(b["tns"]) if b["tns"] else 0.0
+    ps, pe = v.get("predicted", [None, None])
+    pg = (pe - ps) / abs(ps) if ps else None
+    verdict = "better" if gain > a.min_gain else ("worse" if gain < -a.min_gain else "no real difference")
+    agree = "" if pg is None else ("; the prediction had the sign right" if (pg > 0) == (gain > 0) else
+                                    "; the prediction had the sign WRONG")
+    lines = [f"verify base: WNS {b['wns']}  TNS {b['tns']:.1f}  violating {b['violating']:,}",
+             f"verify plan: WNS {p['wns']}  TNS {p['tns']:.1f}  violating {p['violating']:,}",
+             f"verify: the plan is {verdict}: TNS {gain * 100:+.2f}% through place_opt" +
+             (f" (predicted {pg * 100:+.2f}%)" if pg is not None else "") + agree]
+    for l in lines:
+        log(d, l)
+    open(os.path.join(d, "verify", "verify.report"), "w").write("\n".join(lines) + "\n")
+    s = load(d)
+    s["verify"]["result"] = {"base": b, "plan": p, "gain": gain, "predicted_gain": pg, "verdict": verdict}
+    save(d, s)
+    return 0
+
+
 def write_levels(d, s):
     """plan.levels.json: the walk so far, for whatever draws it (an artifact reads this)"""
     json.dump({"top": s["top"], "baseline": s.get("baseline"), "order": s["order"],
@@ -2842,6 +3024,20 @@ def cmd_stop(a):
     time.sleep(15)
     sh(f"bkill {s.get('session_job', '')} {s.get('server_job', '')} 2>/dev/null")
     log(d, f"stopped: plan in {d}/plan.spec, plan.ungroup, plan.report")
+    if getattr(a, "verify", ""):
+        return cmd_verify(argparse.Namespace(dir=d, tile=a.verify, report=False, base_targets=a.base_targets,
+                                             make=a.make, tile_tools=a.tile_tools, no_submit=False,
+                                             queue=a.queue, cores=a.cores, mem=a.mem, min_gain=0.005))
+
+
+def verify_opts(x):
+    x.add_argument("--base_targets", default="", help="the block targets the plan started from "
+                   "(default: the file start was given, recorded from this electron on)")
+    x.add_argument("--make", default="", help="more make arguments for both runs, e.g. 'PLACE_JOBS=16'")
+    x.add_argument("--tile_tools", action="store_true",
+                   help="the tile's own ELECTRON and PYSPARK, not the session's")
+    x.add_argument("--queue", default="normal"); x.add_argument("--cores", default="8")
+    x.add_argument("--mem", default="64", help="GB a run (default 64)")
 
 
 def main():
@@ -2935,6 +3131,15 @@ def main():
     x.add_argument("--torn", type=int, default=8, help="torn blocks listed a module (default 8)")
     x.add_argument("--dbu", default="", help="DBU per micron, when the plan has no moves file to read it from")
     x.set_defaults(f=cmd_walk)
+    x = sp.add_parser("verify", help="the plan and its starting point each through the tile's make place place_opt "
+                                     "sta, as sibling tiles on LSF; --report compares them with the prediction")
+    x.add_argument("dir")
+    x.add_argument("--tile", default="", help="the tile directory the plan is for (its Makefile, scripts/, workarea/synth)")
+    x.add_argument("--report", action="store_true", help="read the two runs and compare them")
+    x.add_argument("--no_submit", action="store_true", help="write the sibling tiles and their make lines, submit nothing")
+    x.add_argument("--min_gain", type=float, default=0.005, help="a TNS change under it is no real difference (default 0.005)")
+    verify_opts(x)
+    x.set_defaults(f=cmd_verify)
     x = sp.add_parser("save"); x.add_argument("dir"); x.add_argument("--note", default=""); x.set_defaults(f=cmd_save)
     x = sp.add_parser("explore"); x.add_argument("dir")
     x.add_argument("--depths", default="1-5", help="hierarchy depths analyze diagnoses (default 1-5)")
@@ -2963,6 +3168,9 @@ def main():
     x = sp.add_parser("stop"); x.add_argument("dir")
     x.add_argument("--save", action="store_true",
                    help="also save the planned levels to the KB -- only when the user has accepted them")
+    x.add_argument("--verify", default="", metavar="TILE",
+                   help="then verify the plan through the tile's own place_opt (see verify)")
+    verify_opts(x)
     x.set_defaults(f=cmd_stop)
     a = ap.parse_args()
     return a.f(a) or 0

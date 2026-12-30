@@ -355,6 +355,43 @@ nangate_plan_walk:
 	python3 -c "import json,sys; s=json.load(open('$(PW)_back/photon.ep.fake.json')); sys.exit(0 if s['tns'] == -1000.0 else 'server at %s' % s['tns'])"
 	@echo "nangate_plan_walk: all expected results"
 
+# nangate_plan_verify: plan_place verify on nangate_plan_walk's plan.  The
+# tile (plan_audit/tile) includes ../flow.mk, a stand-in for the kit whose
+# sta prints a Photon summary from block A's target (plan_audit/flow_tns.py:
+# TNS -1000 at the start, -990 at the walk's A 0.30); bsub (plan_audit/bin)
+# runs the job at once.  Checks: no --tile, and no baseline targets (the walk's
+# state predates targets_from), are refused; the sibling tiles have the
+# Makefile's include made absolute, scripts/ copied, workarea/synth linked,
+# each its own BLOCK_TARGETS and the session's ELECTRON; the report gives base
+# -1000, plan -990, +1.00% through place_opt against +1.60% predicted, sign
+# right, "better".  A plan that dissolves instances is refused.  Seconds.
+PV = workarea/plan_verify
+PV_PP = PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) verify $(PW)
+PV_EXPECT = grep -qF -- "$(1)" $(PW)/plan.log || { echo "nangate_plan_verify: expected \"$(1)\" in $(PW)/plan.log"; exit 1; }
+nangate_plan_verify: nangate_plan_walk
+	rm -rf $(PV) $(PW)/verify ; mkdir -p $(PV)/tile/workarea/synth
+	cp plan_audit/flow.mk plan_audit/flow_tns.py $(PV)/ ; cp -r plan_audit/tile/. $(PV)/tile/
+	$(PV_PP) > $(PV)/notile.out 2>&1 ; true
+	grep -q "refused: verify needs --tile" $(PV)/notile.out || { echo "nangate_plan_verify: no --tile was not refused"; exit 1; }
+	$(PV_PP) --tile $(PV)/tile > $(PV)/nobase.out 2>&1 ; true
+	grep -q "refused: no targets to verify against" $(PV)/nobase.out || { echo "nangate_plan_verify: no baseline targets was not refused"; cat $(PV)/nobase.out; exit 1; }
+	$(PV_PP) --tile $(PV)/tile --base_targets plan_audit/block_targets.tsv > $(PV)/verify.out 2>&1 || { cat $(PV)/verify.out; exit 1; }
+	grep -qx "include $(CURDIR)/$(PV)/flow.mk" $(PW)/verify/plan/Makefile || { echo "nangate_plan_verify: the sibling's include is not absolute"; exit 1; }
+	test -L $(PW)/verify/base/workarea/synth -a -f $(PW)/verify/plan/scripts/top_m_place.tcl || { echo "nangate_plan_verify: a sibling has no synthesis link or no scripts"; exit 1; }
+	cmp -s plan_audit/block_targets.tsv $(PW)/verify/base/scripts/base.block_targets.tsv && cmp -s $(PW)/plan.block_targets.tsv $(PW)/verify/plan/scripts/plan.block_targets.tsv || { echo "nangate_plan_verify: a sibling has the wrong targets"; exit 1; }
+	grep -q "ELECTRON=$(ELECTRON) " $(PW)/verify/plan/verify.cmd || { echo "nangate_plan_verify: the run does not use the session's electron"; cat $(PW)/verify/plan/verify.cmd; exit 1; }
+	grep -q "place: BLOCK_TARGETS=$(CURDIR)/$(PW)/verify/plan/scripts/plan.block_targets.tsv" $(PW)/verify/plan/workarea/verify.*.lsf.out || { echo "nangate_plan_verify: make place did not get the plan's targets"; exit 1; }
+	$(PV_PP) --report > $(PV)/report.out 2>&1 || { cat $(PV)/report.out; exit 1; }
+	$(call PV_EXPECT,verify base: WNS -0.5  TNS -1000.0  violating 100)
+	$(call PV_EXPECT,verify plan: WNS -0.5  TNS -990.0  violating 100)
+	$(call PV_EXPECT,verify: the plan is better: TNS +1.00% through place_opt (predicted +1.60%); the prediction had the sign right)
+	test -s $(PW)/verify/verify.report || { echo "nangate_plan_verify: no verify.report"; exit 1; }
+	mkdir -p $(PV)/ug
+	python3 -c "import json; s=json.load(open('$(PW)/state.json')); s['ungrouped']=[['top_m','me']]; s['dir']='$(CURDIR)/$(PV)/ug'; json.dump(s, open('$(PV)/ug/state.json','w'))"
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) verify $(PV)/ug --tile $(PV)/tile --base_targets plan_audit/block_targets.tsv > $(PV)/ug.out 2>&1 ; true
+	grep -q "refused: the plan dissolves instances (me in top_m)" $(PV)/ug.out || { echo "nangate_plan_verify: a plan with ungroups was not refused"; cat $(PV)/ug.out; exit 1; }
+	@echo "nangate_plan_verify: all expected results"
+
 # nangate_replace_auto: an incremental placement after a resynthesis.  The two
 # lanes sharing a vedic_8x8 placed with --unshare and their state saved (ra0);
 # then, each in a new session from that state, read_hier_state -replace auto
@@ -1245,7 +1282,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

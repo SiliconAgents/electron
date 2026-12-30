@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+# a stand-in for LSF's bsub, for nangate_plan_verify: runs the job here and
+# now, its output into -o (%J the job id) ended the way LSF ends it
+import os, subprocess, sys
+a, out, i = sys.argv[1:], None, 0
+while i < len(a) - 1:
+    if a[i] == "-o":
+        out = a[i + 1]
+    i += 2 if a[i] in ("-q", "-n", "-R", "-J", "-o") else 1
+job = str(4000 + os.getpid() % 1000)
+out = (out or "/dev/null").replace("%J", job)
+with open(out, "w") as fh:
+    r = subprocess.run(["bash", "-c", a[-1]], stdout=fh, stderr=subprocess.STDOUT)
+    fh.write("\nSuccessfully completed.\n" if r.returncode == 0 else f"\nExited with exit code {r.returncode}.\n")
+print(f"Job <{job}> is submitted to queue <normal>.")

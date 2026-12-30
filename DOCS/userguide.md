@@ -769,7 +769,39 @@ A child waits until every module that holds it is done. `walk` stops at
 `--hours` and goes on from there when run again. It tries no ungroups: a
 dissolve that loses cannot be undone in the session. Each module is judged
 while the blocks below it are still unplaced, so confirm a walked plan with a
-real place_opt before calling it better.
+real place_opt before calling it better — `verify`.
+
+**`plan_place verify`** — the plan judged by the flow, not the predictor:
+
+```bash
+plan_place verify <plan_dir> --tile <tile dir> [--base_targets <tsv>] [--make 'PLACE_JOBS=16']
+plan_place verify <plan_dir> --report
+plan_place stop <plan_dir> --verify <tile dir>      # the same, after stop
+```
+
+Every decision a plan makes rests on Photon's prediction: ideal repeaters,
+sizing in a room place_opt does not have, and in a walk the blocks below each
+module not placed yet. A plan once predicted +6.8% came out −0.7% through the
+real place_opt. `verify` runs the plan's block targets, and the targets it
+started from, each through the tile's own `make place place_opt sta`, as two
+sibling tiles under `<plan_dir>/verify/{base,plan}`:
+
+- the tile's `Makefile` (its includes made absolute) and `scripts/` are copied,
+  and `workarea/synth` (and `floorplan`) linked — the same netlist, no
+  synthesis;
+- `BLOCK_TARGETS` is the only difference; both use the session's electron and
+  Photon (`--tile_tools` for the tile's own);
+- both go to LSF (`--queue`, `--cores`, `--mem`; an hour or more each on a
+  large tile).
+
+`--report` reads the two final Photon summaries and writes
+`verify/verify.report`: WNS and TNS of each, the plan's TNS change through
+place_opt against the change the session predicted, and whether the
+prediction had the sign right. Under `--min_gain` (0.5%) it is no real
+difference. A plan that dissolves instances or changes the floorplan spec is
+refused, since `make place` takes neither as a knob. The baseline targets are
+the file `start` was given; a plan started before that was recorded needs
+`--base_targets`.
 
 ### `synth_trials` — learning synthesis methods
 
