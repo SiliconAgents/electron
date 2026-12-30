@@ -280,6 +280,81 @@ nangate_plan_audit:
 	grep -qF "torn (reshape or split, not moved): B/B2 coherence 0.20, 80 ns, self_far 7 -> reshape; E coherence 0.30, 20 ns, self_far 0 -> split" $(PA)/status.out || { echo "nangate_plan_audit: status has no torn list"; exit 1; }
 	@echo "nangate_plan_audit: all expected results"
 
+# nangate_plan_walk: plan_place walk, top down, against the same stand-in
+# server and audit table as nangate_plan_audit, a stand-in session
+# (plan_audit/fake_session.py: places a level from the targets and writes the
+# moves) and a bjobs that says every job runs (plan_audit/bin).  The netlist
+# (plan_audit/netlist.v) puts mb (B1, B2) under the top with leaves ma, mc, me
+# and md (D1).  With --min_cells 2 --min_share 0.03:
+#   top_m  its control sets the noise at the floor (0.20%); of the audit's
+#          moves only A is the top's (B's own region and B/B1 are mb's): tried,
+#          +1.00%, kept; round 2 offers it again at the same place -- not tried
+#   queue  mb (16% of the deficit: B, B/B1, B/B2) walked; md (2.5%) not;
+#          ma, mc, me, and mb's B1/B2, leaves -- nothing to arrange
+#   mb     B/B1 screened -0.51%, not tried; B's own region +0.61%, kept
+#   torn   E at the top, B/B2 at mb: listed, never moved
+# The same walk again finds nothing to do.  Then a second plan with --noise
+# 0.008 and --no_control: both tries fall inside the noise, so the targets go
+# back to the fixture's and each level is placed back (TNS -1000 again).
+# A plan not started with --no_place is refused.  About 40 s, no LSF.
+# PLAN_PLACE=<an older plan_place> runs the same checks on it (the control).
+PW = workarea/plan_walk
+PW_SETUP = rm -rf $(1) ; mkdir -p $(1)/kb ; cp plan_audit/block_targets.tsv $(1)/plan.block_targets.tsv ; \
+	cp plan_audit/*.blocks.tsv plan_audit/*.blocks.placed.tsv $(1)/ ; printf 'top_m : \n' > $(1)/plan.spec ; \
+	: > $(1)/cmd ; : > $(1)/session.log ; touch $(1)/photon.ep ; \
+	printf '{"dir": "%s", "top": "top_m", "netlist": "%s/plan_audit/netlist.v", "kb": "%s/kb", "ep": "%s/photon.ep", "pyspark": "%s/plan_audit/pyspark", "electron": "$(ELECTRON)", "spec": "%s/plan.spec", "targets": "%s/plan.block_targets.tsv", "place_args": "-block_targets %s/plan.block_targets.tsv", "session_job": "1", "session": "plan-test", "tries": [], "ungrouped": [], "walk": %s, "levels": {}, "stale": {}, "order": [], "baseline": {"wns": -0.5, "tns": -1000.0, "violating": 100}}\n' \
+	  $(CURDIR)/$(1) $(CURDIR) $(CURDIR)/$(1) $(CURDIR)/$(1) $(CURDIR) $(CURDIR)/$(1) $(CURDIR)/$(1) $(CURDIR)/$(1) $(2) > $(1)/state.json
+PW_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) walk $(1) --min_cells 2 --min_share 0.03 --skip 'rst_n*' $(2) > $(1)/$(3).out 2>&1 ; rc=$$? ; \
+	kill $$fs 2>/dev/null ; test $$rc = 0 || { echo "nangate_plan_walk: walk failed"; cat $(1)/$(3).out; exit 1; }
+PW_EXPECT = grep -qF -- "$(2)" $(1)/plan.log || { echo "nangate_plan_walk: expected \"$(2)\" in $(1)/plan.log"; exit 1; }
+nangate_plan_walk:
+	$(call PW_SETUP,$(PW)_no,false)
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) walk $(PW)_no > $(PW)_no/refuse.out 2>&1 ; true
+	grep -q "refused: walk plans the levels top down from an unplaced design" $(PW)_no/refuse.out || { echo "nangate_plan_walk: a plan with no level walk was not refused"; cat $(PW)_no/refuse.out; exit 1; }
+	$(call PW_SETUP,$(PW),true)
+	$(call PW_RUN,$(PW),,walk)
+	$(call PW_EXPECT,$(PW),control: top_m placed again$(COMMA) nothing changed: TNS -1000.0 -> -1000.0; noise 0.20%)
+	$(call PW_EXPECT,$(PW),audit r0 level 1: TNS -1000.0)
+	$(call PW_EXPECT,$(PW),torn: E coherence 0.30$(COMMA) 20.0 ns$(COMMA) self_far 0 -- split it$(COMMA) do not move it)
+	$(call PW_EXPECT,$(PW),top_m r0: screening 1 move(s) from TNS -1000.0)
+	$(call PW_EXPECT,$(PW),try top_m r0 c0: A -> top_m A 0.3000 0.5000 h=0.2 (screened +1.00%))
+	$(call PW_EXPECT,$(PW),accepted: TNS -1000.0 -> -990.0 (+1.00%$(COMMA) noise 0.20%))
+	$(call PW_EXPECT,$(PW),0 move(s) of top_m's layout (1 already in the plan))
+	$(call PW_EXPECT,$(PW),queued: mb (16.0% of the deficit))
+	$(call PW_EXPECT,$(PW),not walked: md: 2.5% of the deficit$(COMMA) under --min_share 3.0%)
+	$(call PW_EXPECT,$(PW),not walked: ma: a leaf: no child blocks to arrange)
+	$(call PW_EXPECT,$(PW),walk mb: depth 1$(COMMA) 5 cells$(COMMA) 2 child module(s))
+	$(call PW_EXPECT,$(PW),audit r0 level 2: TNS -990.0)
+	$(call PW_EXPECT,$(PW),torn: B/B2 coherence 0.20$(COMMA) 80.0 ns$(COMMA) self_far 7 -- reshape it$(COMMA) do not move it)
+	$(call PW_EXPECT,$(PW),screen c0 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -990.0 -> -995.0 (-0.51%))
+	$(call PW_EXPECT,$(PW),accepted: TNS -990.0 -> -984.0 (+0.61%$(COMMA) noise 0.20%))
+	$(call PW_EXPECT,$(PW),mb: no screened move improves TNS)
+	$(call PW_EXPECT,$(PW),not walked: mb1: a leaf: no child blocks to arrange)
+	$(call PW_EXPECT,$(PW),walk: done)
+	! grep -q "walk m[acde]:\|walk mb[12]:\|did not come back\|put back" $(PW)/plan.log || { echo "nangate_plan_walk: walked a module it should not have, or a screen or try was not undone"; exit 1; }
+	LC_ALL=C sort $(PW)/plan.block_targets.tsv > $(PW)/targets.sorted
+	printf 'mb\t*\t0.6000\t0.6875\nmb\tB1\t0.25\t0.125\ntop_m\tA\t0.3000\t0.5000\th=0.2\ntop_m\tB\t0.70\t0.50\ntop_m\tC\t0.20\t0.80\n' | cmp -s - $(PW)/targets.sorted || { echo "nangate_plan_walk: the plan's targets"; cat $(PW)/plan.block_targets.tsv; exit 1; }
+	python3 -c "import json,sys; s=json.load(open('$(PW)/photon.ep.fake.json')); a=[c for c in s['log'] if c.startswith('audit')]; \
+	  t=[c for c in a if '/top_m_' in c]; m=[c for c in a if '/mb_' in c]; \
+	  sys.exit(0 if s['tns'] == -984.0 and len(t) == 3 and len(m) == 5 and all(c.endswith(' -level 1 -skip rst_n*') for c in t) and all(c.endswith(' -level 2 -skip rst_n*') for c in m) else 'server state ' + repr((s['tns'], a)))"
+	test `grep -c '"source": "walk"' $(PW)/kb/trials.jsonl` = 2 || { echo "nangate_plan_walk: the knowledge base has not the two kept moves"; exit 1; }
+	python3 $(PLAN_PLACE) status $(PW) > $(PW)/status.out
+	grep -qF "top_m: TNS -1000.0 -> -990.0, noise 0.20%, 1 tried, 1 kept" $(PW)/status.out || { echo "nangate_plan_walk: status has no line for the top"; exit 1; }
+	grep -qF "r0 accepted   +0.61% (screened +0.61%)  mb * 0.6000 0.6875" $(PW)/status.out || { echo "nangate_plan_walk: status has no line for mb's try"; exit 1; }
+	grep -qF "not walked: md: 2.5% of the deficit, under --min_share 3.0%" $(PW)/status.out || { echo "nangate_plan_walk: status has no skipped list"; exit 1; }
+	$(call PW_RUN,$(PW),,again)
+	test `grep -c "^[0-9:]* walk top_m:" $(PW)/plan.log` = 1 -a `grep -c "walk: done" $(PW)/plan.log` = 2 || { echo "nangate_plan_walk: walking a finished plan again did something"; exit 1; }
+	$(call PW_SETUP,$(PW)_back,true)
+	$(call PW_RUN,$(PW)_back,--noise 0.008 --no_control,walk)
+	! grep -q "control:" $(PW)_back/plan.log || { echo "nangate_plan_walk: --no_control ran a control"; exit 1; }
+	$(call PW_EXPECT,$(PW)_back,noise: TNS -1000.0 -> -990.0 (+1.00%$(COMMA) noise 0.80%))
+	$(call PW_EXPECT,$(PW)_back,noise: TNS -1000.0 -> -994.0 (+0.60%$(COMMA) noise 0.80%))
+	test `grep -c "put back: TNS -1000.0 (before the try -1000.0)" $(PW)_back/plan.log` = 2 || { echo "nangate_plan_walk: a try inside the noise was not put back"; exit 1; }
+	cmp -s plan_audit/block_targets.tsv $(PW)_back/plan.block_targets.tsv || { echo "nangate_plan_walk: the targets were not put back"; cat $(PW)_back/plan.block_targets.tsv; exit 1; }
+	python3 -c "import json,sys; s=json.load(open('$(PW)_back/photon.ep.fake.json')); sys.exit(0 if s['tns'] == -1000.0 else 'server at %s' % s['tns'])"
+	@echo "nangate_plan_walk: all expected results"
+
 # nangate_replace_auto: an incremental placement after a resynthesis.  The two
 # lanes sharing a vedic_8x8 placed with --unshare and their state saved (ra0);
 # then, each in a new session from that state, read_hier_state -replace auto
@@ -1170,7 +1245,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

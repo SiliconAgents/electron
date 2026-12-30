@@ -3,7 +3,7 @@
 
   pq.py <endpoint> '<command>'
 
-Answers wns, audit, where and moveby (and moveby undo) from the fixtures
+Answers wns, audit, where, moveby (and moveby undo), size and room from the fixtures
 beside it, with a timing that is known in advance: TNS starts at -1000 and a
 move changes it by the dot product of the move (um) with the weights in
 want.tsv --
@@ -63,6 +63,10 @@ def main():
         cells = sorted(n for n in st["pos"] if n.startswith(pre + "/"))
         out.append(f"{len(cells)} cell(s)  box 0 0 1 1  (1 x 1 um)  centre 0 0")
         out += [f"  {st['pos'][n][0]:10.3f} {st['pos'][n][1]:10.3f}  PLACED  CELL_X1  {n}" for n in cells]
+    elif f[0] == "size":
+        out.append(f"size moved: 0 cell(s) resized; now: WNS -0.5000 TNS {st['tns']:.1f} violating 100")
+    elif f[0] == "room":
+        out.append("room: no overlap")
     elif f[0] == "moveby" and f[1] == "undo":
         if st["stack"]:
             t, pos = st["stack"].pop()

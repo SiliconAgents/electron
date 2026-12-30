@@ -1,0 +1,4 @@
+#!/bin/sh
+# a stand-in for LSF's bjobs, for nangate_plan_walk: every job is running
+echo "JOBID   USER    STAT  QUEUE   FROM_HOST  EXEC_HOST  JOB_NAME"
+echo "$1       user    RUN   normal  host       host       plan_session"

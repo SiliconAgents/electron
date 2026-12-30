@@ -737,6 +737,40 @@ layouts); `--screen_only` audits, picks and screens without re-placing.
 `--skip` leaves out startpoints the user rules out of scope; reset is not
 skipped by default — time it through a multicycle in the SDC instead.
 
+**`plan_place walk`** — every level planned, top down, in one pass:
+
+```bash
+plan_place start <plan_dir> ... --no_place --graph synth_opt.sgraph
+plan_place walk <plan_dir> [--rounds 2] [--per_round 2] [--min_cells 20000] \
+    [--min_share 0.01] [--hours H] [--no_control] [--skip '<glob>']
+plan_place status <plan_dir>
+```
+
+`level` keeps the order `hier_place_all` needs — a parent placed and
+committed before its children, since placing a module again re-places
+everything under it — but decides nothing; `audit` decides, but at one cut of
+the hierarchy. `walk` puts the two together. From the top, for each module:
+
+1. its level is placed (`level`), and placed again with nothing changed: the
+   difference is that module's own noise (`--noise` is the floor);
+2. the audit is cut one level below it, and only the moves of that module's
+   own layout are kept — its child blocks and its own `*` region; a move the
+   plan already holds is not offered again;
+3. those are screened rigidly on the server, and the best `--per_round` tried:
+   the patch line into the targets, the module's level placed again and
+   sized; kept past twice its noise, otherwise the targets are put back and
+   the level placed again;
+4. rounds repeat until one keeps nothing; then its children are queued by the
+   audit's deficit under them. A leaf, a child under `--min_cells` cells or
+   under `--min_share` of the deficit keeps the placer's own arrangement and
+   is listed in `status` as not walked.
+
+A child waits until every module that holds it is done. `walk` stops at
+`--hours` and goes on from there when run again. It tries no ungroups: a
+dissolve that loses cannot be undone in the session. Each module is judged
+while the blocks below it are still unplaced, so confirm a walked plan with a
+real place_opt before calling it better.
+
 ### `synth_trials` — learning synthesis methods
 
 ```bash
