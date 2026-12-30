@@ -728,6 +728,52 @@ nangate_fp_def: nangate_fixed_fp
 	python3 check_fp_def.py workarea/fp_in.def workarea/fp_def.legal.def 98 47 110 63
 	@echo "nangate_fp_def: all expected results"
 
+# nangate_held_macros: read_floorplan_def --keep_blocks, a block that holds
+# fixed macros kept whole.  vedic_16x16's adder A3 becomes ramadd, holding its
+# logic and two TESTRAMs, and the floorplan DEF fixes them 85 um apart, at the
+# left and right edges of the 110 um die (held_macros/ramadd.awk, def.awk).
+#   keep      nothing dissolved; A3 laid out toward its macros' centroid (it
+#             cannot cover both), ramadd's own two FIXED in its frame, outside
+#             its box; the macros where the DEF has them, FIXED, in the placed
+#             and the legal DEF; legal, nothing on a macro; A3's cells between
+#             the two macros (held_macros/check_held.py)
+#   dissolve  the control: the same without --keep_blocks -- A3 dissolved,
+#             as before
+#   shared    the right-hand macro inside vedic_8x8 (V9/ramv), which has four
+#             instances: V9 dissolved with a warning, A3 still kept
+# About three minutes.
+HM_RUN = sed -e 's/@KEEP@/$(3)/' -e 's/@TAG@/$(1)/g' -e 's/@NET@/$(2)/g' held_macros/held.tcl > workarea/held_$(1).tcl ; \
+	cd workarea ; PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f held_$(1).tcl > held_$(1).log 2>&1
+HM_EXPECT = grep -qF -- "$(2)" workarea/held_$(1).log || { echo "nangate_held_macros: expected \"$(2)\" in workarea/held_$(1).log"; exit 1; }
+nangate_held_macros: nangate_fixed_fp
+	awk -f held_macros/ramadd.awk workarea/vedic_fixed.vg > workarea/held_in.vg
+	awk -v shared=1 -f held_macros/ramadd.awk workarea/vedic_fixed.vg > workarea/held_sh.vg
+	awk -f held_macros/def.awk workarea/ff.legal.def > workarea/held_in.def
+	awk -v shared=1 -f held_macros/def.awk workarea/ff.legal.def > workarea/held_sh.def
+	$(call HM_RUN,keep,in,--keep_blocks)
+	$(call HM_EXPECT,keep,INFO-PAR-RD_FP_DEF : 028 : --keep_blocks: 2 macro(s) held inside 1 block(s)$(COMMA) none dissolved: A3 (2))
+	! grep -q "RD_FP_DEF : 018" workarea/held_keep.log || { echo "nangate_held_macros: keep: a block was dissolved"; exit 1; }
+	$(call HM_EXPECT,keep,INFO-TST-HR_PL_ALL : 117 : vedic_16x16: 0 held macro(s) of its own fixed where the floorplan has them; 1 block(s) pulled toward the held macros inside them (A3 to 53.4$(COMMA)66.6))
+	$(call HM_EXPECT,keep,INFO-TST-HR_PL_ALL : 118 : blocks of vedic_16x16 legalized$(COMMA) those holding held macros toward them)
+	$(call HM_EXPECT,keep,INFO-TST-HR_PL_ALL : 117 : ramadd: 2 held macro(s) of its own fixed where the floorplan has them)
+	$(call HM_EXPECT,keep,] ramadd$(COMMA))
+	$(call HM_EXPECT,keep,INFO-ALG-LEGAL : 058 : checked: no overlaps)
+	python3 held_macros/check_held.py workarea/held_keep.def
+	python3 held_macros/check_held.py workarea/held_keep.legal.def --between
+	python3 check_fp_def.py workarea/held_in.def workarea/held_keep.legal.def 0 0 0 0
+	$(call HM_RUN,dissolve,in,)
+	$(call HM_EXPECT,dissolve,INFO-PAR-RD_FP_DEF : 018 : block A3 dissolved into vedic_16x16)
+	! grep -q "] ramadd," workarea/held_dissolve.log || { echo "nangate_held_macros: dissolve: ramadd was still placed as a block"; exit 1; }
+	python3 check_fp_def.py workarea/held_in.def workarea/held_dissolve.legal.def 0 0 0 0
+	$(call HM_RUN,shared,sh,--keep_blocks)
+	$(call HM_EXPECT,shared,WARN-PAR-RD_FP_DEF : 027 : block V9 holds fixed macros$(COMMA) but vedic_8x8 has more than one instance: dissolved)
+	$(call HM_EXPECT,shared,INFO-PAR-RD_FP_DEF : 018 : block V9 dissolved into vedic_16x16)
+	$(call HM_EXPECT,shared,INFO-PAR-RD_FP_DEF : 028 : --keep_blocks: 1 macro(s) held inside 1 block(s)$(COMMA) none dissolved: A3 (1))
+	$(call HM_EXPECT,shared,INFO-ALG-LEGAL : 058 : checked: no overlaps)
+	python3 check_fp_def.py workarea/held_sh.def workarea/held_shared.legal.def 0 0 0 0
+	@python3 held_macros/check_held.py workarea/held_dissolve.legal.def | sed 's/^check_held:/nangate_held_macros: control (dissolved):/' ; true
+	@echo "nangate_held_macros: all expected results"
+
 # nangate_flatten_below: 3RDBIN/netlist_flatten_below on the hierarchical vedic netlist, its yosys
 # (* attributes *) taken out -- a place-and-route tool's netlist has none, and they are an error.  Fails
 # unless modules under 200 leaf cells are dissolved into their parents (2 of 11 kept, 10 instances
@@ -1305,7 +1351,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
