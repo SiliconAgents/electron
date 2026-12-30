@@ -224,6 +224,62 @@ nangate_unshare:
 	@grep -q "HR_PL_ALL : 051 : -only vedic_8x8__us1: 1 instance(s)" workarea/unshare_state.log || { echo "nangate_unshare: a copy could not be re-placed alone after read_hier_state"; exit 1; }
 	@echo "nangate_unshare: all expected results"
 
+# nangate_plan_audit: plan_place audit's picking and screening, against a
+# stand-in for the Photon server (plan_audit/pyspark/scala/pq.py) whose timing
+# is known in advance, on a two-level block layout (plan_audit/*.blocks*.tsv)
+# and an audit table with one row for each outcome:
+#   A      a coherent leaf block under the top, pull 20 um: half of it, the
+#          target line keeping its shape column (h=0.2); screened +1.00%
+#   B/B1   pull 15 um down, clamped at its parent's edge after 5 um: screened
+#          -0.50%, so not kept
+#   B      own logic (B/B1 is under it): mb's "*" region, moved by INST lines
+#          for its 3 own cells and none of its children's; screened +0.60%
+#   C      pull 5 um, under --min_pull: not a candidate
+#   D/D1   no frame in the layouts; (top) its own logic: skipped, said why
+#   B/B2, E  coherence 0.2 and 0.3: torn, listed (reshape: own far paths;
+#          split: none), never moved
+# Ranked A, B/B1, B (deficit x pull x coherence), every screen undone (TNS
+# back at -1000, nothing left to undo), --skip passed to every audit.  A run
+# that would place again refuses when the session is gone.  Seconds, no LSF.
+# PLAN_PLACE=<an older plan_place> runs the same checks on it (the control).
+PLAN_PLACE ?= $(ELECTRON)/3RDBIN/plan_place
+PA = workarea/plan_audit
+PA_EXPECT = grep -qF -- "$(1)" $(PA)/plan.log || { echo "nangate_plan_audit: expected \"$(1)\" in $(PA)/plan.log"; exit 1; }
+nangate_plan_audit:
+	rm -rf $(PA) ; mkdir -p $(PA)
+	cp plan_audit/block_targets.tsv $(PA)/plan.block_targets.tsv
+	printf 'DBU 1000\n' > $(PA)/t0.moves ; touch $(PA)/photon.ep
+	printf '{"dir": "%s", "top": "top_m", "netlist": "none", "kb": "%s/kb", "ep": "%s/photon.ep", "pyspark": "%s", "blocks_dirs": ["%s", "%s"], "targets": "%s/plan.block_targets.tsv", "session_job": "none", "tries": [], "ungrouped": []}\n' \
+	  $(CURDIR)/$(PA) $(CURDIR)/$(PA) $(CURDIR)/$(PA) $(CURDIR)/plan_audit/pyspark $(CURDIR)/$(PA) $(CURDIR)/plan_audit $(CURDIR)/$(PA) > $(PA)/state.json
+	python3 $(PLAN_PLACE) audit $(PA) --level 2 --skip 'rst_n*' > $(PA)/refuse.out 2>&1 ; true
+	grep -q "refused: the session (LSF job none) is gone" $(PA)/refuse.out || { echo "nangate_plan_audit: a run that places again did not refuse without a session"; cat $(PA)/refuse.out; exit 1; }
+	python3 $(PLAN_PLACE) audit $(PA) --level 2 --skip 'rst_n*' --screen_only > $(PA)/audit.out 2>&1 || { cat $(PA)/audit.out; exit 1; }
+	$(call PA_EXPECT,audit r0: 300 failing path(s)$(COMMA) TNS -1000.0; logic -100.0$(COMMA) far -600.0$(COMMA) compact -100.0$(COMMA) detour -200.0)
+	$(call PA_EXPECT,pair A -> B/B1: 120 failing$(COMMA) 100 far$(COMMA) 90.0 ns)
+	$(call PA_EXPECT,torn: B/B2 coherence 0.20$(COMMA) 80.0 ns$(COMMA) self_far 7 -- reshape it$(COMMA) do not move it)
+	$(call PA_EXPECT,torn: E coherence 0.30$(COMMA) 20.0 ns$(COMMA) self_far 0 -- split it$(COMMA) do not move it)
+	$(call PA_EXPECT,skipped: D/D1: no frame in the block layouts)
+	$(call PA_EXPECT,skipped: (top): the top's own logic)
+	$(call PA_EXPECT,audit r0: 3 candidate(s); screening the best 3 from TNS -1000.0)
+	$(call PA_EXPECT,screen c0 A: pull 20 um at coherence 0.90$(COMMA) moved +10.0$(COMMA)+0.0 um -> top_m A 0.3000 0.5000: TNS -1000.0 -> -990.0 (+1.00%)$(COMMA) far -594.0)
+	$(call PA_EXPECT,screen c1 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -1000.0 -> -1005.0 (-0.50%))
+	$(call PA_EXPECT,screen c2 B (own logic): pull 12 um at coherence 0.70$(COMMA) moved -6.0$(COMMA)+0.0 um -> mb * 0.6000 0.6875: TNS -1000.0 -> -994.0 (+0.60%))
+	$(call PA_EXPECT,audit r0: 2 screened move(s) improve TNS; best A +1.00%)
+	! grep -q "did not come back\|only .* cells found by name\|screen c3" $(PA)/plan.log || { echo "nangate_plan_audit: a screen left the server moved, missed a cell or screened a non-candidate"; exit 1; }
+	printf 'top_m\tA\t0.3000\t0.5000\th=0.2\n' | cmp -s - $(PA)/audit/r0_c0.targets.tsv || { echo "nangate_plan_audit: A's patch line"; cat $(PA)/audit/r0_c0.targets.tsv; exit 1; }
+	printf 'mb\tB1\t0.2500\t0.0625\n' | cmp -s - $(PA)/audit/r0_c1.targets.tsv || { echo "nangate_plan_audit: B1's patch line"; exit 1; }
+	printf 'mb\t*\t0.6000\t0.6875\n' | cmp -s - $(PA)/audit/r0_c2.targets.tsv || { echo "nangate_plan_audit: B's own-region patch line"; exit 1; }
+	printf 'DBU 1000\nSHIFT A 10000 0\n' | cmp -s - $(PA)/audit/r0_c0.moves || { echo "nangate_plan_audit: A's screen moves"; exit 1; }
+	printf 'DBU 1000\nINST B/o1 65000 60000\nINST B/o2 69500 66250\nINST B/o3 82125 70000\n' | cmp -s - $(PA)/audit/r0_c2.moves || { echo "nangate_plan_audit: B's own cells' screen moves"; cat $(PA)/audit/r0_c2.moves; exit 1; }
+	test -s $(PA)/audit/r0.audit_blocks.tsv.gz -a -s $(PA)/audit/r0.audit_pairs.tsv.gz || { echo "nangate_plan_audit: the round's tables were not kept"; exit 1; }
+	python3 -c "import json,sys; s=json.load(open('$(PA)/photon.ep.fake.json')); a=[c for c in s['log'] if c.startswith('audit')]; \
+	  sys.exit(0 if s['tns'] == -1000.0 and not s['stack'] and len(a) == 4 and all(c.endswith(' -level 2 -skip rst_n*') for c in a) else 'server state ' + repr((s['tns'], s['stack'], a)))"
+	python3 $(PLAN_PLACE) status $(PA) > $(PA)/status.out
+	grep -qF "audit r0 level 2: TNS -1000.0" $(PA)/status.out || { echo "nangate_plan_audit: status has no audit round"; exit 1; }
+	grep -qF "c2   B (own logic): pull 12 um, coherence 0.70 -> mb * 0.6000 0.6875; screened +0.60%" $(PA)/status.out || { echo "nangate_plan_audit: status has no candidate line"; exit 1; }
+	grep -qF "torn (reshape or split, not moved): B/B2 coherence 0.20, 80 ns, self_far 7 -> reshape; E coherence 0.30, 20 ns, self_far 0 -> split" $(PA)/status.out || { echo "nangate_plan_audit: status has no torn list"; exit 1; }
+	@echo "nangate_plan_audit: all expected results"
+
 # nangate_replace_auto: an incremental placement after a resynthesis.  The two
 # lanes sharing a vedic_8x8 placed with --unshare and their state saved (ra0);
 # then, each in a new session from that state, read_hier_state -replace auto
@@ -1114,7 +1170,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

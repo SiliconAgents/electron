@@ -1,0 +1,4 @@
+start_block	end_block	failing	logic	far	compact	detour	deficit_ns
+A	B/B1	120	10	100	0	10	90.00
+B/B2	B/B2	40	0	7	3	30	60.00
+B	A	20	0	15	0	5	25.00
