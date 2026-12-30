@@ -164,6 +164,7 @@ return $memo->{$module} if ( exists $memo->{$module} );
 return 0 unless ( exists $MODULE_ALREADY{$module} );
 my $own = 0;
 foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
+  next if ( exists $HIER_HELD_LEAF{$module} && exists $HIER_HELD_LEAF{$module}{$inst} );    # held: outside the box
   my $ref = $MODULE_ALREADY{$module}->dbVNOMGetLeafInstCell($inst);
   next unless ( defined $ref && exists $PLDB{$ref} );
   my @sz = $PLDB{$ref}->dbMdbGetSize;
@@ -295,6 +296,7 @@ my ($site, $rowH) = @HIER_PACK_GRID;
 my ($gx, $gy) = @{ &dbfTstgenHierMacroGaps($module) };
 my @m = ();
 foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
+  next if ( exists $HIER_HELD_LEAF{$module} && exists $HIER_HELD_LEAF{$module}{$inst} );    # held: outside the box
   my $ref = $MODULE_ALREADY{$module}->dbVNOMGetLeafInstCell($inst);
   next unless ( defined $ref && exists $PLDB{$ref} );
   my $class = $PLDB{$ref}->dbMdbGetClass;
@@ -455,6 +457,7 @@ return 0 unless ( exists $MODULE_ALREADY{$module} );
 unless ( exists $HIER_OWN_AREA{$module} ) {
   my ($s, $m) = (0, 0);
   foreach my $inst ( $MODULE_ALREADY{$module}->dbVNOMGetLeafInst ) {
+    next if ( exists $HIER_HELD_LEAF{$module} && exists $HIER_HELD_LEAF{$module}{$inst} );    # held: outside the box
     my $ref = $MODULE_ALREADY{$module}->dbVNOMGetLeafInstCell($inst);
     next unless ( defined $ref && exists $PLDB{$ref} );
     my @sz = $PLDB{$ref}->dbMdbGetSize;
@@ -931,6 +934,117 @@ return { blocks => $nBlocks, groups => scalar(@items), worst_aspect => $worstAsp
 #     legalize_flat, and reported when it is more than a few percent (068, 069).  $targets is inst => [cx, cy] in microns of
 #     this module's frame, or undef for the block pass's own centres.
 #     Returns a summary. -->
+#<!-- Held macros (read_floorplan_def --keep_blocks): a hard macro inside a
+#     block, FIXED where the floorplan DEF has it, while the block stays a
+#     block.  %HIER_HELD{flat name} = { x, y (DBU, the die), w, h (um, as
+#     oriented), orient, ref, path (the instance path of the module holding
+#     it), module, leaf }; %HIER_HELD_LEAF{module}{leaf} = flat name.  Each
+#     module on a held macro's path has one instance (read_floorplan_def
+#     dissolves the block otherwise), so one frame per module.
+#
+#     The block's outline does not have to cover its macros -- they can be
+#     spread across the die -- so at every module being placed:
+#       its own held macros   FIXED at their place in its frame, inside its
+#                             box or not: the cell pass pulls its logic to them
+#       a child holding some  the child's block target is their centroid
+#                             (clamped into the box), unless the plan gives one
+#       every held macro      inside its box, an obstacle the blocks go around
+#                             and a keep-out for the cell pass
+#     and none counts in any module's size.  hier2flat puts each one back at
+#     its DEF location, FIXED, whatever its block did. -->
+%HIER_HELD_FRAME = ();
+
+#<!-- the transform from $mod's frame (DBU) to the die's, as dbfHierXformOf
+#     gives it -- recomputed, since the parent placed since the cache was
+#     filled; $path is the walk's ("top", "top/inst/...") -->
+sub dbfTstgenHierHeldFrame {
+my ($mod, $path) = @_;
+my $top = $GLOBAL->dbfGlobalGetTOP;
+my $p = $path; $p =~ s/^\Q$top\E\/?//;
+my $T = [ 1, 0, 0, 1, 0, 0, 0, 0 ];
+if ( $p ne "" ) {
+  my ($chain, $mods) = &dbfHierSplitFlatName($p);
+  my $q = "";
+  foreach my $c ( @$chain ) { $q = ( $q eq "" ) ? $c : "$q/$c"; delete $HIER_XFORM{$q}; delete $hier_inst_abs_location{$q}; }
+  $T = &dbfHierXformOf($p, $chain, $mods);
+}
+$HIER_HELD_FRAME{$mod} = [ @$T ];
+return $HIER_HELD_FRAME{$mod};
+}# sub dbfTstgenHierHeldFrame
+
+#<!-- a held macro's box in a frame, um: [x0, y0, x1, y1] -->
+sub dbfTstgenHierHeldRect {
+my ($T, $H) = @_;
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+my ($wd, $hd) = ( $H->{w} * $dbu, $H->{h} * $dbu );
+my $x = ( $H->{x} - $T->[1] - $T->[2] * $wd ) / $T->[0];
+my $y = ( $H->{y} - $T->[4] - $T->[5] * $hd ) / $T->[3];
+return ( $x / $dbu, $y / $dbu, ( $x + $wd ) / $dbu, ( $y + $hd ) / $dbu );
+}# sub dbfTstgenHierHeldRect
+
+#<!-- every held macro in $mod's frame: [x0, y0, x1, y1, flat name]; with
+#     $clip, only those reaching into the W x H box, cut to it -->
+sub dbfTstgenHierHeldRects {
+my ($mod, $W, $H, $clip) = @_;
+return () unless ( %HIER_HELD );
+my $T = $HIER_HELD_FRAME{$mod};
+$T = [ 1, 0, 0, 1, 0, 0, 0, 0 ] if ( ! defined $T && $mod eq $GLOBAL->dbfGlobalGetTOP );
+return () unless ( defined $T );
+my @r = ();
+foreach my $f ( sort keys %HIER_HELD ) {
+  my @b = &dbfTstgenHierHeldRect($T, $HIER_HELD{$f});
+  if ( $clip ) {
+    @b = ( ( $b[0] > 0 ? $b[0] : 0 ), ( $b[1] > 0 ? $b[1] : 0 ), ( $b[2] < $W ? $b[2] : $W ), ( $b[3] < $H ? $b[3] : $H ) );
+    next unless ( $b[2] - $b[0] > 1e-6 && $b[3] - $b[1] > 1e-6 );
+  }
+  push(@r, [ @b, $f ]);
+}
+return @r;
+}# sub dbfTstgenHierHeldRects
+
+#<!-- before $mod is placed: its own held macros FIXED in its frame, and the
+#     centroid of the held macros under each child, um, for its block target.
+#     Returns { own, targets => { inst => [cx, cy] } } -->
+sub dbfTstgenHierHeldSetup {
+my ($mod, $path, $W, $H) = @_;
+my %out = ( own => 0, targets => {} );
+return \%out unless ( %HIER_HELD );
+my $T = &dbfTstgenHierHeldFrame($mod, $path);
+foreach my $leaf ( sort keys %{ $HIER_HELD_LEAF{$mod} || {} } ) {
+  next unless ( exists $PSEUDO_VINST_ALREADY{$mod}{$leaf} );
+  my $Hd = $HIER_HELD{ $HIER_HELD_LEAF{$mod}{$leaf} };
+  my $V = $PSEUDO_VINST_ALREADY{$mod}{$leaf};
+  $V->dbPimDBSetInstRelBbox( &dbfTstgenHierHeldRect($T, $Hd) );
+  $V->dbPimDBSetInstStatus("FIXED");
+  $V->dbPimDBSetInstOrient( &dbfHierOrientCompose($T, $Hd->{orient}) );
+  $out{own}++;
+}
+my $top = $GLOBAL->dbfGlobalGetTOP;
+my $p = $path; $p =~ s/^\Q$top\E\/?//;
+my %sum = ();
+my $n0 = 0;
+if ( $p ne "" ) { my ($pc) = &dbfHierSplitFlatName($p); $n0 = scalar(@$pc); }
+foreach my $r ( &dbfTstgenHierHeldRects($mod, $W, $H, 0) ) {
+  my $hp = $HIER_HELD{ $r->[4] }{path};
+  next unless ( $p eq "" || index($hp, "$p/") == 0 );
+  my ($chain) = &dbfHierSplitFlatName($hp);
+  my $kid = $chain->[$n0];
+  next unless ( defined $kid && exists $PSEUDO_VINST_ALREADY{$mod}{$kid} );
+  my $a = ( $r->[2] - $r->[0] ) * ( $r->[3] - $r->[1] );
+  $sum{$kid}[0] += $a * ( $r->[0] + $r->[2] ) / 2;
+  $sum{$kid}[1] += $a * ( $r->[1] + $r->[3] ) / 2;
+  $sum{$kid}[2] += $a;
+}
+foreach my $kid ( keys %sum ) {
+  next unless ( $sum{$kid}[2] > 0 );
+  my ($cx, $cy) = ( $sum{$kid}[0] / $sum{$kid}[2], $sum{$kid}[1] / $sum{$kid}[2] );
+  $cx = 0 if ( $cx < 0 ); $cx = $W if ( $cx > $W );
+  $cy = 0 if ( $cy < 0 ); $cy = $H if ( $cy > $H );
+  $out{targets}{$kid} = [ $cx, $cy ];
+}
+return \%out;
+}# sub dbfTstgenHierHeldSetup
+
 #<!-- What a module's blocks must go around, [x0, y0, x1, y1] in its frame:
 #     its own hard macros that are FIXED (a released floorplan's, read in with
 #     read_pseudo_nodefile), and at the top set_placement_blockage.
@@ -955,6 +1069,7 @@ my $gap = $ENV{ELECTRON_OBS_MERGE} // 16;
 my %row = ();
 foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
   next if ( $inst eq "PIN" );
+  next if ( exists $HIER_HELD_LEAF{$module} && exists $HIER_HELD_LEAF{$module}{$inst} );    # below, cut to the box
   my $V = $PSEUDO_VINST_ALREADY{$module}{$inst};
   my $st = $V->dbPimDBGetInstStatus;
   next unless ( defined $st && $st eq "FIXED" );
@@ -976,6 +1091,9 @@ foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$module}} ) {
     }
   }
   push(@{$row{ sprintf("%.3f %.3f", $bb[1], $bb[3]) }}, [ @bb[0..3] ]);
+}
+foreach my $hr ( &dbfTstgenHierHeldRects($module, $W, $H, 1) ) {
+  push(@{$row{ sprintf("%.3f %.3f", $hr->[1], $hr->[3]) }}, [ @{$hr}[0..3] ]);
 }
 my @r = ();
 foreach my $k ( sort keys %row ) {
@@ -2941,6 +3059,13 @@ my $placeOne = sub {
 
   my $keepExisting = ( $skipPlaced && &dbfTstgenHierModuleIsPlaced($mod) );
 
+  my $held = &dbfTstgenHierHeldSetup($mod, $path, $w, $h);
+  if ( $held->{own} || %{$held->{targets}} ) {
+    printf("INFO-TST-HR_PL_ALL : 117 : %s: %d held macro(s) of its own fixed where the floorplan has them; %d block(s) pulled toward the held macros inside them%s\n",
+           $mod, $held->{own}, scalar(keys %{$held->{targets}}),
+           %{$held->{targets}} ? " (" . join(", ", map { sprintf("%s to %.1f,%.1f", $_, @{$held->{targets}{$_}}) } sort keys %{$held->{targets}}) . ")" : "");
+  }
+
   printf("INFO-TST-HR_PL_ALL : 013 : [%d/%d] %s, %.3f x %.3f um at depth %d\n",
          $step, $modCnt, $mod, $w, $h, $depth);
   %mrec = ( run => $runId, top => $top, module => $mod, depth => $depth,
@@ -3143,6 +3268,9 @@ my $placeOne = sub {
   #     the blocks.  A spec line wins: it is the person's explicit word. -->
   if ( $legalizeBlocks && exists $blockTargets->{$mod} && ! @specHeld && ! $keepExisting ) {
     my %tg = map { $_ => [ $blockTargets->{$mod}{$_}[0] * $w, $blockTargets->{$mod}{$_}[1] * $h, $blockTargets->{$mod}{$_}[2] ] } keys %{$blockTargets->{$mod}};
+    #<!-- a child holding held macros goes toward them, unless the plan says
+    #     where: a target of its own, as a plan's line would give it -->
+    foreach my $k ( keys %{$held->{targets}} ) { $tg{$k} = [ @{$held->{targets}{$k}}, undef ] unless ( exists $tg{$k} ); }
     my $sum = &dbfTstgenHierLegalizeBlocks($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
                                            \%sliceShape, \%wsSize, \%tg, $blockAspect);
     if ( exists $sum->{error} ) {
@@ -3203,6 +3331,34 @@ my $placeOne = sub {
     $mrec{blocks_after_block_pass} = &dbfTstgenHierBlockFit($mod, $w, $h);
     #<!-- held only for the block pass: PLACED again, like any other block -->
     $PSEUDO_VINST_ALREADY{$mod}{$_}->dbPimDBSetInstStatus("PLACED") foreach ( @specHeld );
+    #<!-- no plan for this module, and children holding held macros: the
+    #     blocks legalized toward where the pass put them, those children
+    #     toward their macros instead -- before the pass every block would
+    #     have been held at the sizing walk's centre -->
+    my $heldPost = ( %{$held->{targets}} && ! @specHeld ) ? 1 : 0;
+    if ( $heldPost ) {
+      my %tg = ();
+      foreach my $inst ( keys %{$PSEUDO_VINST_ALREADY{$mod}} ) {
+        next if ( $inst eq "PIN" );
+        my $ref = $PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstCellref;
+        next unless ( defined $ref && ( exists $PSEUDO_MODULE_ALREADY{$ref} || exists $MODULE_ALREADY{$ref} ) );
+        my @bb = &dbfTstgenBboxFromCoords($PSEUDO_VINST_ALREADY{$mod}{$inst}->dbPimDBGetInstRelBbox);
+        next unless ( @bb >= 4 && defined $bb[3] );
+        $tg{$inst} = [ ( $bb[0] + $bb[2] ) / 2, ( $bb[1] + $bb[3] ) / 2, undef ];
+      }
+      $tg{$_} = [ @{$held->{targets}{$_}}, undef ] foreach ( keys %{$held->{targets}} );
+      my $sum = &dbfTstgenHierLegalizeBlocks($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
+                                             \%sliceShape, \%wsSize, \%tg, $blockAspect);
+      if ( exists $sum->{error} ) {
+        print "WARN-TST-HR_PL_ALL : 119 : $mod: blocks not moved toward their held macros: $sum->{error}\n";
+        $heldPost = 0;
+      }
+      elsif ( $sum->{blocks} > 0 ) {
+        $mrec{legalize_blocks} = $sum;
+        $mrec{blocks_after_legalize} = &dbfTstgenHierBlockFit($mod, $w, $h);
+        printf("INFO-TST-HR_PL_ALL : 118 : blocks of %s legalized, those holding held macros toward them: %s\n", $mod, $sum->{summary});
+      }
+    }
     #<!-- a module shaped by its macros: the macros placed by the packing, a
     #     field along its bottom edge the child blocks are laid out above -->
     my $macroField = 0;
@@ -3216,7 +3372,7 @@ my $placeOne = sub {
                $mod, $pp->{macros}, $pp->{rows}, $macroField);
       }
     }
-    if ( $legalizeBlocks && ! @specHeld ) {
+    if ( $legalizeBlocks && ! @specHeld && ! $heldPost ) {
       my $sum = &dbfTstgenHierLegalizeBlocks($mod, $w, $h, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
                                              \%sliceShape, \%wsSize, undef, $blockAspect);
       if ( exists $sum->{error} ) {
@@ -3230,7 +3386,7 @@ my $placeOne = sub {
         print "WARN-TST-HR_PL_ALL : 069 : $mod: blocks still overlap by $sum->{overlap_pct}% of their area, $sum->{outside} um outside the box -- more than legalize_flat should be left\n" if ( $sum->{too_much} );
       }
     }
-    if ( $sliceBlocks && ! @specHeld ) {
+    if ( $sliceBlocks && ! @specHeld && ! $heldPost ) {
       #<!-- above a packed macro field: the box less the field, then moved up by it -->
       my $sum = &dbfTstgenHierSliceBlocks($mod, $w, $h - $macroField, $wsSiteUm, $GLOBAL->dbGlobalGetRowHeight,
                                           \%sliceShape, \%wsSize);
@@ -3304,6 +3460,10 @@ my $placeOne = sub {
     #     clear: on vedic with two macros and a 4-site, 1-row halo, 18 cells
     #     placed inside it.  Only hier_place_qp takes --keepout; hier_place
     #     would refuse the option, and is left to legalize_flat as before. -->
+    my @heldKo = map { [ @{$_}[0..3] ] } &dbfTstgenHierHeldRects($mod, $w, $h, 1);
+    if ( @heldKo && defined $cp && $cp =~ m/hier_place_qp/ ) {
+      push(@qpExtra, "--keepout", map { sprintf("%.4f", $_) } @$_) foreach ( @heldKo );
+    }
     my @haloKo = &dbfMacroHaloModuleKeepouts($mod, @HIER_PACK_GRID);
     if ( @haloKo && defined $cp && $cp =~ m/hier_place_qp/ ) {
       push(@qpExtra, "--keepout", map { sprintf("%.4f", $_) } @$_) foreach ( @haloKo );

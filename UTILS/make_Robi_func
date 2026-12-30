@@ -1586,7 +1586,20 @@ sub hier2flat{
           }
           %HIER2FLAT_LAST = ( shifts => \%sh, cells => \@rigidTop );
         }
+        my $heldDbu = $GLOBAL->dbfGlobalGetDBU;
         foreach my $inst (keys %CADB){
+            #<!-- a held macro (read_floorplan_def --keep_blocks) is where the
+            #     floorplan DEF has it, FIXED, whatever its block did: its
+            #     block was placed beside it, not around it -->
+            if ( exists $HIER_HELD{$inst} ) {
+              my $Hd = $HIER_HELD{$inst};
+              $CADB{$inst}->dbCadbSetLoc($Hd->{x}, $Hd->{y});
+              $CADB{$inst}->dbCadbSetOrient($Hd->{orient});
+              $CADB{$inst}->dbCadbSetStatus("FIXED");
+              $CADB{$inst}->dbCadbSetbBox($Hd->{x}, $Hd->{y}, $Hd->{x} + $Hd->{w} * $heldDbu, $Hd->{y} + $Hd->{h} * $heldDbu);
+              $h2fFixed++;
+              next;
+            }
             if ( $rigid ) {
               my ($rest, $inP);
               my $atTop = 0;

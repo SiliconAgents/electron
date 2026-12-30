@@ -171,7 +171,7 @@ return ( ($q[0][0] < $q[1][0] ? $q[0][0] : $q[1][0]), ($q[0][1] < $q[1][1] ? $q[
 sub read_floorplan_def {
 my $noOfArguments = @_;
 if ( $noOfArguments < 2 || $_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP' ) {
-  print "Usage : read_floorplan_def -def <floorplan.def[.gz]> -write_nodes <file> [-site <name>] [--free_macros]\n";
+  print "Usage : read_floorplan_def -def <floorplan.def[.gz]> -write_nodes <file> [-site <name>] [--free_macros | --keep_blocks]\n";
   print "        read_floorplan_def -def <floorplan.def[.gz]> --physical_cells\n";
   print "\n";
   print "        First form, after elaborate: the die (a rectilinear one's notch blocked),\n";
@@ -179,17 +179,22 @@ if ( $noOfArguments < 2 || $_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP' 
   print "        blockages, and -- for read_pseudo_nodefile -- the FIXED macros and the pins\n";
   print "        as a nodefile.  A top-level block holding a fixed macro is dissolved into\n";
   print "        the top (ungroup), so the macro can be held where it is.  --free_macros:\n";
-  print "        neither; the macros are placed like any cell.\n";
+  print "        neither; the macros are placed like any cell.  --keep_blocks: a block\n";
+  print "        holding fixed macros stays a block -- the macros are held where the DEF\n";
+  print "        has them (hier_place_all keeps its blocks off them, pulls each block\n";
+  print "        toward its own, and leaves them out of its size); a block that is one\n";
+  print "        of several instances of its module is dissolved as before.\n";
   print "        Second form, after hier_place_all: the FIXED cells the netlist does not have\n";
   print "        (endcaps, well taps), added FIXED.  delete_physical_cells takes them out.\n";
   return;
 }
-my ($def, $nodes, $site, $freeMacros, $physical) = ("", "", "", 0, 0);
+my ($def, $nodes, $site, $freeMacros, $physical, $keepBlocks) = ("", "", "", 0, 0, 0);
 for ( my $i = 0 ; $i < $noOfArguments ; $i++ ) {
   if    ( $_[$i] eq "-def" )             { $def = $_[$i+1]; $i++; }
   elsif ( $_[$i] eq "-write_nodes" )     { $nodes = $_[$i+1]; $i++; }
   elsif ( $_[$i] eq "-site" )            { $site = $_[$i+1]; $i++; }
   elsif ( $_[$i] eq "--free_macros" )    { $freeMacros = 1; }
+  elsif ( $_[$i] eq "--keep_blocks" )    { $keepBlocks = 1; }
   elsif ( $_[$i] eq "--physical_cells" ) { $physical = 1; }
   else { print "WARN-PAR-RD_FP_DEF : 002 : invalid option $_[$i]\n"; }
 }
@@ -341,14 +346,54 @@ print "INFO-PAR-RD_FP_DEF : 015 : $hard PLACEMENT blockage(s) taken" . ( $soft ?
 #------------------------------- the macros -------------------------------#
 my @lines = ();
 my ($dissolved, $failed) = (0, 0);
+%HIER_HELD = (); %HIER_HELD_LEAF = (); %HIER_OWN_AREA = (); %HIER_MACRO_PACK = ();
 if ( $freeMacros ) {
   printf("INFO-PAR-RD_FP_DEF : 016 : --free_macros: %d macro(s) left to the placer\n", scalar(@macros));
 }
 else {
+  #<!-- --keep_blocks: a macro inside a block is held where it is without
+  #     dissolving anything (%HIER_HELD, read by hier_place_all and hier2flat).
+  #     Every module on its path must be the only instance of its module: a
+  #     shared one has one layout for all its copies, and their macros are in
+  #     different places.  Such a block is dissolved as before. -->
+  my %blocks = ();
+  if ( $keepBlocks ) {
+    my %all = ();
+    &dbfTstgenHierAllInstPaths($top, "", \%all);
+    my %shared = ();
+    foreach my $m ( @macros ) {
+      next unless ( @{$m->[6]} );
+      my @many = grep { scalar(@{$all{$_} || []}) > 1 } @{$m->[7]}[1 .. $#{$m->[7]}];
+      $shared{$m->[6][0]} = $many[0] if ( @many );
+    }
+    my $kept = 0;
+    my %keptBlocks = ();
+    foreach my $m ( @macros ) {
+      my ($n, $ref, $st, $x, $y, $o, $chain, $mods, $leaf) = @$m;
+      next unless ( @$chain );
+      if ( exists $shared{$chain->[0]} ) { $blocks{$chain->[0]} = 1; next; }
+      my $path = join("/", @$chain);
+      my $flat = "$path/$leaf";
+      $flat = ( map { exists $CADB{$_} ? $_ : () } ( $flat =~ s/\\//gr ) )[0] // $flat unless ( exists $CADB{$flat} );
+      my @s = $PLDB{$ref}->dbMdbGetSize;
+      my ($w, $h) = @s[0, 1];
+      ($w, $h) = ($h, $w) if ( $o =~ m/^F?[EW]$/ );
+      $HIER_HELD{$flat} = { x => $sc->($x), y => $sc->($y), w => $w, h => $h, orient => $o, ref => $ref,
+                            path => $path, module => $mods->[-1], leaf => $leaf };
+      $HIER_HELD_LEAF{$mods->[-1]}{$leaf} = $flat;
+      $kept++; $keptBlocks{$chain->[0]}++;
+    }
+    foreach my $b ( sort keys %shared ) {
+      printf("WARN-PAR-RD_FP_DEF : 027 : block %s holds fixed macros, but %s has more than one instance: dissolved, as without --keep_blocks\n", $b, $shared{$b});
+    }
+    printf("INFO-PAR-RD_FP_DEF : 028 : --keep_blocks: %d macro(s) held inside %d block(s), none dissolved: %s\n",
+           $kept, scalar(keys %keptBlocks), join(", ", map { "$_ ($keptBlocks{$_})" } sort keys %keptBlocks)) if ( $kept );
+  }
+  else {
+    foreach my $m ( @macros ) { $blocks{$m->[6][0]} = 1 if ( @{$m->[6]} ); }
+  }
   #<!-- every top-level block holding a fixed macro, dissolved whole, bottom up:
   #     ungroup takes leaf-only children, so a module goes after all of its own -->
-  my %blocks = ();
-  foreach my $m ( @macros ) { $blocks{$m->[6][0]} = 1 if ( @{$m->[6]} ); }
   my $T = $MODULE_ALREADY{$top};
   foreach my $b ( sort keys %blocks ) {
     my $bm = $T->dbVNOMGetHierInstCell($b);
@@ -382,6 +427,7 @@ else {
   my ($held, $lost) = (0, 0);
   foreach my $m ( @macros ) {
     my ($n, $ref, $st, $x, $y, $o) = @$m;
+    next if ( @{$m->[6]} && ! exists $blocks{$m->[6][0]} );    # held inside its block (--keep_blocks)
     my $un = $n; $un =~ s/\\//g;
     my $leaf = $topLeaf->{$un};
     unless ( defined $leaf ) { $lost++; print "WARN-PAR-RD_FP_DEF : 019 : macro $n is not a cell of $top after dissolving; left to the placer\n" if ( $lost <= 5 ); next; }
@@ -391,7 +437,7 @@ else {
     push(@lines, sprintf("%d %s INST %.4f %.4f FIXED %.4f %.4f TYPE=block ORIENT=%s", scalar(@lines), $leaf, $w, $h, $x / $u, $y / $u, $o));
     $held++;
   }
-  printf("INFO-PAR-RD_FP_DEF : 020 : %d macro(s) held%s\n", $held, $lost ? ", $lost not found (WARN 019)" : "");
+  printf("INFO-PAR-RD_FP_DEF : 020 : %d macro(s) held%s\n", $held + scalar(keys %HIER_HELD), $lost ? ", $lost not found (WARN 019)" : "");
 }
 if ( @heldCells ) {
   printf("INFO-PAR-RD_FP_DEF : 021 : %d FIXED standard cell(s) of the netlist (e.g. %s) are placed like the rest\n", scalar(@heldCells), $heldCells[0][0]);
