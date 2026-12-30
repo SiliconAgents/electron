@@ -313,7 +313,9 @@ else {
             $inst_status=$status[$i];
             my $llx = shift(@location);
             my $lly = shift(@location);
-            if (exists $TEMP{$instance}){
+            #<!-- it used to look the name up in %TEMP, a table nothing
+            #     fills any more, and refused every instance -->
+            {
               if (exists $CADB{$instance}){
                   $CADB{$instance}->dbCadbSetLoc($llx,$lly);
                   $CADB{$instance}->dbCadbSetStatus($inst_status);
@@ -337,10 +339,7 @@ else {
               else{
                    print "ERR-UTS-SET_INST_LOC : 001 : $instance is neither a port nor a component\n";
               }#else
-            }#if exists TEMP
-            else {
-                  print "WARN-UTS-SET_INST_LOC : 002 : Instance $instance not found in TEMP hash\n";
-            }#else
+            }
        }#for
 }#else
 my $t1 = new Benchmark;

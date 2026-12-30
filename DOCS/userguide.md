@@ -429,6 +429,41 @@ wirelength. On a 4×4 matrix block: two-thirds of the tiles over 80 pins
 eliminated for 4.9% wirelength. These numbers come from an independent DEF
 sweep, not from the command's own report.
 
+### Stray cells: `place_stray_cells`, before legalizing
+
+`hier_place_all` places a module's cells inside the module's box. A cell
+whose driver and loads are all outside the module ends up somewhere between
+the module's pins, which can be far from the route its net takes. Feedthrough
+assign buffers (`bt_assign_buf_N`, the ones `merge_assign_nets` keeps because
+they join two ports) are the common case. place_opt then builds repeaters
+around such a cell, and after that nothing moves it back.
+
+Run `place_stray_cells` between `hier_place_all` and `legalize_flat`:
+
+```tcl
+hier_place_all ...
+place_stray_cells -min_um 40 -report stray.tsv   # move the strays back onto their route
+legalize_flat
+place_stray_cells -min_um 40 --report_only       # the off-route count after legalizing
+```
+
+- **Where a cell belongs:** for each of the cell's nets, take the box of the
+  net's other pins. The cell's region runs between the medians of those
+  boxes' edges, in x and in y.
+- **What counts as a stray:** a combinational cell `-min_um` or more from that
+  region. Flops and latches only with `-flops`.
+- **The move:** to the nearest point of the region. A target inside a macro is
+  pushed to the macro's edge.
+- **Later rounds** catch the neighbours a move left off route.
+- **The report:** how many cells are off route, how many of those are assign
+  buffers, the wire, and the ten worst.
+
+On vedic_16x16, 59 cells were 5 µm or more off route, the worst 44 µm, and all
+59 were back on route after it. After `legalize_flat`: 188 strays against the
+control's 206, and 27.1 against 27.4 mm of wire. `legalize_flat` makes strays of
+its own as it removes overlaps, which is why the count after it is worth
+printing.
+
 ### `--spread`: use with caution
 
 The density spread pass retargets cells to neighboring bins. On the Nangate

@@ -728,6 +728,52 @@ nangate_fp_def: nangate_fixed_fp
 	python3 check_fp_def.py workarea/fp_in.def workarea/fp_def.legal.def 98 47 110 63
 	@echo "nangate_fp_def: all expected results"
 
+# nangate_stray_cells: place_stray_cells, between hier_place_all and
+# legalize_flat, moves a combinational cell that sits -min_um or more from
+# where its nets want it back onto their route, before anything buffers
+# around it.  Two designs, each judged from the written DEF by
+# stray/check_stray.py (the optimal region from the DEF, not the session):
+#   vedic   vedic_16x16 as nangate_recurse_qp places it, once with
+#           place_stray_cells -min_um 5 and once without (the control): the
+#           placer's own strays (59, the worst 44 um) are on route after it,
+#           and the legalized DEF has fewer strays and less wire than the
+#           control's, with no overlaps
+#   asg     the feedthrough assign buffers merge_assign_nets keeps: one of
+#           them and an inverter put in the die's far corner, then moved
+#           back; both on route after legalize_flat.  Also proves
+#           set_instance_location places an instance (it refused all).
+ST_LEF = library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef
+ST_RUN = cd workarea/stray && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f $(1).tcl > $(1).log 2>&1
+ST_EXPECT = grep -qF -- "$(2)" workarea/stray/$(1).log || { echo "nangate_stray_cells: expected \"$(2)\" in workarea/stray/$(1).log"; exit 1; }
+ST_CHK = cd workarea/stray && python3 ../../stray/check_stray.py $(1).def ../../$(ST_LEF) $(2) > $(1).chk
+nangate_stray_cells:
+	mkdir -p workarea/stray && find workarea/stray -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	sed 's/@TAG@/fix/; s/@STRAY@/place_stray_cells -min_um 5 -report fix.stray.tsv/' stray/vedic.tcl > workarea/stray/fix.tcl
+	sed 's/@TAG@/ctl/; s/@STRAY@//' stray/vedic.tcl > workarea/stray/ctl.tcl
+	sed 's/@FAR@/118000/g' stray/assigns.tcl > workarea/stray/asg.tcl
+	$(call ST_RUN,fix)
+	$(call ST_RUN,ctl)
+	$(call ST_RUN,asg)
+	$(call ST_EXPECT,fix,INFO-ALG-PL_STRAY : 005 : 59 of 3617 movable cell(s) 5 um or more off route)
+	$(call ST_EXPECT,fix,INFO-ALG-PL_STRAY : 010 : still 5 um or more off route: 0 cell(s), 59 before)
+	$(call ST_EXPECT,fix,A3/_165_ (XOR2_X1) 43.9 um off route)
+	[ "$$(wc -l < workarea/stray/fix.stray.tsv)" = 60 ] || { echo "nangate_stray_cells: fix.stray.tsv should list 59 cells"; exit 1; }
+	$(call ST_CHK,fix.hier,--min_um 5)
+	$(call ST_CHK,fix,--min_um 5)
+	$(call ST_CHK,ctl.hier,--min_um 5)
+	[ "$$(cut -d" " -f10 workarea/stray/fix.hier.chk)" = "$$(cut -d" " -f10 workarea/stray/ctl.hier.chk)" ] || { echo "nangate_stray_cells: the two vedic placements differ before place_stray_cells"; exit 1; }
+	$(call ST_CHK,fix.legal,--min_um 5)
+	$(call ST_CHK,ctl.legal,--min_um 5)
+	grep -q "^strays 59 " workarea/stray/fix.hier.chk && grep -q "^strays 0 " workarea/stray/fix.chk || { cat workarea/stray/fix.hier.chk workarea/stray/fix.chk; echo "nangate_stray_cells: want 59 strays before and 0 after, from the DEFs"; exit 1; }
+	python3 stray/compare.py workarea/stray/fix.legal.chk workarea/stray/ctl.legal.chk
+	$(call ST_EXPECT,asg,INFO-ALG-PL_STRAY : 005 : 2 of 16 movable cell(s) 10 um or more off route (0.1 mm off in all); assign buffers: 1 of 6)
+	$(call ST_EXPECT,asg,INFO-ALG-PL_STRAY : 010 : still 10 um or more off route: 0 cell(s), 2 before (assign buffers 0))
+	$(call ST_CHK,asg_far,--min_um 10 --cell u1/bt_assign_buf_2 --cell u0/g2)
+	$(call ST_CHK,asg_back.legal,--min_um 10 --cell u1/bt_assign_buf_2 --cell u0/g2)
+	grep -q "^strays 2 assign 1 " workarea/stray/asg_far.chk && grep -q "^strays 0 assign 0 .* overlaps 0 " workarea/stray/asg_back.legal.chk || { cat workarea/stray/asg_far.chk workarea/stray/asg_back.legal.chk; echo "nangate_stray_cells: the far-corner cells were not put back on route"; exit 1; }
+	@echo "nangate_stray_cells: all expected results"
+
 # nangate_held_macros: read_floorplan_def --keep_blocks, a block that holds
 # fixed macros kept whole.  vedic_16x16's adder A3 becomes ramadd, holding its
 # logic and two TESTRAMs, and the floorplan DEF fixes them 85 um apart, at the
@@ -1351,7 +1397,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
