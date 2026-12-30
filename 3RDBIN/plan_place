@@ -25,9 +25,8 @@
 Level walk -- plan one level of the hierarchy at a time, top down:
   plan_place start  <plan dir> ... --no_place --graph <synth_opt.sgraph>
   plan_place level  <plan dir> <module> [--tree '<cut tree>'] [--note <text>]
-  plan_place walk   <plan dir> [--rounds 2] [--per_round 2] [--min_cells 20000]
-                    [--min_share 0.01] [--hours H] [--no_control] [audit's --frac --min_coherence
-                    --min_pull --screen --skip]
+  plan_place walk   <plan dir> [--per_module 2] [--min_cells 20000] [--min_share 0.01]
+                    [--hours H] [audit's --frac --min_coherence --min_pull --screen --skip]
   plan_place save   <plan dir>            # the levels into <kb>/place_plans.tsv
 save is the user's acceptance: the KB holds adopted plans, so run it only
 when the user has accepted the levels.  stop writes the plan files in the
@@ -40,16 +39,20 @@ is done), moves the server with it (moveby), and records what it did to the
 timing in <plan dir>/levels/.  Redoing a level marks the levels below it
 stale -- they were sized from the old one.
 
-walk does the levels and their decisions in one pass: from the top, each
-module is placed (level), placed again unchanged for its own noise, and the
-audit is cut one level below it; the moves of that module's own layout (its
-child blocks, its own region) are screened on the server and the best tried
--- the module's level placed again, kept past twice its noise, else put back.
-Then its children are queued by the audit's deficit under them; a leaf, a
-child under --min_cells or under --min_share of the deficit keeps the
-placer's arrangement.  A child waits for every module that holds it.  No
-ungroups (a dissolve that loses cannot be taken back in the session).  The
-walk resumes where it stopped (--hours); status shows each module's tries.
+walk does the levels and their decisions in one pass, a depth at a time.
+First the top is placed twice with nothing changed: a re-place must give the
+same layout, or the walk stops.  Then each wave -- every module whose parents
+are done -- is placed in one session command, the audit is cut one level
+below it, and the moves of each module's own layout (its child blocks, its
+own region) are screened on the server.  The best --per_module of each go
+into the targets together and the changed modules are placed again, once.
+A move is kept if the failing paths through its block got better and the
+wave did not leave the die worse; one not kept is put back.  Then the
+children are queued by the audit's deficit under them; a leaf, a child under
+--min_cells or under --min_share of the deficit keeps the placer's
+arrangement.  No ungroups (a dissolve that loses cannot be taken back in the
+session).  The walk resumes where it stopped (--hours); status shows each
+wave's moves.
 
 A plan is what `make place` reads -- a floorplan spec and a list of instances
 to dissolve -- found by trying changes on a live placement and keeping the
@@ -1870,50 +1873,53 @@ def below(mods, m):
     return seen
 
 
-def cmd_level(a):
-    d = os.path.abspath(a.dir); s = load(d)
-    if not s.get("walk"):
-        log(d, "this plan was not started with --no_place: use try/auto, or start again with --no_place"); return 1
-    bad = check_session(d, s)
-    if bad:
-        log(d, "refused: " + bad); return 1
+def place_levels(d, ms, note, tree=""):
+    """place the levels of the modules ms (each parent already placed) in one
+    session command, then move the server with them and size: one Photon
+    timing for them all.  Each module's record shares that timing."""
+    s = load(d)
     mods, paths = structure(s["netlist"], s["top"])
-    m = a.module
-    if m not in mods:
-        log(d, f"refused: no module {m} in {s['netlist']}"); return 1
     live = reachable(mods, s["top"])
-    if m not in live:
-        log(d, f"refused: {m} is not under {s['top']}"); return 1
-    #<!-- the walk is strictly top down: a child's size comes from its parent's
-    #     committed floorplan, and opening a module deletes the pseudo model of
-    #     everything under it.  A child before its parent opens with zero area. -->
-    parents = sorted(p for p in live if m in mods[p]["kids"].values())
-    todo = [p for p in parents if p not in s["levels"]]
-    if m != s["top"] and todo:
-        log(d, f"refused: {m} sits in {', '.join(parents)}; plan {', '.join(todo)} first (levels go top down)"); return 1
-    redo = m in s["levels"]
-    stale = [x for x in below(mods, m) if x in s["levels"]]
-    for x in stale:
-        s["stale"][x] = s["levels"].pop(x)
-        s["order"] = [y for y in s["order"] if y != x]
-    if a.tree:
-        spec_set(s["spec"], m, a.tree)
-    args = f"--keep_shapes {s.get('place_args', PLACE_ARGS)} {s.get('place_extra', '')} -floorplan_spec {s['spec']}"
-    where = "-depth 0" if m == s["top"] else f"-only {m}"
+    for m in ms:
+        if m not in mods:
+            log(d, f"refused: no module {m} in {s['netlist']}"); return 1
+        if m not in live:
+            log(d, f"refused: {m} is not under {s['top']}"); return 1
+        #<!-- the walk is strictly top down: a child's size comes from its
+        #     parent's committed floorplan, and opening a module deletes the
+        #     pseudo model of everything under it.  A child before its parent
+        #     opens with zero area. -->
+        parents = sorted(p for p in live if m in mods[p]["kids"].values())
+        todo = [p for p in parents if p not in s["levels"] or p in ms]
+        if m != s["top"] and todo:
+            log(d, f"refused: {m} sits in {', '.join(parents)}; plan {', '.join(todo)} first (levels go top down)"); return 1
+    if tree:
+        spec_set(s["spec"], ms[0], tree)
+    #<!-- --unshare made the copies when a whole placement was made; with
+    #     --keep_shapes or -only it is refused (ERR HR_PL_ALL 074), so a level
+    #     takes the try's options: the copies of a module share its layout -->
+    args = f"--keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} -floorplan_spec {s['spec']}"
     before = now(s)
-    #<!-- a tag per run, not per position in the walk: a redo of the same
-    #     module (walk's control and tries) wrote over the moves the server
-    #     had just been sent -->
     s["level_runs"] = s.get("level_runs", 0) + 1
-    tag = f"L{s['level_runs']}_{re.sub(r'[^A-Za-z0-9_]', '_', m)}"
-    log(d, f"level {m}" + (" (again; " + ", ".join(stale) + " now stale)" if redo and stale else " (again)" if redo else ""))
-    t0 = time.time()
-    te = session_cmd(d, s, [f"hier_place_all {where} {args}", f"write_moves -all -output {d}/{tag}.moves"], tag)
-    errs = [l for l in tail(f"{d}/session.log").splitlines() if "ERR-TST-" in l or "ERR-RD_HR_" in l]
-    new_errs = [l for l in errs if l not in s.get("seen_errs", [])]
-    if new_errs:
-        log(d, f"   refused in the session: {new_errs[-1][9:]}")
-        s["seen_errs"] = errs[-50:]; save(d, s); return 1
+    #<!-- a tag per run, not per position in the walk: a redo of the same
+    #     module wrote over the moves the server had just been sent -->
+    tag = f"L{s['level_runs']}_{safe(ms[0])}" + (f"_{len(ms)}" if len(ms) > 1 else "")
+    stale = []
+    for m in ms:
+        redo = m in s["levels"]
+        st = [x for x in below(mods, m) if x in s["levels"]]
+        for x in st:
+            s["stale"][x] = s["levels"].pop(x)
+            s["order"] = [y for y in s["order"] if y != x]
+        stale += st
+        log(d, f"level {m}" + (" (again; " + ", ".join(st) + " now stale)" if redo and st else " (again)" if redo else ""))
+    lines = [f"hier_place_all {'-depth 0' if m == s['top'] else '-only ' + m} {args}" for m in ms]
+    pos = log_size(d)
+    te = session_cmd(d, s, lines + [f"write_moves -all -output {d}/{tag}.moves"], tag)
+    errs = [l for l in log_since(d, pos).splitlines() if "ERR-TST-" in l or "ERR-RD_HR_" in l]
+    if errs:
+        log(d, f"   refused in the session: {errs[-1][9:]}")
+        save(d, s); return 1
     t1 = time.time()
     mv = pq(s, f"moveby {d}/{tag}.moves")
     sz = [l for l in pq(s, "size moved 2") if "now:" in l]
@@ -1922,19 +1928,22 @@ def cmd_level(a):
     tp = time.time() - t1
     gain = (after["tns"] - before["tns"]) / abs(before["tns"]) if before["tns"] else 0.0
     os.makedirs(os.path.join(d, "levels"), exist_ok=True)
-    fp = fingerprints(s).get(m, {})
-    line = spec_line(s["spec"], m)
-    rec = {"module": m, "parents": parents, "tag": tag, "spec_line": line, "note": a.note,
-           "fingerprint": fp.get("fingerprint", ""), "cells": mods[m]["cells"],
-           "before": before, "after": after, "gain": gain, "moveby": mv[-2:], "room": room,
-           "electron_s": round(te), "photon_s": round(tp), "seq": len([y for y in s["order"] if y != m]) + 1}
-    json.dump(rec, open(os.path.join(d, "levels", f"{m}.json"), "w"), indent=1)
-    open(os.path.join(d, "levels", f"{m}.spec"), "w").write((line or "# no spec line: the placer's own arrangement") + "\n")
-    blk = os.path.join(d, f"{m}.blocks.placed.tsv")
-    if os.path.isfile(blk):
-        shutil.copy(blk, os.path.join(d, "levels", f"{m}.blocks.placed.tsv"))
-    s["levels"][m] = rec
-    s["order"] = [y for y in s["order"] if y != m] + [m]     # a redo moves it to the end, once
+    fps = fingerprints(s)
+    for m in ms:
+        parents = sorted(p for p in live if m in mods[p]["kids"].values())
+        fp = fps.get(m, {})
+        line = spec_line(s["spec"], m)
+        rec = {"module": m, "parents": parents, "tag": tag, "spec_line": line, "note": note,
+               "fingerprint": fp.get("fingerprint", ""), "cells": mods[m]["cells"], "with": [x for x in ms if x != m],
+               "before": before, "after": after, "gain": gain, "moveby": mv[-2:], "room": room,
+               "electron_s": round(te), "photon_s": round(tp), "seq": len([y for y in s["order"] if y != m]) + 1}
+        json.dump(rec, open(os.path.join(d, "levels", f"{m}.json"), "w"), indent=1)
+        open(os.path.join(d, "levels", f"{m}.spec"), "w").write((line or "# no spec line: the placer's own arrangement") + "\n")
+        blk = os.path.join(d, f"{m}.blocks.placed.tsv")
+        if os.path.isfile(blk):
+            shutil.copy(blk, os.path.join(d, "levels", f"{m}.blocks.placed.tsv"))
+        s["levels"][m] = rec
+        s["order"] = [y for y in s["order"] if y != m] + [m]     # a redo moves it to the end, once
     write_levels(d, s)
     save(d, s)
     log(d, f"   done: TNS {before['tns']:.1f} -> {after['tns']:.1f} ({gain * 100:+.2f}%), WNS {before['wns']} -> {after['wns']}"
@@ -1942,36 +1951,51 @@ def cmd_level(a):
     return 0
 
 
+def cmd_level(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    if not s.get("walk"):
+        log(d, "this plan was not started with --no_place: use try/auto, or start again with --no_place"); return 1
+    bad = check_session(d, s)
+    if bad:
+        log(d, "refused: " + bad); return 1
+    return place_levels(d, [a.module], a.note, a.tree)
+
+
 # ------------------------------------------------------------------- walk --
-#<!-- walk: the levels and the audit as one top-down pass.  The pickers alone
-#     each saw a slice of the hierarchy -- auto dissolved leaf children only,
-#     explore looked at depths 1-5, audit at one cut -- and none of them in an
-#     order hier_place_all can keep: placing a module again deletes and
-#     re-places everything under it, so a change deep down holds only once its
-#     parents are settled.  level kept that order and decided nothing.  walk
-#     takes the modules top down, and at each module M:
+#<!-- walk: the levels and the audit as one top-down pass, one depth at a
+#     time.  Placing a module again deletes and re-places everything under it,
+#     so a change deep down holds only once its parents are settled; a wave is
+#     every module whose parents are all done, and the modules of a wave sit
+#     in different subtrees, so they are decided together:
 #
-#       1. M's level placed (level M), if it is not already
-#       2. a control: M placed again with nothing changed -- M's own noise;
-#          a small block's is not the tile's (--noise is the floor)
-#       3. the audit cut one level below M (-level depth(M)+1); only moves of
-#          M's own layout kept: M's child blocks and M's own region.  A move
-#          the plan already holds is not offered again.
-#       4. those screened rigidly on the server (as audit does), the best
-#          --per_round tried for real: the patch line into the targets, M's
-#          level placed again, sized; kept past twice M's noise, else the
-#          targets put back and M placed again
-#       5. rounds until one keeps nothing; then M's children are queued by
-#          the audit's deficit under them -- a leaf (no child blocks to
-#          arrange), a child under --min_cells or under --min_share of the
-#          deficit keeps the placer's own arrangement and is listed, not walked
+#       0. once, before the first wave: the top placed twice with nothing
+#          changed.  A re-place is deterministic -- the same targets give the
+#          same layout -- or the walk stops: a difference there is a bug to
+#          find, not noise to measure and step around
+#       1. the wave's levels placed, in one session command
+#       2. the audit cut one level below each (-level depth+1, one audit a
+#          depth); only moves of the wave's own layouts kept: each module's
+#          child blocks and its own region, one a (module, block), none the
+#          plan already holds
+#       3. each screened rigidly on the server (moveby, timed, undone):
+#          seconds each, and only a move the screen says helps goes on
+#       4. the best --per_module of each module written into the targets
+#          together and the changed modules placed again -- one re-place for
+#          the wave, one timing
+#       5. each move judged on the failing paths it was meant to fix: the
+#          audit's deficit on its block's rows, before and after.  Kept if it
+#          fell.  If the wave left the die's TNS worse, nothing is kept: it
+#          broke more than it fixed.  A move not kept has its targets line
+#          put back and its module placed once more
+#       6. each module's children queued by the audit's deficit under them --
+#          a leaf (no child blocks to arrange), a child under --min_cells or
+#          under --min_share of the deficit keeps the placer's arrangement
 #
-#     A child waits until every module that holds it is done.  Ungroup is not
-#     tried here: v1 has no regroup, so a dissolve that loses would stay in the
-#     session and every later decision would be made on a layout the plan does
-#     not hold.  The judge is Photon's prediction on a partly placed design --
-#     the cells of blocks below M are not placed yet when M is judged -- so a
-#     walked plan still needs a real place_opt before it is called better. -->
+#     Ungroup is not tried: v1 has no regroup, so a dissolve that loses would
+#     stay in the session.  The judge is Photon's prediction on a partly
+#     placed design -- the cells of blocks below a module are not placed yet
+#     when it is judged -- so a walked plan still goes through a real
+#     place_opt (verify) before it is called better. -->
 def inst_paths(paths):
     out = {}
     for p, m in paths.items():
@@ -2019,164 +2043,218 @@ def safe(m):
     return re.sub(r"[^A-Za-z0-9_]", "_", m)
 
 
-def level_ns(d, m, note):
-    return argparse.Namespace(dir=d, module=m, tree="", note=note)
+def module_levels(insts, m):
+    """the audit cuts that make m's child blocks rows: one below each depth
+    m is instantiated at (the top: level 1)"""
+    return sorted({(p.count("/") + 1 if p else 0) + 1 for p in insts.get(m, [""])})
 
 
-def walk_try(d, a, m, c, noise, level, k):
-    """one screened move tried for real: the patch line into the targets, M's
-    level placed again.  Returns (verdict, gain, after)."""
-    s = load(d)
-    before = s["levels"][m]["after"]
-    bak = os.path.join(d, "walk", f"{safe(m)}_r{k}_{c['tag']}.targets_before.tsv")
-    shutil.copy(s["targets"], bak)
-    key = tuple(c["line"].split("\t")[:2])
-    keep = [l.rstrip("\n") for l in open(s["targets"]) if l.strip() and tuple(l.split("\t")[:2]) != key]
-    open(s["targets"], "w").write("\n".join(keep + [c["line"]]) + "\n")
-    what = f"{c['block']}{' (own logic)' if c['own'] else ''}"
-    log(d, f"   try {m} r{k} {c['tag']}: {what} -> {c['line'].replace(chr(9), ' ')} (screened {c['gain'] * 100:+.2f}%)")
-    t0 = time.time()
-    if cmd_level(level_ns(d, m, f"walk try {c['tag']}")):
-        shutil.copy(bak, s["targets"])
-        return "invalid", 0.0, before
-    s = load(d)
-    after = s["levels"][m]["after"]
-    gain = (after["tns"] - before["tns"]) / abs(before["tns"]) if before["tns"] else 0.0
-    verdict = "accepted" if gain > 2 * noise else ("rejected" if gain < -noise else "noise")
-    log(d, f"   {verdict}: TNS {before['tns']:.1f} -> {after['tns']:.1f} ({gain * 100:+.2f}%, noise {noise * 100:.2f}%)")
-    if verdict != "accepted":
-        #<!-- the same targets give the same layout: M placed again from the
-        #     old file is M as it was -->
-        shutil.copy(bak, s["targets"])
-        if cmd_level(level_ns(d, m, f"walk put back {c['tag']}")) == 0:
-            back = load(d)["levels"][m]["after"]
-            log(d, f"   put back: TNS {back['tns']:.1f} (before the try {before['tns']:.1f})")
-    f = fingerprints(s)
-    om = f.get(m, {})
-    owner = {x: om[x] for x in ("fingerprint", "cells", "own_cells", "children", "copies", "depth", "port_bits",
-                                "pins_per_cell") if x in om} or {"fingerprint": "m" + "0" * 16, "cells": 0, "depth": 0}
-    kb_add(s, [{"record": "trial", "session": s["session"], "trial": f"walk_{safe(m)}_r{k}_{c['tag']}",
-                "owner_kind": "arrangement", "owner": owner,
-                "action": {"type": "arrange", "params": {"source": "walk", "level": level, "own_logic": c["own"],
-                                                         "pull_um": round(c["pull_um"], 1), "coherence": round(c["coherence"], 3),
-                                                         "deficit_ns": round(c["deficit_ns"], 1), "frac": a.frac,
-                                                         "screened_gain": round(c["gain"], 4)}},
-                "before": before, "after": after, "seconds": round(time.time() - t0), "verdict": verdict,
-                "note": "plan_place walk"}])
-    return verdict, gain, after
+def move_rows(c, frames):
+    """the audit rows a move is meant to fix: its block in every copy of the
+    module that holds it (an own region: every instance of the module)"""
+    holders = sorted(q for q, f in frames.items() if f[0] == frames[c["holder"]][0]) or [c["holder"]]
+    if c["child"] == "*":
+        return holders
+    return [(q + "/" if q else "") + c["child"] for q in holders]
 
 
-def walk_block(d, a, m, mods, paths, insts, live):
-    s = load(d)
-    rec = {"tries": [], "rounds": [], "torn": []}
-    depth = max((p.count("/") + 1 if p else 0) for p in insts.get(m, [""]))
-    level = depth + 1
-    kids = sorted(set(mods[m]["kids"].values()))
-    log(d, f"walk {m}: depth {depth}, {mods[m]['cells']:,} cells, {len(kids)} child module(s)")
-    if m not in s["levels"]:
-        if cmd_level(level_ns(d, m, "walk")):
-            return 1
+def read_moves(path):
+    """a moves file as {INST cell: (x, y)} and the SHIFTs that are not zero"""
+    cells, shifts = {}, []
+    try:
+        fh = open(path)
+    except OSError:
+        return cells, shifts
+    for l in fh:
+        f = l.split()
+        if len(f) == 4 and f[0] == "INST":
+            cells[f[1]] = (f[2], f[3])
+        elif len(f) == 4 and f[0] == "SHIFT" and (f[2] != "0" or f[3] != "0"):
+            shifts.append(f[1])
+    return cells, shifts
+
+
+def walk_same(d, s):
+    """the top placed again with nothing changed must give what it gave:
+    the same timing, and no cell anywhere else.  None, or what differs."""
+    top = s["top"]
+    if top not in s["levels"]:
+        if place_levels(d, [top], "walk"):
+            return "the top could not be placed"
         s = load(d)
-    noise = a.noise
-    if not a.no_control:
-        base = s["levels"][m]["after"]["tns"]
-        if cmd_level(level_ns(d, m, "walk control")):
-            return 1
-        s = load(d)
-        again = s["levels"][m]["after"]["tns"]
-        noise = max(abs(again - base) / abs(base) if base else 0.0, a.noise)
-        log(d, f"   control: {m} placed again, nothing changed: TNS {base:.1f} -> {again:.1f}; noise {noise * 100:.2f}%")
-    rec["noise"] = noise
-    rec["start"] = s["levels"][m]["after"]
+    first = s["levels"][top]
+    if place_levels(d, [top], "walk: the same placement again"):
+        return "the top could not be placed again"
+    again = load(d)["levels"][top]
+    a, _ = read_moves(f"{d}/{first['tag']}.moves")
+    b, shifts = read_moves(f"{d}/{again['tag']}.moves")
+    moved = [n for n, xy in b.items() if a.get(n, xy) != xy] + [n for n in b if n not in a and a]
+    why = []
+    if abs(again["after"]["tns"] - first["after"]["tns"]) > 1e-6:
+        why.append(f"TNS {first['after']['tns']:.1f} then {again['after']['tns']:.1f}")
+    if moved or shifts:
+        why.append(" and ".join(x for x in (f"{len(moved):,} cell(s)" if moved else "",
+                                             f"{len(shifts):,} block(s)" if shifts else "") if x) +
+                   f" somewhere else, e.g. {(moved or shifts)[0]}")
+    return "; ".join(why) or None
+
+
+def walk_wave(d, a, n, wave, mods, paths, insts, live):
+    s = load(d)
+    log(d, f"wave {n}: " + ", ".join(f"{m} ({mods[m]['cells']:,} cells)" for m in wave))
+    new = [m for m in wave if m not in s["levels"]]
+    if new and place_levels(d, new, f"walk wave {n}"):
+        return 1
+    s = load(d)
     dbu = audit_dbu(d, s, a.dbu)
     if not dbu:
         log(d, "refused: no DBU -- no moves file in the plan; give --dbu"); return 1
     dirs = s.get("blocks_dirs", [d])
-    opts = f" -level {level}" + (f" -skip {a.skip}" if a.skip else "")
-    charges, tns0 = None, 0.0
-    for k in range(a.rounds):
-        s = load(d)
-        prefix = f"{d}/walk/{safe(m)}_r{k}"
-        rep = audit_reply(pq(s, f"audit {prefix}{opts}"))
+    skip = f" -skip {a.skip}" if a.skip else ""
+    start = now(s)
+    rec = {"wave": n, "modules": wave, "start": start, "moves": [], "torn": []}
+    frames = block_frames(dirs, s["top"])
+    charges = {m: {} for m in wave}
+    levels = sorted({L for m in wave for L in module_levels(insts, m)})
+    rows_before, here, seen = {}, {}, set()
+    for L in levels:
+        prefix = f"{d}/walk/w{n}_L{L}"
+        rep = audit_reply(pq(s, f"audit {prefix} -level {L}{skip}"))
         blocks, _ = audit_tables(prefix)
-        if charges is None:
-            charges, tns0 = walk_charges(blocks, paths, m), rep.get("tns", 0.0)
-        frames = block_frames(dirs, s["top"])
-        cands, torn, _ = audit_candidates(blocks, frames, dirs, s["top"], level, s["targets"],
+        rows_before[L] = {b["block"]: b["deficit_ns"] for b in blocks}
+        at = [m for m in wave if L in module_levels(insts, m)]
+        for m in at:
+            for c, v in walk_charges(blocks, paths, m).items():
+                charges[m][c] = charges[m].get(c, 0.0) + v
+        cands, torn, _ = audit_candidates(blocks, frames, dirs, s["top"], L, s["targets"],
                                           a.frac, a.min_coherence, a.min_pull)
-        #<!-- M's own layout only: a move of a block deeper down is that
-        #     block's parent's decision, taken when the walk gets there.  One
-        #     move per (module, block): the copies of M share one layout. -->
-        mine, seen = [], set()
+        held = 0
         for c in cands:
-            if c["module"] == m and (c["module"], c["child"]) not in seen:
-                seen.add((c["module"], c["child"])); mine.append(c)
-        here = []
-        for c in mine:
+            key = (c["module"], c["child"])
+            if c["module"] not in at or key in seen:
+                continue
+            seen.add(key)
             t = target_of(s["targets"], c["module"], c["child"])
-            if not (t and abs(t[0] - c["fx"]) < 5e-5 and abs(t[1] - c["fy"]) < 5e-5):
-                here.append(c)
+            if t and abs(t[0] - c["fx"]) < 5e-5 and abs(t[1] - c["fy"]) < 5e-5:
+                held += 1; continue
+            c["level"] = L
+            here.setdefault(c["module"], []).append(c)
         cl = rep.get("classes", {})
-        log(d, f"   audit r{k} level {level}: TNS {rep.get('tns', 0):.1f}; " +
+        log(d, f"   audit level {L}: TNS {rep.get('tns', 0):.1f}; " +
                ", ".join(f"{x} {cl[x]['tns']:.1f}" for x in ("logic", "far", "compact", "detour") if x in cl) +
-               f"; {len(here)} move(s) of {m}'s layout" +
-               (f" ({len(mine) - len(here)} already in the plan)" if len(mine) > len(here) else ""))
-        if k == 0:
-            for b in [b for b in torn if paths.get(parent_path(b["block"])) == m][:a.torn]:
-                rec["torn"].append({x: b[x] for x in ("block", "coherence", "deficit_ns", "self_far")})
-                log(d, f"   torn: {b['block']} coherence {b['coherence']:.2f}, {b['deficit_ns']:.1f} ns, "
-                       f"self_far {b['self_far']:,} -- {'reshape' if b['self_far'] else 'split'} it, do not move it")
-        rnd = {"round": k, "prefix": prefix, "level": level, "audit": rep, "candidates": []}
-        if not here:
-            rec["rounds"].append(rnd)
-            log(d, f"   {m}: nothing left to move"); break
-        screened, _ = audit_screen(d, s, here[:a.screen], frames, dbu, prefix, opts, rnd,
-                                   f"   {m} r{k}: screening {min(len(here), a.screen)} move(s)")
-        kept = False
-        for c in screened[:a.per_round]:
-            verdict, gain, after = walk_try(d, a, m, c, noise, level, k)
-            for x in rnd["candidates"]:
-                if x["tag"] == c["tag"]:
-                    x["verdict"], x["tried_gain"] = verdict, gain
-            rec["tries"].append({"round": k, "block": c["block"], "own": c["own"], "line": c["line"],
-                                 "screened_gain": c["gain"], "gain": gain, "verdict": verdict, "tns": after["tns"]})
-            if verdict == "accepted":
-                kept = True; break
-        rec["rounds"].append(rnd)
-        if not screened:
-            log(d, f"   {m}: no screened move improves TNS"); break
-        if not kept:
-            log(d, f"   {m}: nothing kept this round"); break
-    s = load(d)
-    rec["end"] = s["levels"][m]["after"]
-    total = abs(tns0) or 1.0
-    q, sk = [], {}
-    for c in kids:
-        if c not in live:
+               f"; {sum(len(here.get(m, [])) for m in at)} move(s) of {', '.join(at)}" +
+               (f" ({held} already in the plan)" if held else ""))
+        for b in [b for b in torn if paths.get(parent_path(b["block"])) in at][:a.torn]:
+            rec["torn"].append({x: b[x] for x in ("block", "coherence", "deficit_ns", "self_far")})
+            log(d, f"   torn: {b['block']} coherence {b['coherence']:.2f}, {b['deficit_ns']:.1f} ns, "
+                   f"self_far {b['self_far']:,} -- {'reshape' if b['self_far'] else 'split'} it, do not move it")
+    # screen: rigid on the server, seconds each, a module's best --screen
+    chosen = []
+    for m in wave:
+        cs = here.get(m, [])[:a.screen]
+        if not cs:
             continue
-        share = (charges or {}).get(c, 0.0) / total
-        if not mods[c]["kids"]:
-            sk[c] = "a leaf: no child blocks to arrange"
-        elif mods[c]["cells"] < a.min_cells:
-            sk[c] = f"{mods[c]['cells']:,} cells, under --min_cells {a.min_cells:,}"
-        elif share < a.min_share:
-            sk[c] = f"{share * 100:.1f}% of the deficit, under --min_share {a.min_share * 100:.1f}%"
-        else:
-            q.append((share, c))
-    q.sort(key=lambda x: (-x[0], x[1]))
+        L = cs[0]["level"]
+        rnd = {"candidates": []}
+        screened, _ = audit_screen(d, s, cs, frames, dbu, f"{d}/walk/w{n}_{safe(m)}", f" -level {L}{skip}", rnd,
+                                   f"   {m}: screening {len(cs)} move(s)")
+        if not screened:
+            log(d, f"   {m}: no screened move improves TNS")
+        took = set()
+        for c in screened:
+            if len(took) < a.per_module and c["child"] not in took:
+                took.add(c["child"]); chosen.append(c)
+    if chosen:
+        bak = os.path.join(d, "walk", f"w{n}.targets_before.tsv")
+        shutil.copy(s["targets"], bak)
+        old = {tuple(l.split("\t")[:2]): l.rstrip("\n") for l in open(bak) if l.strip()}
+        keys = {tuple(c["line"].split("\t")[:2]): c["line"] for c in chosen}
+        keep = [l.rstrip("\n") for l in open(bak) if l.strip() and tuple(l.split("\t")[:2]) not in keys]
+        open(s["targets"], "w").write("\n".join(keep + list(keys.values())) + "\n")
+        for c in chosen:
+            log(d, f"   move {c['block']}{' (own logic)' if c['own'] else ''} -> {c['line'].replace(chr(9), ' ')} "
+                   f"(screened {c['gain'] * 100:+.2f}%)")
+        changed = sorted({c["module"] for c in chosen})
+        t0 = time.time()
+        if place_levels(d, changed, f"walk wave {n}: {len(chosen)} move(s)"):
+            shutil.copy(bak, s["targets"])
+            return 1
+        s = load(d)
+        after = s["levels"][changed[0]]["after"]
+        rows_after = {}
+        for L in sorted({c["level"] for c in chosen}):
+            prefix = f"{d}/walk/w{n}_L{L}_after"
+            pq(s, f"audit {prefix} -level {L}{skip}")
+            rows_after[L] = {b["block"]: b["deficit_ns"] for b in audit_tables(prefix)[0]}
+        worse = after["tns"] < start["tns"] - 1e-6
+        dropped = []
+        for c in chosen:
+            rows = move_rows(c, frames)
+            db = sum(rows_before[c["level"]].get(r, 0.0) for r in rows)
+            da = sum(rows_after[c["level"]].get(r, 0.0) for r in rows)
+            verdict = "accepted" if da < db - 1e-9 and not worse else "rejected"
+            why = "its paths did not get better" if da >= db - 1e-9 else "the wave left the die worse" if worse else ""
+            log(d, f"   {verdict}: {c['block']}{' (own logic)' if c['own'] else ''}: its failing paths "
+                   f"{db:.1f} -> {da:.1f} ns" + (f" -- {why}" if verdict == "rejected" else ""))
+            if verdict != "accepted":
+                dropped.append(c)
+            rec["moves"].append({"module": c["module"], "block": c["block"], "own": c["own"], "line": c["line"],
+                                 "screened_gain": c["gain"], "deficit_before": db, "deficit_after": da,
+                                 "verdict": verdict})
+            fp = fingerprints(s).get(c["module"], {})
+            owner = {x: fp[x] for x in ("fingerprint", "cells", "own_cells", "children", "copies", "depth", "port_bits",
+                                        "pins_per_cell") if x in fp} or {"fingerprint": "m" + "0" * 16, "cells": 0, "depth": 0}
+            kb_add(s, [{"record": "trial", "session": s["session"], "trial": f"walk_w{n}_{safe(c['module'])}_{c['tag']}",
+                        "owner_kind": "arrangement", "owner": owner,
+                        "action": {"type": "arrange", "params": {"source": "walk", "level": c["level"], "own_logic": c["own"],
+                                                                 "pull_um": round(c["pull_um"], 1),
+                                                                 "coherence": round(c["coherence"], 3),
+                                                                 "deficit_ns": round(c["deficit_ns"], 1), "frac": a.frac,
+                                                                 "screened_gain": round(c["gain"], 4),
+                                                                 "paths_before_ns": round(db, 2), "paths_after_ns": round(da, 2)}},
+                        "before": start, "after": after, "seconds": round(time.time() - t0), "verdict": verdict,
+                        "note": "plan_place walk"}])
+        log(d, f"   wave {n}: TNS {start['tns']:.1f} -> {after['tns']:.1f}, {len(chosen) - len(dropped)} of {len(chosen)} kept")
+        if dropped:
+            #<!-- the same targets give the same layout: the modules placed
+            #     again from their old lines are as they were, with the kept
+            #     moves of the same module still in -->
+            dk = {tuple(c["line"].split("\t")[:2]) for c in dropped}
+            cur = [l.rstrip("\n") for l in open(s["targets"]) if l.strip() and tuple(l.split("\t")[:2]) not in dk]
+            open(s["targets"], "w").write("\n".join(cur + [old[k] for k in sorted(dk) if k in old]) + "\n")
+            if place_levels(d, sorted({c["module"] for c in dropped}), f"walk wave {n}: put back"):
+                return 1
+            back = load(d)["levels"][dropped[0]["module"]]["after"]
+            log(d, f"   put back {len(dropped)} move(s): TNS {back['tns']:.1f} (the wave started at {start['tns']:.1f})")
+    s = load(d)
+    rec["end"] = now(s)
+    total = abs(start["tns"]) or 1.0
     w = s["walkplan"]
-    w["blocks"][m] = rec
-    w["done"].append(m)
+    q, sk = [], {}
+    for m in wave:
+        for c in sorted(set(mods[m]["kids"].values())):
+            if c not in live or c in w["queue"] or any(c == x for _, x in q):
+                continue
+            share = charges[m].get(c, 0.0) / total
+            if not mods[c]["kids"]:
+                sk[c] = "a leaf: no child blocks to arrange"
+            elif mods[c]["cells"] < a.min_cells:
+                sk[c] = f"{mods[c]['cells']:,} cells, under --min_cells {a.min_cells:,}"
+            elif share < a.min_share:
+                sk[c] = f"{share * 100:.1f}% of the deficit, under --min_share {a.min_share * 100:.1f}%"
+            else:
+                q.append((share, c)); sk.pop(c, None)
+        w["blocks"][m] = {"wave": n, "start": start, "end": rec["end"],
+                          "moves": [x for x in rec["moves"] if x["module"] == m],
+                          "torn": [b for b in rec["torn"] if paths.get(parent_path(b["block"])) == m]}
+    q.sort(key=lambda x: (-x[0], x[1]))
+    w["waves"].append(rec)
+    w["done"] += [m for m in wave if m not in w["done"]]
     for share, c in q:
-        if c not in w["queue"]:
-            w["queue"].append(c)
-        w["skipped"].pop(c, None)
+        w["queue"].append(c); w["skipped"].pop(c, None)
     for c, why in sk.items():
-        if c not in w["queue"]:
-            w["skipped"][c] = why
+        w["skipped"][c] = why
     save(d, s)
-    kept = [t for t in rec["tries"] if t["verdict"] == "accepted"]
-    log(d, f"   {m} done: TNS {rec['start']['tns']:.1f} -> {rec['end']['tns']:.1f}, {len(rec['tries'])} tried, {len(kept)} kept")
     for share, c in q:
         log(d, f"   queued: {c} ({share * 100:.1f}% of the deficit)")
     for c, why in sorted(sk.items()):
@@ -2198,24 +2276,33 @@ def cmd_walk(a):
     mods, paths = structure(s["netlist"], s["top"])
     insts, live = inst_paths(paths), reachable(mods, s["top"])
     os.makedirs(os.path.join(d, "walk"), exist_ok=True)
-    s.setdefault("walkplan", {"queue": [s["top"]], "done": [], "skipped": {}, "blocks": {}})
+    w = s.setdefault("walkplan", {"queue": [s["top"]], "done": [], "skipped": {}, "blocks": {}})
+    w.setdefault("waves", [])
     save(d, s)
     t_end = time.time() + a.hours * 3600 if a.hours else None
-    log(d, f"walk: top down from {s['top']}; {a.rounds} round(s) a module, {a.per_round} tried a round; "
+    log(d, f"walk: top down from {s['top']}, a depth at a time; up to {a.per_module} move(s) a module; "
            f"children walked from {a.min_cells:,} cells and {a.min_share * 100:.1f}% of the deficit" +
            (f"; {a.hours} h" if a.hours else ""))
+    if not w.get("same"):
+        why = walk_same(d, s)
+        if why:
+            log(d, f"walk: stopped -- the top placed twice with nothing changed did not come out the same ({why}). "
+                   "A re-place must be deterministic before a move can be judged by it: find out why")
+            return 1
+        s = load(d); s["walkplan"]["same"] = True; save(d, s)
+        log(d, "   the top placed twice with nothing changed: the same layout and the same timing")
     while True:
         s = load(d); w = s["walkplan"]
         left = [m for m in w["queue"] if m not in w["done"]]
-        ready = [m for m in left if all(p in w["done"] for p in live if m in mods[p]["kids"].values())]
-        if not ready:
+        wave = [m for m in left if all(p in w["done"] for p in live if m in mods[p]["kids"].values())]
+        if not wave:
             log(d, "walk: done" if not left else
                 f"walk: stopped -- {', '.join(left)} wait(s) for a parent the walk did not plan")
             break
         if t_end and time.time() > t_end:
             log(d, f"walk: out of time; left: {', '.join(left)} (plan_place walk again goes on from here)")
             break
-        if walk_block(d, a, ready[0], mods, paths, insts, live):
+        if walk_wave(d, a, len(w["waves"]), wave, mods, paths, insts, live):
             return 1
     cmd_status(a)
     return 0
@@ -2260,6 +2347,8 @@ def photon_line(out):
 def predicted(s):
     """what the plan said it would gain: (start TNS, end TNS) of the session"""
     wp = s.get("walkplan")
+    if wp and wp.get("waves"):
+        return wp["waves"][0]["start"]["tns"], wp["waves"][-1]["end"]["tns"]
     if wp and wp.get("done"):
         start = wp["blocks"][wp["done"][0]]["start"]["tns"]
         return start, wp["blocks"][wp["done"][-1]]["end"]["tns"]
@@ -2962,17 +3051,24 @@ def cmd_status(a):
     wp = s.get("walkplan")
     if wp:
         print("walk:")
-        for m in wp["done"]:
-            r = wp["blocks"].get(m, {})
-            kept = [t for t in r.get("tries", []) if t["verdict"] == "accepted"]
-            print(f"   {m}: TNS {r['start']['tns']:.1f} -> {r['end']['tns']:.1f}, noise {r['noise'] * 100:.2f}%, "
-                  f"{len(r['tries'])} tried, {len(kept)} kept")
-            for t in r["tries"]:
-                print(f"      r{t['round']} {t['verdict']:<9} {t['gain'] * 100:+6.2f}% (screened {t['screened_gain'] * 100:+.2f}%)  "
-                      f"{t['line'].replace(chr(9), ' ')}")
+        for r in wp.get("waves", []):
+            kept = [x for x in r["moves"] if x["verdict"] == "accepted"]
+            print(f"   wave {r['wave']}: {', '.join(r['modules'])}: TNS {r['start']['tns']:.1f} -> {r['end']['tns']:.1f}, "
+                  f"{len(r['moves'])} moved, {len(kept)} kept")
+            for x in r["moves"]:
+                print(f"      {x['verdict']:<9} paths {x['deficit_before']:.1f} -> {x['deficit_after']:.1f} ns "
+                      f"(screened {x['screened_gain'] * 100:+.2f}%)  {x['line'].replace(chr(9), ' ')}")
             for b in r.get("torn", []):
                 print(f"      torn: {b['block']} coherence {b['coherence']:.2f}, {b['deficit_ns']:.0f} ns, "
                       f"self_far {b['self_far']:,} -> {'reshape' if b['self_far'] else 'split'}")
+        for m in wp["done"]:
+            r = wp["blocks"].get(m, {})
+            if "tries" not in r:
+                continue
+            #<!-- a walk from before the waves: a module at a time, with a noise -->
+            kept = [x for x in r["tries"] if x["verdict"] == "accepted"]
+            print(f"   {m}: TNS {r['start']['tns']:.1f} -> {r['end']['tns']:.1f}, noise {r['noise'] * 100:.2f}%, "
+                  f"{len(r['tries'])} tried, {len(kept)} kept")
         left = [m for m in wp["queue"] if m not in wp["done"]]
         if left:
             print("   still to walk: " + ", ".join(left))
@@ -3112,20 +3208,17 @@ def main():
     x = sp.add_parser("level"); x.add_argument("dir"); x.add_argument("module")
     x.add_argument("--tree", default="", help="the module's cut tree, written to plan.spec before placing")
     x.add_argument("--note", default=""); x.set_defaults(f=cmd_level)
-    x = sp.add_parser("walk", help="plan every level top down: each module placed, its own noise measured, the audit's "
-                                   "moves of its layout screened and tried, then its children")
+    x = sp.add_parser("walk", help="plan every level top down, a depth at a time: the audit's moves of each module's "
+                                   "layout screened, the best placed together, each kept if its failing paths got better")
     x.add_argument("dir")
-    x.add_argument("--rounds", type=int, default=2, help="rounds of audit, screen and try a module (default 2)")
-    x.add_argument("--per_round", type=int, default=2, help="screened moves tried in a round before giving up on it (default 2)")
-    x.add_argument("--screen", type=int, default=6, help="the best N moves screened on the server a round (default 6)")
+    x.add_argument("--per_module", type=int, default=2, help="screened moves of one module placed in its wave (default 2)")
+    x.add_argument("--screen", type=int, default=6, help="the best N moves of a module screened on the server (default 6)")
     x.add_argument("--frac", type=float, default=0.5, help="the part of the pull a move follows (default 0.5)")
     x.add_argument("--min_coherence", type=float, default=0.5, help="below it a block is torn: listed, not moved (default 0.5)")
     x.add_argument("--min_pull", type=float, default=10.0, help="the smallest pull worth a move, um (default 10)")
     x.add_argument("--min_cells", type=int, default=20000, help="a smaller child keeps the placer's arrangement (default 20000)")
     x.add_argument("--min_share", type=float, default=0.01,
                    help="a child with less of the audit's deficit under it is not walked (default 0.01)")
-    x.add_argument("--noise", type=float, default=0.002, help="the floor of a module's noise, as a fraction of TNS (default 0.002)")
-    x.add_argument("--no_control", action="store_true", help="no control re-place: the noise is --noise")
     x.add_argument("--hours", type=float, default=0, help="stop after this long; walk again goes on (default: no limit)")
     x.add_argument("--skip", default="", help="startpoint globs the audit leaves out, comma separated")
     x.add_argument("--torn", type=int, default=8, help="torn blocks listed a module (default 8)")

@@ -13,6 +13,14 @@ and answers the three things a level asks of it:
   write_moves [-all] -output <f>      the moves since the last write_moves
   shell echo DONE_<tag>               the line, into <plan dir>/session.log
 `exit`, or a minute with nothing to do, ends it.
+
+Two files in <plan dir> make it misbehave, for the walk's checks:
+  session_skew.tsv   <module> <child> <dfx> <dfy>: a block placed somewhere
+                     other than its line asks for (a line that is not where
+                     the block started), so a move the screen liked is placed
+                     wrong and makes its paths worse
+  session_drift      every placement of the top moves block C 1 um more: a
+                     re-place that is not deterministic
 """
 import os
 import re
@@ -65,6 +73,11 @@ for l in open(os.path.join(fix, "cells.tsv")):
     n, x, y = l.split()
     pos[n] = [float(x), float(y)]
 pending = []
+skew = {}
+if os.path.isfile(os.path.join(d, "session_skew.tsv")):
+    for l in open(os.path.join(d, "session_skew.tsv")):
+        f = l.split()
+        skew[(f[0], f[1])] = (float(f[2]), float(f[3]))
 
 
 def place(m, targets):
@@ -77,6 +90,12 @@ def place(m, targets):
     for (mm, c), xy in first.items():
         if mm == m and c not in want:
             want[c] = xy                  # no line: the placer's own place, as at the start
+    for c, xy in list(want.items()):
+        k = skew.get((m, c))
+        if k and xy != first.get((m, c)):
+            want[c] = (xy[0] + k[0], xy[1] + k[1])
+    if m == "top_m" and os.path.isfile(os.path.join(d, "session_drift")):
+        pending.append(f"SHIFT C {DBU} 0")
     for child, new in sorted(want.items()):
         f = [m, child]
         old = last.get((m, f[1]), new)

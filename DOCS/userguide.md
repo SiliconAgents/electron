@@ -737,39 +737,50 @@ layouts); `--screen_only` audits, picks and screens without re-placing.
 `--skip` leaves out startpoints the user rules out of scope; reset is not
 skipped by default — time it through a multicycle in the SDC instead.
 
-**`plan_place walk`** — every level planned, top down, in one pass:
+**`plan_place walk`** — every level planned, top down, a depth at a time:
 
 ```bash
 plan_place start <plan_dir> ... --no_place --graph synth_opt.sgraph
-plan_place walk <plan_dir> [--rounds 2] [--per_round 2] [--min_cells 20000] \
-    [--min_share 0.01] [--hours H] [--no_control] [--skip '<glob>']
+plan_place walk <plan_dir> [--per_module 2] [--screen 6] [--min_cells 20000] \
+    [--min_share 0.01] [--hours H] [--skip '<glob>']
 plan_place status <plan_dir>
 ```
 
 `level` keeps the order `hier_place_all` needs — a parent placed and
 committed before its children, since placing a module again re-places
 everything under it — but decides nothing; `audit` decides, but at one cut of
-the hierarchy. `walk` puts the two together. From the top, for each module:
+the hierarchy. `walk` puts the two together:
 
-1. its level is placed (`level`), and placed again with nothing changed: the
-   difference is that module's own noise (`--noise` is the floor);
-2. the audit is cut one level below it, and only the moves of that module's
-   own layout are kept — its child blocks and its own `*` region; a move the
-   plan already holds is not offered again;
-3. those are screened rigidly on the server, and the best `--per_round` tried:
-   the patch line into the targets, the module's level placed again and
-   sized; kept past twice its noise, otherwise the targets are put back and
-   the level placed again;
-4. rounds repeat until one keeps nothing; then its children are queued by the
-   audit's deficit under them. A leaf, a child under `--min_cells` cells or
-   under `--min_share` of the deficit keeps the placer's own arrangement and
-   is listed in `status` as not walked.
+0. Once, first: the top is placed twice with nothing changed. The two must
+   give the same layout and the same timing, or the walk stops — a re-place
+   that is not deterministic is a bug to find, not noise to measure. There is
+   no control run after that.
+1. A wave is every module whose parents are all done; the modules of a wave
+   sit in different subtrees. Their levels are placed in one session command
+   and timed once.
+2. The audit is cut one level below each (one audit per depth), and only the
+   moves of each module's own layout are kept — its child blocks and its own
+   `*` region; a move the plan already holds is not offered again.
+3. Each is screened rigidly on the server (seconds), and the best
+   `--per_module` of each module that the screen says help are written into
+   the targets together. The changed modules are placed again — one re-place
+   and one timing for the whole wave.
+4. Each move is judged on the failing paths it was meant to fix: the audit's
+   deficit on its block, in every copy, before and after. It is kept if that
+   fell. If the wave left the die's TNS worse, nothing is kept. A move not
+   kept has its targets line put back and its module placed once more.
+5. Each module's children are queued by the audit's deficit under them. A
+   leaf, a child under `--min_cells` cells or under `--min_share` of the
+   deficit keeps the placer's own arrangement and is listed in `status` as
+   not walked.
 
-A child waits until every module that holds it is done. `walk` stops at
-`--hours` and goes on from there when run again. It tries no ungroups: a
-dissolve that loses cannot be undone in the session. Each module is judged
-while the blocks below it are still unplaced, so confirm a walked plan with a
-real place_opt before calling it better — `verify`.
+A level is placed with the session's `--place_args` less `--unshare`
+(`hier_place_all` refuses it with `-only`): the copies of a module share its
+layout, as its targets lines do. `walk` stops at `--hours` and goes on from
+there when run again. It tries no ungroups: a dissolve that loses cannot be
+undone in the session. Each module is judged while the blocks below it are
+still unplaced, so confirm a walked plan with a real place_opt before calling
+it better — `verify`.
 
 **`plan_place verify`** — the plan judged by the flow, not the predictor:
 

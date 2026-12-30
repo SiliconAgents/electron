@@ -29,7 +29,7 @@ def load(ep):
     for l in open(os.path.join(FIX, "cells.tsv")):
         n, x, y = l.split()
         pos[n] = [float(x), float(y)]
-    return {"tns": -1000.0, "stack": [], "log": [], "pos": pos}
+    return {"tns": -1000.0, "stack": [], "log": [], "pos": pos, "gain": {}}
 
 
 def want():
@@ -50,9 +50,18 @@ def main():
         out.append(f"WNS -0.5000 TNS {st['tns']:.1f} violating 100")
     elif f[0] == "audit":
         prefix = f[1]
-        for k in ("blocks", "pairs"):
-            with open(os.path.join(FIX, f"audit.{k}.tsv"), "rb") as src, gzip.open(f"{prefix}.audit_{k}.tsv.gz", "wb") as dst:
-                shutil.copyfileobj(src, dst)
+        #<!-- a block's deficit falls by what the moves so far gained through
+        #     it: the walk judges a move by its own block's rows -->
+        with open(os.path.join(FIX, "audit.pairs.tsv"), "rb") as src, gzip.open(f"{prefix}.audit_pairs.tsv.gz", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        rows = open(os.path.join(FIX, "audit.blocks.tsv")).read().splitlines()
+        col = rows[0].split("\t").index("deficit_ns")
+        with gzip.open(f"{prefix}.audit_blocks.tsv.gz", "wt") as dst:
+            dst.write(rows[0] + "\n")
+            for r in rows[1:]:
+                x = r.split("\t")
+                x[col] = f"{float(x[col]) - st.get('gain', {}).get(x[0], 0.0):.2f}"
+                dst.write("\t".join(x) + "\n")
         t = st["tns"]
         out += [f"audit: 300 failing path(s), TNS {t:.1f} now; 0 left out; wire at 0.44 ps/um, repeaters out",
                 "  class        paths        TNS",
@@ -69,12 +78,15 @@ def main():
         out.append("room: no overlap")
     elif f[0] == "moveby" and f[1] == "undo":
         if st["stack"]:
-            t, pos = st["stack"].pop()
-            st["tns"] = t
-            st["pos"].update(pos)
+            e = st["stack"].pop()
+            st["tns"] = e[0]
+            st["pos"].update(e[1])
+            if len(e) > 2:
+                st["gain"] = e[2]
         out.append(f"moveby undo: 0 net(s) re-estimated; {len(st['stack'])} more to undo")
     elif f[0] == "moveby":
         w = want(); dbu = 1.0; delta = 0.0; nsh = ncel = 0; old = {}; own = {}
+        g0 = dict(st.setdefault("gain", {}))
         for l in open(f[1]):
             x = l.split()
             if x[0] == "DBU":
@@ -82,7 +94,9 @@ def main():
             elif x[0] == "SHIFT":
                 nsh += 1
                 wx, wy = w.get(("SHIFT", x[1]), (0.0, 0.0))
-                delta += (wx * float(x[2]) + wy * float(x[3])) / dbu
+                g = (wx * float(x[2]) + wy * float(x[3])) / dbu
+                delta += g
+                st["gain"][x[1]] = st["gain"].get(x[1], 0.0) + g
             elif x[0] == "INST" and x[1] in st["pos"]:
                 ncel += 1
                 n = x[1]; old[n] = list(st["pos"][n])
@@ -91,8 +105,10 @@ def main():
                 st["pos"][n] = [nx, ny]
         for p, mv in own.items():
             wx, wy = w.get(("OWN", p), (0.0, 0.0))
-            delta += wx * sum(m[0] for m in mv) / len(mv) + wy * sum(m[1] for m in mv) / len(mv)
-        st["stack"].append([st["tns"], old])
+            g = wx * sum(m[0] for m in mv) / len(mv) + wy * sum(m[1] for m in mv) / len(mv)
+            delta += g
+            st["gain"][p] = st["gain"].get(p, 0.0) + g
+        st["stack"].append([st["tns"], old, g0])
         t0 = st["tns"]; st["tns"] = round(t0 + delta, 6)
         out.append(f"moveby {f[1]}: {nsh} block shift(s) moving 0 instance(s), 0 scale(s) moving 0, {ncel} cell(s) placed; "
                    f"0 net(s) re-wired")

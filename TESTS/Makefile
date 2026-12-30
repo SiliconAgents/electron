@@ -280,23 +280,30 @@ nangate_plan_audit:
 	grep -qF "torn (reshape or split, not moved): B/B2 coherence 0.20, 80 ns, self_far 7 -> reshape; E coherence 0.30, 20 ns, self_far 0 -> split" $(PA)/status.out || { echo "nangate_plan_audit: status has no torn list"; exit 1; }
 	@echo "nangate_plan_audit: all expected results"
 
-# nangate_plan_walk: plan_place walk, top down, against the same stand-in
-# server and audit table as nangate_plan_audit, a stand-in session
+# nangate_plan_walk: plan_place walk, a depth at a time, against the same
+# stand-in server and audit table as nangate_plan_audit (its blocks' deficits
+# fall by what the moves gained through them), a stand-in session
 # (plan_audit/fake_session.py: places a level from the targets and writes the
 # moves) and a bjobs that says every job runs (plan_audit/bin).  The netlist
 # (plan_audit/netlist.v) puts mb (B1, B2) under the top with leaves ma, mc, me
 # and md (D1).  With --min_cells 2 --min_share 0.03:
-#   top_m  its control sets the noise at the floor (0.20%); of the audit's
-#          moves only A is the top's (B's own region and B/B1 are mb's): tried,
-#          +1.00%, kept; round 2 offers it again at the same place -- not tried
-#   queue  mb (16% of the deficit: B, B/B1, B/B2) walked; md (2.5%) not;
-#          ma, mc, me, and mb's B1/B2, leaves -- nothing to arrange
-#   mb     B/B1 screened -0.51%, not tried; B's own region +0.61%, kept
+#   same   the top placed twice with nothing changed: the same; walk goes on
+#   wave 0 top_m: of the audit's moves only A is the top's (B's own region and
+#          B/B1 are mb's); A's paths 100 -> 90 ns, kept.  mb queued (16% of
+#          the deficit: B, B/B1, B/B2); md (2.5%) not; ma, mc, me leaves
+#   wave 1 mb: B/B1 screened -0.51%, not placed; B's own region 30 -> 24 ns,
+#          kept; mb1, mb2 leaves
 #   torn   E at the top, B/B2 at mb: listed, never moved
-# The same walk again finds nothing to do.  Then a second plan with --noise
-# 0.008 and --no_control: both tries fall inside the noise, so the targets go
-# back to the fixture's and each level is placed back (TNS -1000 again).
-# A plan not started with --no_place is refused.  About 40 s, no LSF.
+# No control re-place anywhere.  The same walk again finds nothing to do.
+# Then three more plans:
+#   _two   --min_share 0.02 and the session placed with --unshare: md is
+#          queued too, wave 1 places mb and md in one session command, and
+#          no level passes --unshare (hier_place_all refuses it with -only)
+#   _back  the session places A 20% of the top's width off its line: A's
+#          paths 100 -> 110 ns, rejected, its line put back and the top placed
+#          again (TNS -1000); mb's move still kept (-994)
+#   _drift every placement of the top moves C: the walk stops before wave 0
+# A plan not started with --no_place is refused.  About 90 s, no LSF.
 # PLAN_PLACE=<an older plan_place> runs the same checks on it (the control).
 PW = workarea/plan_walk
 PW_SETUP = rm -rf $(1) ; mkdir -p $(1)/kb ; cp plan_audit/block_targets.tsv $(1)/plan.block_targets.tsv ; \
@@ -304,55 +311,71 @@ PW_SETUP = rm -rf $(1) ; mkdir -p $(1)/kb ; cp plan_audit/block_targets.tsv $(1)
 	: > $(1)/cmd ; : > $(1)/session.log ; touch $(1)/photon.ep ; \
 	printf '{"dir": "%s", "top": "top_m", "netlist": "%s/plan_audit/netlist.v", "kb": "%s/kb", "ep": "%s/photon.ep", "pyspark": "%s/plan_audit/pyspark", "electron": "$(ELECTRON)", "spec": "%s/plan.spec", "targets": "%s/plan.block_targets.tsv", "place_args": "-block_targets %s/plan.block_targets.tsv", "session_job": "1", "session": "plan-test", "tries": [], "ungrouped": [], "walk": %s, "levels": {}, "stale": {}, "order": [], "baseline": {"wns": -0.5, "tns": -1000.0, "violating": 100}}\n' \
 	  $(CURDIR)/$(1) $(CURDIR) $(CURDIR)/$(1) $(CURDIR)/$(1) $(CURDIR) $(CURDIR)/$(1) $(CURDIR)/$(1) $(CURDIR)/$(1) $(2) > $(1)/state.json
-PW_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
+PW_WALK = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
 	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) walk $(1) --min_cells 2 --min_share 0.03 --skip 'rst_n*' $(2) > $(1)/$(3).out 2>&1 ; rc=$$? ; \
-	kill $$fs 2>/dev/null ; test $$rc = 0 || { echo "nangate_plan_walk: walk failed"; cat $(1)/$(3).out; exit 1; }
+	kill $$fs 2>/dev/null
+PW_RUN = $(PW_WALK) ; test $$rc = 0 || { echo "nangate_plan_walk: walk failed"; cat $(1)/$(3).out; exit 1; }
 PW_EXPECT = grep -qF -- "$(2)" $(1)/plan.log || { echo "nangate_plan_walk: expected \"$(2)\" in $(1)/plan.log"; exit 1; }
+PW_TNS = python3 -c "import json,sys; s=json.load(open('$(1)/photon.ep.fake.json')); sys.exit(0 if s['tns'] == $(2) else 'nangate_plan_walk: $(1): server at %s, not $(2)' % s['tns'])"
 nangate_plan_walk:
 	$(call PW_SETUP,$(PW)_no,false)
 	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) walk $(PW)_no > $(PW)_no/refuse.out 2>&1 ; true
 	grep -q "refused: walk plans the levels top down from an unplaced design" $(PW)_no/refuse.out || { echo "nangate_plan_walk: a plan with no level walk was not refused"; cat $(PW)_no/refuse.out; exit 1; }
 	$(call PW_SETUP,$(PW),true)
 	$(call PW_RUN,$(PW),,walk)
-	$(call PW_EXPECT,$(PW),control: top_m placed again$(COMMA) nothing changed: TNS -1000.0 -> -1000.0; noise 0.20%)
-	$(call PW_EXPECT,$(PW),audit r0 level 1: TNS -1000.0)
+	$(call PW_EXPECT,$(PW),the top placed twice with nothing changed: the same layout and the same timing)
+	$(call PW_EXPECT,$(PW),wave 0: top_m (12 cells))
+	$(call PW_EXPECT,$(PW),audit level 1: TNS -1000.0)
 	$(call PW_EXPECT,$(PW),torn: E coherence 0.30$(COMMA) 20.0 ns$(COMMA) self_far 0 -- split it$(COMMA) do not move it)
-	$(call PW_EXPECT,$(PW),top_m r0: screening 1 move(s) from TNS -1000.0)
-	$(call PW_EXPECT,$(PW),try top_m r0 c0: A -> top_m A 0.3000 0.5000 h=0.2 (screened +1.00%))
-	$(call PW_EXPECT,$(PW),accepted: TNS -1000.0 -> -990.0 (+1.00%$(COMMA) noise 0.20%))
-	$(call PW_EXPECT,$(PW),0 move(s) of top_m's layout (1 already in the plan))
+	$(call PW_EXPECT,$(PW),top_m: screening 1 move(s) from TNS -1000.0)
+	$(call PW_EXPECT,$(PW),move A -> top_m A 0.3000 0.5000 h=0.2 (screened +1.00%))
+	$(call PW_EXPECT,$(PW),accepted: A: its failing paths 100.0 -> 90.0 ns)
+	$(call PW_EXPECT,$(PW),wave 0: TNS -1000.0 -> -990.0$(COMMA) 1 of 1 kept)
 	$(call PW_EXPECT,$(PW),queued: mb (16.0% of the deficit))
 	$(call PW_EXPECT,$(PW),not walked: md: 2.5% of the deficit$(COMMA) under --min_share 3.0%)
 	$(call PW_EXPECT,$(PW),not walked: ma: a leaf: no child blocks to arrange)
-	$(call PW_EXPECT,$(PW),walk mb: depth 1$(COMMA) 5 cells$(COMMA) 2 child module(s))
-	$(call PW_EXPECT,$(PW),audit r0 level 2: TNS -990.0)
+	$(call PW_EXPECT,$(PW),wave 1: mb (5 cells))
+	$(call PW_EXPECT,$(PW),audit level 2: TNS -990.0)
 	$(call PW_EXPECT,$(PW),torn: B/B2 coherence 0.20$(COMMA) 80.0 ns$(COMMA) self_far 7 -- reshape it$(COMMA) do not move it)
 	$(call PW_EXPECT,$(PW),screen c0 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -990.0 -> -995.0 (-0.51%))
-	$(call PW_EXPECT,$(PW),accepted: TNS -990.0 -> -984.0 (+0.61%$(COMMA) noise 0.20%))
-	$(call PW_EXPECT,$(PW),mb: no screened move improves TNS)
+	$(call PW_EXPECT,$(PW),accepted: B (own logic): its failing paths 30.0 -> 24.0 ns)
+	$(call PW_EXPECT,$(PW),wave 1: TNS -990.0 -> -984.0$(COMMA) 1 of 1 kept)
 	$(call PW_EXPECT,$(PW),not walked: mb1: a leaf: no child blocks to arrange)
 	$(call PW_EXPECT,$(PW),walk: done)
-	! grep -q "walk m[acde]:\|walk mb[12]:\|did not come back\|put back" $(PW)/plan.log || { echo "nangate_plan_walk: walked a module it should not have, or a screen or try was not undone"; exit 1; }
+	test `grep -c "^[0-9:]* level " $(PW)/plan.log` = 5 || { echo "nangate_plan_walk: not five placements (top twice, top's move, mb, mb's move)"; grep "level " $(PW)/plan.log; exit 1; }
+	! grep -q "wave [0-9]*: m[acde] \|wave [0-9]*: mb[12]\|did not come back\|put back\|control\|noise" $(PW)/plan.log || { echo "nangate_plan_walk: walked a module it should not have, a screen was not undone, or a control ran"; exit 1; }
 	LC_ALL=C sort $(PW)/plan.block_targets.tsv > $(PW)/targets.sorted
 	printf 'mb\t*\t0.6000\t0.6875\nmb\tB1\t0.25\t0.125\ntop_m\tA\t0.3000\t0.5000\th=0.2\ntop_m\tB\t0.70\t0.50\ntop_m\tC\t0.20\t0.80\n' | cmp -s - $(PW)/targets.sorted || { echo "nangate_plan_walk: the plan's targets"; cat $(PW)/plan.block_targets.tsv; exit 1; }
-	python3 -c "import json,sys; s=json.load(open('$(PW)/photon.ep.fake.json')); a=[c for c in s['log'] if c.startswith('audit')]; \
-	  t=[c for c in a if '/top_m_' in c]; m=[c for c in a if '/mb_' in c]; \
-	  sys.exit(0 if s['tns'] == -984.0 and len(t) == 3 and len(m) == 5 and all(c.endswith(' -level 1 -skip rst_n*') for c in t) and all(c.endswith(' -level 2 -skip rst_n*') for c in m) else 'server state ' + repr((s['tns'], a)))"
-	test `grep -c '"source": "walk"' $(PW)/kb/trials.jsonl` = 2 || { echo "nangate_plan_walk: the knowledge base has not the two kept moves"; exit 1; }
+	$(call PW_TNS,$(PW),-984.0)
+	test `grep -c '"source": "walk"' $(PW)/kb/trials.jsonl` = 2 -a `grep -c '"paths_after_ns"' $(PW)/kb/trials.jsonl` = 2 || { echo "nangate_plan_walk: the knowledge base has not the two kept moves"; exit 1; }
 	python3 $(PLAN_PLACE) status $(PW) > $(PW)/status.out
-	grep -qF "top_m: TNS -1000.0 -> -990.0, noise 0.20%, 1 tried, 1 kept" $(PW)/status.out || { echo "nangate_plan_walk: status has no line for the top"; exit 1; }
-	grep -qF "r0 accepted   +0.61% (screened +0.61%)  mb * 0.6000 0.6875" $(PW)/status.out || { echo "nangate_plan_walk: status has no line for mb's try"; exit 1; }
+	grep -qF "wave 0: top_m: TNS -1000.0 -> -990.0, 1 moved, 1 kept" $(PW)/status.out || { echo "nangate_plan_walk: status has no line for wave 0"; cat $(PW)/status.out; exit 1; }
+	grep -qF "accepted  paths 30.0 -> 24.0 ns (screened +0.61%)  mb * 0.6000 0.6875" $(PW)/status.out || { echo "nangate_plan_walk: status has no line for mb's move"; cat $(PW)/status.out; exit 1; }
 	grep -qF "not walked: md: 2.5% of the deficit, under --min_share 3.0%" $(PW)/status.out || { echo "nangate_plan_walk: status has no skipped list"; exit 1; }
 	$(call PW_RUN,$(PW),,again)
-	test `grep -c "^[0-9:]* walk top_m:" $(PW)/plan.log` = 1 -a `grep -c "walk: done" $(PW)/plan.log` = 2 || { echo "nangate_plan_walk: walking a finished plan again did something"; exit 1; }
+	test `grep -c "^[0-9:]* wave 0:" $(PW)/plan.log` = 1 -a `grep -c "walk: done" $(PW)/plan.log` = 2 -a `grep -c "^[0-9:]* level " $(PW)/plan.log` = 5 || { echo "nangate_plan_walk: walking a finished plan again did something"; exit 1; }
+	$(call PW_SETUP,$(PW)_two,true)
+	sed -i 's/"place_args": "/"place_args": "--unshare -jobs 16 /' $(PW)_two/state.json
+	$(call PW_RUN,$(PW)_two,--min_share 0.02,walk)
+	! grep -q -- "--unshare" $(PW)_two/step_L*.tcl || { echo "nangate_plan_walk: a level was placed with --unshare (refused with -only)"; exit 1; }
+	$(call PW_EXPECT,$(PW)_two,wave 1: mb (5 cells)$(COMMA) md (2 cells))
+	grep -l "hier_place_all -only mb " $(PW)_two/step_L*.tcl | xargs grep -l "hier_place_all -only md " | grep -q . || { echo "nangate_plan_walk: mb and md not placed in one session command"; exit 1; }
+	$(call PW_TNS,$(PW)_two,-984.0)
 	$(call PW_SETUP,$(PW)_back,true)
-	$(call PW_RUN,$(PW)_back,--noise 0.008 --no_control,walk)
-	! grep -q "control:" $(PW)_back/plan.log || { echo "nangate_plan_walk: --no_control ran a control"; exit 1; }
-	$(call PW_EXPECT,$(PW)_back,noise: TNS -1000.0 -> -990.0 (+1.00%$(COMMA) noise 0.80%))
-	$(call PW_EXPECT,$(PW)_back,noise: TNS -1000.0 -> -994.0 (+0.60%$(COMMA) noise 0.80%))
-	test `grep -c "put back: TNS -1000.0 (before the try -1000.0)" $(PW)_back/plan.log` = 2 || { echo "nangate_plan_walk: a try inside the noise was not put back"; exit 1; }
-	cmp -s plan_audit/block_targets.tsv $(PW)_back/plan.block_targets.tsv || { echo "nangate_plan_walk: the targets were not put back"; cat $(PW)_back/plan.block_targets.tsv; exit 1; }
-	python3 -c "import json,sys; s=json.load(open('$(PW)_back/photon.ep.fake.json')); sys.exit(0 if s['tns'] == -1000.0 else 'server at %s' % s['tns'])"
+	printf 'top_m\tA\t-0.2\t0\n' > $(PW)_back/session_skew.tsv
+	$(call PW_RUN,$(PW)_back,,walk)
+	$(call PW_EXPECT,$(PW)_back,rejected: A: its failing paths 100.0 -> 110.0 ns -- its paths did not get better)
+	$(call PW_EXPECT,$(PW)_back,wave 0: TNS -1000.0 -> -1010.0$(COMMA) 0 of 1 kept)
+	$(call PW_EXPECT,$(PW)_back,put back 1 move(s): TNS -1000.0 (the wave started at -1000.0))
+	$(call PW_EXPECT,$(PW)_back,accepted: B (own logic): its failing paths 30.0 -> 24.0 ns)
+	grep -qxF "$$(printf 'top_m\tA\t0.20\t0.50\th=0.2')" $(PW)_back/plan.block_targets.tsv || { echo "nangate_plan_walk: A's line was not put back"; cat $(PW)_back/plan.block_targets.tsv; exit 1; }
+	$(call PW_TNS,$(PW)_back,-994.0)
+	test `grep -c '"verdict": "rejected"' $(PW)_back/kb/trials.jsonl` = 1 || { echo "nangate_plan_walk: the rejected move is not in the knowledge base"; exit 1; }
+	$(call PW_SETUP,$(PW)_drift,true)
+	touch $(PW)_drift/session_drift
+	$(call PW_WALK,$(PW)_drift,,walk) ; test $$rc != 0 || { echo "nangate_plan_walk: a session that is not deterministic was walked"; exit 1; }
+	$(call PW_EXPECT,$(PW)_drift,did not come out the same (1 block(s) somewhere else$(COMMA) e.g. C))
+	! grep -q "wave 0" $(PW)_drift/plan.log || { echo "nangate_plan_walk: walked on after the determinism check failed"; exit 1; }
 	@echo "nangate_plan_walk: all expected results"
 
 # nangate_plan_verify: plan_place verify on nangate_plan_walk's plan.  The
