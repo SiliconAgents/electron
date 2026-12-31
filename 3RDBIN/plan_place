@@ -546,6 +546,11 @@ cd {d} && apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /pro
 
 
 def kb_design(s):
+    #<!-- a tile's own kb/ (the kit makes the directory, not the KB): set it
+    #     up first, or "design" finds no salt, prints nothing, and every record
+    #     of the session is refused for an empty design hash -->
+    if not os.path.exists(os.path.join(s["kb"], "private", "salt")):
+        sh(f"{HERE}/placement_kb init {shlex.quote(s['kb'])}")
     return sh(f"{HERE}/placement_kb design {shlex.quote(s['top'])} --kb {s['kb']}").stdout.strip()
 
 

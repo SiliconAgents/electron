@@ -506,6 +506,18 @@ nangate_plan_blocks:
 	grep -qP "^\(top\)\tA\tB\t10\t30.0\t.*\tregs$$" $(PB)_thru/blocks/b2.blend.tsv && grep -qP "^\(top\)\tA\tB\t4\t12.0\t.*\tthrough$$" $(PB)_thru/blocks/b2.blend.tsv || { echo "nangate_plan_blocks: --through blend did not keep regs and through apart"; cat $(PB)_thru/blocks/b2.blend.tsv; exit 1; }
 	@echo "nangate_plan_blocks: all expected results"
 
+# plan_kb_init: a plan session's knowledge base is the tile's kb/ directory,
+# which the kit makes empty.  plan_place sets it up on first use (salt,
+# sessions, trials); before, "placement_kb design" found no salt and every
+# record of the session was refused for an empty design hash.
+PKB = workarea/plan_kb_init
+plan_kb_init:
+	rm -rf $(PKB) ; mkdir -p $(PKB)/kb
+	cd $(PKB) && python3 -c "import importlib.machinery as m, types; f='$(PLAN_PLACE)'; p = types.ModuleType('pp'); p.__file__ = f; m.SourceFileLoader('pp', f).exec_module(p); print(p.kb_design({'top': 'top_m', 'kb': 'kb'}))" > design.out 2>&1
+	grep -qE "^d[0-9a-f]{16}$$" $(PKB)/design.out || { echo "plan_kb_init: no design hash from an empty kb/"; cat $(PKB)/design.out; exit 1; }
+	test -s $(PKB)/kb/private/salt -a -f $(PKB)/kb/trials.jsonl || { echo "plan_kb_init: kb/ not set up"; ls -R $(PKB)/kb; exit 1; }
+	@echo "plan_kb_init: all expected results"
+
 PL = workarea/plan_loop
 PL_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
 	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) loop $(1) --min_cells 2 --min_share 0.03 $(2) > $(1)/loop.out 2>&1 ; rc=$$? ; \
@@ -1572,7 +1584,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  block_legalize_pairs nangate_block_pairs nangate_plan_blocks nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  plan_kb_init block_legalize_pairs nangate_block_pairs nangate_plan_blocks nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
