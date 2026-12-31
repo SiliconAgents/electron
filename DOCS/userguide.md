@@ -311,6 +311,42 @@ the Pareto front (overlap vs. HPWL). `hier_place` is deterministic for a given
 seed; a sweep of four seeds on a 16-block tile showed a 2.5× range in overlap
 and 8% in HPWL, with the two trading against each other.
 
+### Timing-driven block layout: `-block_pairs`
+
+```
+# on the Photon server of a placed design:
+blockpairs <prefix>.blockpairs.tsv
+# then:
+hier_place_all ... --legalize_blocks -block_pairs <prefix>.blockpairs.tsv
+```
+
+Photon's `blockpairs` charges every failing endpoint's TNS to the place its
+registers' hierarchies part: per parent, the pair of children holding the two
+ends (or the parent's own logic `*`, a port, or registers beyond it,
+`(out)`), with the registers' weighted centres. `-block_pairs` hands each
+module's rows to `3RDBIN/block_legalize` as `PAIR` and `PULL` lines (it
+implies `--legalize_blocks`):
+
+- two children: the distance between their centres is priced in the
+  legalizer's linear program, weighted by the TNS between them;
+- a child and the parent's own logic: a pair with the own-logic region if the
+  module keeps one (`*` in `-block_targets`), else a pull toward those
+  registers; a port or `(out)`: a pull toward them, the point moved into the
+  module's own frame;
+- the weights are scaled to `--pair_weight` (default 4) times the blocks'
+  target weights, so the block pass's positions, or a plan's, only break
+  ties;
+- the search changes a relation the program prices highest, and swaps a timed
+  block with one near its partner (two blocks across a ring cannot meet one
+  relation at a time), keeping a change only if the price falls.
+
+The legalizer's summary ends `timing: <pairs>, <pulls>, weighted distance
+<at the targets> -> <after>`. On a 2 x 2 of multipliers a heavy diagonal pair
+ends side by side (88 um -> 36 um apart); a module with no rows, and a run
+without `-block_pairs`, are laid out as before, byte for byte. The pulls'
+points come from the placement the table was timed on: re-time after a large
+change.
+
 ---
 
 ## 7. Synthesis — flat and hierarchical

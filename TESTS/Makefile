@@ -140,6 +140,51 @@ nangate_legalize_blocks:
 	@grep "INFO-ALG-LEGAL : 018" workarea/legalize_blocks.log | tail -1 | awk '{for (i = 1; i < NF; i++) if ($$i == "move") m = $$(i + 1)} END {if (m + 0 > 1.5) {print "nangate_legalize_blocks: legalize_flat moved cells " m " um on average, more than 1.5"; exit 1}}'
 	@echo "nangate_legalize_blocks: all expected results"
 
+# block_legalize_pairs: 3RDBIN/block_legalize with timing (PAIR / PULL lines).
+# Four blocks in a row; a heavy pair between the two ends must bring them
+# side by side (relations changed, the others go round), a pull must take
+# a block to its point, and with no timing lines -- or --pair_weight 0 -- the
+# result must be the target-only one, byte for byte (block_pairs/row.expect).
+# Seconds, no electron.
+BP_DIST = awk -v a=$(2) -v b=$(3) '$$2==a {ax=$$3+$$5/2; ay=$$4+$$6/2} $$2==b {bx=$$3+$$5/2; by=$$4+$$6/2} END {d=(ax>bx?ax-bx:bx-ax)+(ay>by?ay-by:by-ay); if (d > $(4)) {print "block_legalize_pairs: $(2)-$(3) centres " d " um apart in $(1), more than $(4)"; exit 1}}' workarea/block_pairs/$(1)
+block_legalize_pairs:
+	mkdir -p workarea/block_pairs
+	cd block_pairs ; for f in row row_pair row_pull ; do PATH=/usr/bin:$$PATH python3 $(ELECTRON)/3RDBIN/block_legalize $$f.tsv ../workarea/block_pairs/$$f.out > ../workarea/block_pairs/$$f.log 2>&1 || exit 1 ; done
+	cd block_pairs ; PATH=/usr/bin:$$PATH python3 $(ELECTRON)/3RDBIN/block_legalize row_pair.tsv ../workarea/block_pairs/row_pair0.out --pair_weight 0 > ../workarea/block_pairs/row_pair0.log 2>&1
+	@cmp -s workarea/block_pairs/row.out block_pairs/row.expect || { echo "block_legalize_pairs: no timing lines, but the layout differs from block_pairs/row.expect"; exit 1; }
+	@cmp -s workarea/block_pairs/row_pair0.out block_pairs/row.expect || { echo "block_legalize_pairs: --pair_weight 0, but the layout differs from block_pairs/row.expect"; exit 1; }
+	@grep -q "timing: 1 pair(s), 0 pull(s), weighted distance 700.0 at the targets" workarea/block_pairs/row_pair.log || { echo "block_legalize_pairs: no timing summary in row_pair.log"; exit 1; }
+	@grep -q " 0 overlap(s)" workarea/block_pairs/row_pair.log && grep -q " 0 overlap(s)" workarea/block_pairs/row_pull.log || { echo "block_legalize_pairs: overlaps left"; exit 1; }
+	@$(call BP_DIST,row_pair.out,A,D,15)
+	@awk '$$2=="B" && $$4+$$6 < 99 {print "block_legalize_pairs: B not pulled to the top edge: " $$0; exit 1}' workarea/block_pairs/row_pull.out
+	@echo "block_legalize_pairs: all expected results"
+
+# nangate_block_pairs: hier_place_all -block_pairs on vedic_16x16, against the
+# same run without it.  block_pairs/vedic.blockpairs.tsv is a blockpairs table
+# in the timing engine's format: a heavy pair between two multipliers on a
+# diagonal of the top's 2 x 2 (V9, V11), a port pulling adder A3 to the top
+# right, a row inside one block (skipped), and V9's own logic pulling its V5
+# (vedic_8x8, four instances: only V9's path has a row).  Fails unless the
+# table is read, each module's legalizer gets its lines, V9 and V11 end up
+# side by side (centres 40 um or less apart; 88 without the table), nothing
+# overlaps, and the run without the table has no timing at all.
+BPH = cd workarea/block_pairs/$(1) && PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../../block_pairs/hp_$(1).tcl > hp.log 2>&1
+BPH_EXPECT = grep -q "$(2)" workarea/block_pairs/$(1)/hp.log || { echo "nangate_block_pairs: expected \"$(2)\" in workarea/block_pairs/$(1)/hp.log"; exit 1; }
+nangate_block_pairs:
+	mkdir -p workarea/block_pairs/nopairs workarea/block_pairs/pairs
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/block_pairs/vedic_filter.vg
+	$(call BPH,nopairs)
+	$(call BPH,pairs)
+	$(call BPH_EXPECT,pairs,INFO-TST-HR_PL_ALL : 142 : -block_pairs: 4 block pair(s) of 2 parent(s), weight 67.0)
+	$(call BPH_EXPECT,pairs,blocks of vedic_16x16 legalized: .* 0 overlap(s).*timing: 1 pair(s), 1 pull(s))
+	$(call BPH_EXPECT,pairs,blocks of vedic_8x8 legalized: .*timing: 0 pair(s), 1 pull(s))
+	$(call BPH_EXPECT,pairs,HR_PL_ALL : 016 : 11 module(s) placed)
+	$(call BPH_EXPECT,nopairs,HR_PL_ALL : 016 : 11 module(s) placed)
+	@! grep -q "timing:" workarea/block_pairs/nopairs/hp.log || { echo "nangate_block_pairs: timing lines in the run without -block_pairs"; exit 1; }
+	@grep -q "^PULL	V5	" workarea/block_pairs/pairs/vedic_8x8.blocks.tsv || { echo "nangate_block_pairs: no pull for V5 in vedic_8x8.blocks.tsv"; exit 1; }
+	@$(call BP_DIST,pairs/vedic_16x16.blocks.placed.tsv,V9,V11,40)
+	@echo "nangate_block_pairs: all expected results"
+
 # nangate_batch_refuse: hier_place_all refusing its arguments (ERR 057, a
 # -block_targets module not in the design) in a batch run.  With -f and
 # --nogui the tool must stop there with exit status 1 and never reach
@@ -1479,7 +1524,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  block_legalize_pairs nangate_block_pairs nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

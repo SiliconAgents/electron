@@ -1161,6 +1161,88 @@ return @r;
 
 %HIER_LB_PARENTS = (); %HIER_LB_KIDS = ();   #<!-- module hierarchy, both ways, built on first use -->
 %HIER_OWN_REGION = ();                        #<!-- module -> [x0, y0, x1, y1] of its own region, as legalized -->
+#<!-- -block_pairs: the timing engine's blockpairs table (parent, start child,
+#     end child, ..., weight, ..., start_x, start_y, end_x, end_y), read once
+#     per hier_place_all.  Keyed by the parent's instance path, "(top)" for the
+#     top; names compared without the escape's backslash. -->
+sub dbfTstgenHierReadBlockPairs {
+my ($file) = @_;
+%HIER_BLOCK_PAIRS = ();
+my $fh;
+unless ( open($fh, "<", $file) ) { print "ERR-TST-HR_PL_ALL : 140 : cannot read -block_pairs $file : $!\n"; return undef; }
+my $hdr = <$fh>;
+chomp($hdr);
+my @h = split(/\t/, $hdr);
+my %col = map { $h[$_] => $_ } 0 .. $#h;
+foreach my $c ( qw(parent start end weight start_x start_y end_x end_y) ) {
+  unless ( exists $col{$c} ) { print "ERR-TST-HR_PL_ALL : 141 : -block_pairs $file has no column $c: not a blockpairs table\n"; close($fh); return undef; }
+}
+my ($rows, $w) = (0, 0);
+while ( my $l = <$fh> ) {
+  chomp($l);
+  my @f = split(/\t/, $l);
+  next unless ( @f > $col{end_y} && $f[$col{weight}] > 0 );
+  my $par = $f[$col{parent}];
+  $par = join("/", map { my $x = $_; $x =~ s/^\\//; $x =~ s/\s+$//; $x } split(/\//, $par)) unless ( $par eq "(top)" );
+  my ($st, $en) = map { my $x = $_; $x =~ s/^\\//; $x =~ s/\s+$//; $x } ( $f[$col{start}], $f[$col{end}] );
+  push(@{$HIER_BLOCK_PAIRS{$par}}, [ $st, $en, $f[$col{weight}], @f[$col{start_x}, $col{start_y}, $col{end_x}, $col{end_y}] ]);
+  $rows++; $w += $f[$col{weight}];
+}
+close($fh);
+printf("INFO-TST-HR_PL_ALL : 142 : -block_pairs: %d block pair(s) of %d parent(s), weight %.1f, from %s\n", $rows, scalar(keys %HIER_BLOCK_PAIRS), $w, $file);
+return $rows;
+}# sub dbfTstgenHierReadBlockPairs
+
+#<!-- a module's -block_pairs lines for block_legalize, in its own frame.
+#     Two children: PAIR.  A child and its parent's own logic ("*"): PAIR with
+#     the own-logic region when the module keeps one, else PULL toward those
+#     registers.  A child and a port, or registers beyond the parent ("(out)"):
+#     PULL toward them.  The pulls' points are die microns from the placement
+#     the table was timed on, moved into this module's frame by its instance's
+#     place in each parent above it (already placed: the walk is top down).
+#     A module with several instance paths takes all of theirs. -->
+sub dbfTstgenHierBlockTimingLines {
+my ($module, $box, $own) = @_;
+return () unless ( %HIER_BLOCK_PAIRS );
+my $top = $GLOBAL->dbfGlobalGetTOP;
+unless ( %HIER_BP_PATHS ) { my %p = (); &dbfTstgenHierAllInstPaths($top, "", \%p); %HIER_BP_PATHS = %p; }
+my %kid = map { my $x = $_; $x =~ s/^\\//; $x =~ s/\s+$//; $x => $_ } keys %$box;
+my (%pair, %pull);
+foreach my $path ( @{$HIER_BP_PATHS{$module} || []} ) {
+  my $key = $path eq "" ? "(top)" : join("/", map { my $x = $_; $x =~ s/^\\//; $x =~ s/\s+$//; $x } split(/\//, $path));
+  next unless ( exists $HIER_BLOCK_PAIRS{$key} );
+  my ($ox, $oy, $cur, $ok) = (0, 0, $top, 1);
+  foreach my $inst ( $path eq "" ? () : split(/\//, $path) ) {
+    my $v = $PSEUDO_VINST_ALREADY{$cur}{$inst};
+    unless ( defined $v ) { $ok = 0; last; }
+    my @bb = &dbfTstgenBboxFromCoords($v->dbPimDBGetInstRelBbox);
+    unless ( @bb >= 4 && defined $bb[3] ) { $ok = 0; last; }
+    $ox += $bb[0]; $oy += $bb[1];
+    $cur = $v->dbPimDBGetInstCellref;
+  }
+  foreach my $r ( @{$HIER_BLOCK_PAIRS{$key}} ) {
+    my ($st, $en, $w, $sx, $sy, $ex, $ey) = @$r;
+    next if ( $st eq $en );
+    my ($a, $b) = ( $kid{$st}, $kid{$en} );
+    if ( defined $a && defined $b ) { my $k = $a lt $b ? "$a\t$b" : "$b\t$a"; $pair{$k} += $w; next; }
+    #<!-- one side a block, the other the parent's own logic, a port, or beyond -->
+    my ($c, $far, $fx, $fy) = defined $a ? ( $a, $en, $ex, $ey ) : defined $b ? ( $b, $st, $sx, $sy ) : ();
+    next unless ( defined $c );
+    if ( $far eq "*" && $own ) { my $k = $c lt "__own__" ? "$c\t__own__" : "__own__\t$c"; $pair{$k} += $w; next; }
+    next unless ( $ok && ( $far eq "*" || $far eq "(port)" || $far eq "(out)" ) );
+    my $p = $pull{$c} //= [ 0, 0, 0 ];
+    $p->[0] += $w; $p->[1] += $w * ( $fx - $ox ); $p->[2] += $w * ( $fy - $oy );
+  }
+}
+my @l = ();
+push(@l, sprintf("PAIR\t%s\t%.6f\n", $_, $pair{$_})) foreach ( sort keys %pair );
+foreach my $c ( sort keys %pull ) {
+  my $p = $pull{$c};
+  push(@l, sprintf("PULL\t%s\t%.4f\t%.4f\t%.6f\n", $c, $p->[1] / $p->[0], $p->[2] / $p->[0], $p->[0])) if ( $p->[0] > 0 );
+}
+return @l;
+}# sub dbfTstgenHierBlockTimingLines
+
 sub dbfTstgenHierLegalizeBlocks {
 
 my ($module, $W, $H, $siteUm, $rowHum, $fixed, $sizes, $targets, $aspect) = @_;
@@ -1343,6 +1425,7 @@ if ( defined $targets && exists $targets->{'*'} ) {
     printf $fh "BLOCK\t__own__\t%.6f\t%.6f\t%.6f\t%.6f\t1\t0\t__own__\t%.6f\t%.6f\t%.6f\t%.6f\n", $ow, $oh, $ox, $oy, @ob;
   }
 }
+print $fh $_ foreach ( &dbfTstgenHierBlockTimingLines($module, \%box, $ownArea > 0) );
 close($fh);
 my $tool = $GLOBAL->dbfGlobalGetElectronHome . "/3RDBIN/block_legalize";
 #<!-- judged by what it wrote, not by its exit status: electron's SIGCHLD
@@ -2302,6 +2385,7 @@ my $macroSpace = 0;                                   # -macro_space <um>: kept 
 my $metricsFile = "hier_place_all.metrics.jsonl";
 my $sliceBlocks = 0;
 my $legalizeBlocks = 0;
+my $blockPairsFile = "";
 my $blockTargetsFile = "";
 my $blockAspect = 3;
 my $blockGrowthFile = "";
@@ -2410,6 +2494,12 @@ if ( $noOfArguments > 0 && ($_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP'
   print "                                               a module listed is laid out before its\n";
   print "                                               block pass and held there, as a\n";
   print "                                               -floorplan_spec line holds it\n";
+  print "                       -block_pairs <file>     --legalize_blocks with timing: the timing\n";
+  print "                                               engine's blockpairs table (TNS lost between\n";
+  print "                                               each parent's children, and toward its own\n";
+  print "                                               logic, ports and beyond); the legalizer\n";
+  print "                                               pulls timed blocks together, the targets\n";
+  print "                                               only break ties\n";
   print "                       -block_aspect <r>       --legalize_blocks may reshape a block to\n";
   print "                                               any aspect within 1:r (default 3)\n";
   print "                       -block_growth <file>    with -sizing budget: lines of\n";
@@ -2502,6 +2592,7 @@ for (my $i = 0; $i < $noOfArguments; $i++) {
   elsif ($_[$i] eq "--slice_blocks") { $sliceBlocks = 1; }
   elsif ($_[$i] eq "--legalize_blocks") { $legalizeBlocks = 1; }
   elsif ($_[$i] eq "-block_targets") { $blockTargetsFile = $_[$i+1]; $legalizeBlocks = 1; }
+  elsif ($_[$i] eq "-block_pairs")   { $blockPairsFile = $_[$i+1]; $legalizeBlocks = 1; }
   elsif ($_[$i] eq "-block_aspect")  { $blockAspect = $_[$i+1]; }
   elsif ($_[$i] eq "-block_growth")  { $blockGrowthFile = $_[$i+1]; }
   elsif ($_[$i] eq "--unshare")      { $unshare = 1; }
@@ -2690,6 +2781,10 @@ if ( $blockGrowthFile ne "" ) {
   my @gs = sort { $a <=> $b } map { $HIER_BLOCK_GROWTH{$_} } keys %HIER_BLOCK_GROWTH;
   printf("INFO-TST-HR_PL_ALL : 073 : -block_growth: %d module(s) listed in %s, %d of %d with what they hand down; factors %.2f to %.2f\n",
          $listed, $blockGrowthFile, scalar(grep { $_ != 1 } @gs), scalar(@gs), $gs[0], $gs[-1]) if ( @gs );
+}
+%HIER_BLOCK_PAIRS = (); %HIER_BP_PATHS = ();
+if ( $blockPairsFile ne "" ) {
+  return &dbfBatchRefused("hier_place_all") unless ( defined &dbfTstgenHierReadBlockPairs($blockPairsFile) );
 }
 my $blockTargets = {};
 if ( $blockTargetsFile ne "" ) {

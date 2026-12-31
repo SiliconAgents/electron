@@ -20,6 +20,12 @@ in.tsv, microns, the module's own frame (0,0 its lower left):
   group: the module -- blocks of one group share one shape;
   min/max (0: none): bounds on a reshaped block's sides -- not smaller than a
   fixed shape inside it, not bigger than another parent it must also fit.
+    PAIR    <inst a> <inst b> <weight>      timing between two blocks
+    PULL    <inst> <x> <y> <weight>         timing toward a point of the frame
+  (both optional; hier_place_all -block_pairs writes them from the timing
+  engine's blockpairs: the TNS a block pair's endpoints lose, and the pull of
+  registers outside the blocks -- the parent's own logic, its ports, the
+  registers beyond it)
 out.tsv:
     BLOCK   <inst> <x> <y> <w> <h>      lower left and size, on the site and row grid
 and a summary on stdout.
@@ -60,6 +66,17 @@ THE ALGORITHM.
    no state twice.  Reshaping comes first because it costs no distance from
    the targets; a relation changes only when no shape can make the chain fit.
 
+5. Timing (PAIR / PULL lines).  The program also prices the distance between
+   the centres of each timed pair, and of each pulled block from its point:
+   |cx_a - cx_b| + |cy_a - cy_b|, weighted.  The weights are scaled so they
+   add up to --pair_weight times the blocks' own (target) weights, so the
+   targets only break ties between layouts timing cannot tell apart.  The
+   relations still start from the targets; then, while it pays, a tight
+   separation whose dual price is highest -- the relation a timed pair is
+   pushing against hardest -- is tried the other ways round, the best kept
+   (up to --repairs steps all told).  A target-only run (no PAIR or PULL)
+   searches only while something does not fit, as before.
+
 What still overlaps at the end is reported, not hidden -- pairs, the share
 of the block area, the box overrun -- and hier_place_all judges it: a few
 percent spreads cells by a few microns in legalize_flat; a third of the area
@@ -77,14 +94,21 @@ ap.add_argument("--repairs", type=int, default=200)
 ap.add_argument("--cuts", type=int, default=30, help="rounds of tangent cuts per solve")
 ap.add_argument("--max_seconds", type=float, default=900,
                 help="stop the relation search after this long and keep the best found (0: no limit)")
+ap.add_argument("--pair_weight", type=float, default=4.0,
+                help="PAIR/PULL weights scaled to this many times the blocks' target weights (0: ignore them)")
 a = ap.parse_args()
 
 W = H = site = pitch = None
 names = []; w0 = []; h0 = []; tx = []; ty = []; wt = []; hard = []; grp = []; bmin = []; bmax = []; pin = []
+pairLines = []; pullLines = []
 for l in open(a.inp):
     f = l.split()
     if not f: continue
-    if f[0] == "BOX":
+    if f[0] == "PAIR" and len(f) >= 4:
+        pairLines.append((f[1], f[2], float(f[3])))
+    elif f[0] == "PULL" and len(f) >= 5:
+        pullLines.append((f[1], float(f[2]), float(f[3]), float(f[4])))
+    elif f[0] == "BOX":
         W, H, site, pitch = map(float, f[1:5])
     elif f[0] == "BLOCK":
         names.append(f[1]); w0.append(float(f[2])); h0.append(float(f[3]))
@@ -159,9 +183,6 @@ if pinA.any() and (~pinA).any():
 
 # ---- 1. relations from the targets: rel[(i, j)] = (axis, first)
 pairs = [(i, j) for i in range(n) for j in range(i + 1, n) if not (pin[i] and pin[j])]
-def room(i, j):
-    return abs(tx[j] - tx[i]) - (w0[i] + w0[j]) / 2, abs(ty[j] - ty[i]) - (h0[i] + h0[j]) / 2
-rel = {}
 #<!-- a pinned block cannot give way, so a relation that puts the other block
 #     on a side with no room for it -- left of an obstacle flush with the box's
 #     left edge -- has no solution at all; take the nearest one that has room -->
@@ -172,15 +193,20 @@ def feasible(i, j, ax, first):
     hi = (tx[p] + w0[p] / 2) if ax == "x" else (ty[p] + h0[p] / 2)
     need = wmin[m] if ax == "x" else max(pitch, A[m] / wmax[m])
     return lo >= need - 1e-6 if first == m else (W if ax == "x" else H) - hi >= need - 1e-6
-for i, j in pairs:
-    gx, gy = room(i, j)
-    ax = "x" if (gx > gy or (gx == gy and W >= H)) else "y"
-    t = tx if ax == "x" else ty
-    first = i if t[i] <= t[j] else j
-    if not feasible(i, j, ax, first):
-        opts = [(a2, f2) for a2 in (ax, "y" if ax == "x" else "x") for f2 in (first, j if first == i else i) if feasible(i, j, a2, f2)]
-        if opts: ax, first = opts[0]
-    rel[(i, j)] = (ax, first)
+def relations(cx, cy, bw, bh):
+    """each pair apart along the axis its centres leave more room on, in their order"""
+    rl = {}
+    for i, j in pairs:
+        gx = abs(cx[j] - cx[i]) - (bw[i] + bw[j]) / 2; gy = abs(cy[j] - cy[i]) - (bh[i] + bh[j]) / 2
+        ax = "x" if (gx > gy or (gx == gy and W >= H)) else "y"
+        t = cx if ax == "x" else cy
+        first = i if t[i] <= t[j] else j
+        if not feasible(i, j, ax, first):
+            opts = [(a2, f2) for a2 in (ax, "y" if ax == "x" else "x") for f2 in (first, j if first == i else i) if feasible(i, j, a2, f2)]
+            if opts: ax, first = opts[0]
+        rl[(i, j)] = (ax, first)
+    return rl
+rel = relations(tx, ty, w0, h0)
 
 # variable layout: x y w h ex+ ex- ey+ ey- sx sy, each n long
 X, Y, Wv, Hv, EXP, EXM, EYP, EYM, SX, SY = (k * n for k in range(10))
@@ -192,6 +218,31 @@ X, Y, Wv, Hv, EXP, EXM, EYP, EYM, SX, SY = (k * n for k in range(10))
 pinPairs = [p for p in pairs if pin[p[0]] or pin[p[1]]]
 PS = 10 * n; psOf = {p: PS + k for k, p in enumerate(pinPairs)}
 NV = 10 * n + len(pinPairs)
+
+#<!-- the timed pairs: (a, b, 0, 0, weight) or (a, -1, x, y, weight) for a pull.
+#     Each takes four variables, the + and - of its centres' distance in x and y.
+#     A pair with a pinned block (a fixed macro field) keeps its pull -- the
+#     other block goes toward it -- but two pinned blocks cannot move. -->
+idx = {nm: k for k, nm in enumerate(names)}
+timed = []
+for na, nb, wv in pairLines:
+    if na in idx and nb in idx and na != nb and wv > 0 and not (pin[idx[na]] and pin[idx[nb]]):
+        timed.append((idx[na], idx[nb], 0.0, 0.0, wv))
+for na, x, y, wv in pullLines:
+    if na in idx and wv > 0 and not pin[idx[na]]:
+        timed.append((idx[na], -1, min(max(x, 0.0), W), min(max(y, 0.0), H), wv))
+if a.pair_weight <= 0: timed = []
+tsum = sum(t[4] for t in timed)
+tscale = a.pair_weight * float(np.sum(wt)) / tsum if tsum > 0 else 0.0
+TP = NV; NV += 4 * len(timed)
+def timed_um(px, py, ws, hs):
+    """the timed pairs' weighted centre distance, in the input's own weights"""
+    s = 0.0
+    for i, j, x, y, wv in timed:
+        cx, cy = px[i] + ws[i] / 2, py[i] + hs[i] / 2
+        ox, oy = (px[j] + ws[j] / 2, py[j] + hs[j] / 2) if j >= 0 else (x, y)
+        s += wv * (abs(cx - ox) + abs(cy - oy))
+    return s
 
 def program(rel, sizes=None, cuts=None):
     """the joint program; sizes = (w, h) to hold every shape (the grid pass), else shapes free"""
@@ -221,6 +272,14 @@ def program(rel, sizes=None, cuts=None):
     for i in range(n):
         eq.append(({X + i: 1, Wv + i: 0.5, EXP + i: -1, EXM + i: 1}, tx[i]))
         eq.append(({Y + i: 1, Hv + i: 0.5, EYP + i: -1, EYM + i: 1}, ty[i]))
+    for k, (i, j, x, y, wv) in enumerate(timed):
+        v = TP + 4 * k                                # cx_i - cx_j = d+ - d-, per axis
+        cx = {X + i: 1, Wv + i: 0.5, v: -1, v + 1: 1}; cy = {Y + i: 1, Hv + i: 0.5, v + 2: -1, v + 3: 1}
+        if j >= 0:
+            cx[X + j] = -1; cx[Wv + j] = -0.5; cy[Y + j] = -1; cy[Hv + j] = -0.5
+            eq.append((cx, 0.0)); eq.append((cy, 0.0))
+        else:
+            eq.append((cx, x)); eq.append((cy, y))
     if sizes is None:
         first = {}
         for i in range(n):
@@ -233,7 +292,8 @@ def program(rel, sizes=None, cuts=None):
         beq[k] = rhs
     c = np.zeros(NV)
     for k in (EXP, EXM, EYP, EYM): c[k:k + n] = wt
-    c[SX:SX + n] = BIG; c[SY:SY + n] = BIG; c[PS:NV] = BIG
+    c[SX:SX + n] = BIG; c[SY:SY + n] = BIG; c[PS:TP] = BIG
+    for k, t in enumerate(timed): c[TP + 4 * k:TP + 4 * k + 4] = tscale * t[4]
     bnd = [(0, None)] * NV
     for i in range(n):
         if sizes is not None: bnd[Wv + i] = (sizes[0][i], sizes[0][i]); bnd[Hv + i] = (sizes[1][i], sizes[1][i])
@@ -244,7 +304,9 @@ def program(rel, sizes=None, cuts=None):
     res = linprog(c, A_ub=Aub.tocsr(), b_ub=bub, A_eq=Aeq.tocsr(), b_eq=beq, bounds=bnd, method="highs")
     if res.status != 0: return None, []      # a cycle of relations (the search can make one): no arrangement
     du = res.ineqlin.marginals[:nsep] if res.ineqlin is not None else np.zeros(nsep)
-    tight = [seps[k] for k in range(nsep) if abs(du[k]) > 1e-9]
+    # the tight separations, the one the program would pay most to undo first
+    order = sorted((k for k in range(nsep) if abs(du[k]) > 1e-9), key=lambda k: -abs(du[k]))
+    tight = [seps[k] for k in order]
     return res, tight
 
 def snap_group(ws, hs):
@@ -318,10 +380,13 @@ def evaluate(rel):
     res, tight, sx, sy = g
     tight = [pr for (pr, ax) in tight]
     slack = sx + sy
-    return res.fun, slack, res.x[X:X + n], res.x[Y:Y + n], ws, hs, (tight if slack > 1e-6 else [])
+    # with timed pairs every tight separation is a candidate (the price says how much
+    # a timed pair is pushing on it); target-only, only a chain that does not fit
+    return res.fun, slack, res.x[X:X + n], res.x[Y:Y + n], ws, hs, (tight if slack > 1e-6 or timed else [])
 
 # ---- 4. the relation search
 cost, slack, px, py, ws, hs, tight = evaluate(rel)
+timed0 = timed_um(tx - w0 / 2, ty - h0 / 2, w0, h0)          # at the targets: what the block pass or the plan left
 if px is None: raise SystemExit("block_legalize: the relations from the targets admit no arrangement (a bug: they cannot cycle)")
 steps = 0; seen = {tuple(sorted(rel.items()))}
 # a search that cannot close a tight box can spend hours on candidates that
@@ -329,10 +394,39 @@ steps = 0; seen = {tuple(sorted(rel.items()))}
 t_end = time.time() + a.max_seconds if a.max_seconds > 0 else None
 timed_out = False
 for it in range(a.repairs):
-    if slack < 1e-6 or not tight: break
+    if (slack < 1e-6 and not timed) or (not tight and not timed): break
     if t_end and time.time() > t_end: timed_out = True; break
     cand = None
-    for key in dict.fromkeys(tight):
+    #<!-- timing: swaps.  Two timed blocks on opposite sides of a ring cannot
+    #     meet by changing one relation at a time -- every block between them
+    #     is in the way.  So the worst timed pairs (weight x distance now) each
+    #     try one of the two going where a block near the other one is, and
+    #     that block where it was; the relations come again from those centres.
+    #     A pull tries its block where one near the point is. -->
+    if timed and slack < 1e-6:
+        cx = px + ws / 2; cy = py + hs / 2
+        def dist(i, x, y): return abs(cx[i] - x) + abs(cy[i] - y)
+        worst = sorted(timed, key=lambda t: -t[4] * dist(t[0], *((cx[t[1]], cy[t[1]]) if t[1] >= 0 else (t[2], t[3]))))[:3]
+        swaps = []
+        for i, j, x, y, wv in worst:
+            ends = [(j, i), (i, j)] if j >= 0 else [(i, None)]
+            for mv, to in ends:
+                tx_, ty_ = (cx[to], cy[to]) if to is not None else (x, y)
+                near = sorted((k for k in range(n) if k not in (i, j) and not pin[k]), key=lambda k: dist(k, tx_, ty_))[:3]
+                swaps += [(mv, k) for k in near if not pin[mv]]
+        for mv, k in dict.fromkeys(swaps):
+            if t_end and time.time() > t_end: timed_out = True; break
+            c2x = cx.copy(); c2y = cy.copy()
+            c2x[mv], c2x[k] = cx[k], cx[mv]; c2y[mv], c2y[k] = cy[k], cy[mv]
+            trial = relations(c2x, c2y, ws, hs)
+            sig = tuple(sorted(trial.items()))
+            if sig in seen: continue
+            e = evaluate(trial)
+            seen.add(sig)
+            if e[2] is None: continue
+            if cand is None or e[0] < cand[0][0]: cand = (e, trial, sig)
+    # a chain over the box: every pair on it; timing only: the few the program prices highest
+    for key in list(dict.fromkeys(tight))[:(None if slack > 1e-6 else 6)]:
         i, j = key
         for alt in (("x", i), ("x", j), ("y", i), ("y", j)):
             if alt == rel[key]: continue
@@ -365,4 +459,6 @@ print(f"block_legalize: {n} block(s), {resh} reshaped, {sum(1 for v in rel.value
       + f", outside the box after the clamp {sum(max(0, px[i] + ws[i] - W) + max(0, py[i] + hs[i] - H) for i in range(n)):.2f} um"
       + (f"; {int(bound.sum())} block(s) bounded by fixed shapes" if bound.any() else "") + (f", {conflicts} bound conflict(s) dropped" if conflicts else "")
       + (f"; {retarget} target(s) inside a fixed obstacle moved to the nearest place clear of it" if retarget else "")
-      + (f"; search stopped at --max_seconds {a.max_seconds:g}, the best found kept" if timed_out else ""))
+      + (f"; search stopped at --max_seconds {a.max_seconds:g}, the best found kept" if timed_out else "")
+      + (f"; timing: {sum(1 for t in timed if t[1] >= 0)} pair(s), {sum(1 for t in timed if t[1] < 0)} pull(s), weighted distance "
+         f"{timed0:.1f} at the targets -> {timed_um(px, py, ws, hs):.1f}" if timed else ""))
