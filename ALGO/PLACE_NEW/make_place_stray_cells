@@ -93,6 +93,18 @@ for ( my $i = 0 ; $i < $noOfArguments ; $i++ ) {
   else { print "WARN-ALG-PL_STRAY : 001 : invalid option $_[$i]\n"; }
 }
 
+#<!-- ELECTRON_PROFILE=1: wall seconds of each part, one line at the end -->
+my $prof = $ENV{ELECTRON_PROFILE} ? 1 : 0;
+require Time::HiRes if ( $prof );
+my @profT = ();
+my $profMark = sub { push(@profT, [$_[0], Time::HiRes::time()]) if ( $prof ); };
+my $profLine = sub {
+  return unless ( $prof );
+  print "PROFILE place_stray_cells:";
+  for ( my $i = 1 ; $i < @profT ; $i++ ) { printf(" %s %.2f", $profT[$i][0], $profT[$i][1] - $profT[$i-1][1]); }
+  print "\n";
+};
+$profMark->("start");
 my $dbu = $GLOBAL->dbfGlobalGetDBU;
 unless ( defined $dbu && $dbu > 0 ) {
   print "ERR-ALG-PL_STRAY : 002 : database units are not set\n";
@@ -164,6 +176,7 @@ foreach my $inst ( sort keys %CADB ) {
   }
   push(@mov, $m);
 }
+$profMark->("cells");
 foreach my $port ( sort keys %{$PORTS_ALREADY{$TOP_MODULE}} ) {
   my $st = $PORTS_ALREADY{$TOP_MODULE}{$port}->dbPortGetStatus;
   next unless ( defined $st && ($st == 2 || $st == 3) );
@@ -181,21 +194,30 @@ foreach my $port ( keys %portNode ) {
 }
 
 #------------------------------- the nets --------------------------------#
+$profMark->("ports");
 my @netNodes = (); my @netOpt = ();
 my @nNets = ();        #<!-- node -> [nets it is on, optimised ones only] -->
-foreach my $net ( sort keys %NETS_ALREADY ) {
+my @allNets = sort keys %NETS_ALREADY;
+$profMark->("netsort");
+foreach my $net ( @allNets ) {
   next if ( $net eq "" || $net =~ m/\d*\'b[01]+/ );
   if ( exists $NETS_ROUTING_ALREADY{$net} ) {
     my $use = $NETS_ROUTING_ALREADY{$net}->dbNetGetType;
     next if ( defined $use && ($use eq "POWER" || $use eq "GROUND") );
   }
-  my %on = ();
+  #<!-- a fresh hash per net, never a "my %on" cleared and reused: Perl keeps
+  #     a cleared hash's buckets, so after one wide net (a reset or a scan
+  #     enable) every later net walks thousands of empty buckets in "keys" --
+  #     and the sub's pad keeps the hash from one call to the next.  That was
+  #     19 and 23 minutes of a 3.3M-cell tile's place for two calls, and 50 s
+  #     against 5 s for a second call on an 800k-cell design. -->
+  my $on = {};
   foreach my $k ( keys %{$NETS_ALREADY{$net}} ) {
-    if    ( exists $nodeOf{$k} )   { $on{$nodeOf{$k}} = 1; }
-    elsif ( exists $portNode{$k} ) { $on{$portNode{$k}} = 1; }
-    elsif ( $k eq "PIN" && exists $portsOnNet{$net} ) { $on{$portNode{$_}} = 1 foreach ( @{$portsOnNet{$net}} ); }
+    if    ( exists $nodeOf{$k} )   { $on->{$nodeOf{$k}} = 1; }
+    elsif ( exists $portNode{$k} ) { $on->{$portNode{$k}} = 1; }
+    elsif ( $k eq "PIN" && exists $portsOnNet{$net} ) { $on->{$portNode{$_}} = 1 foreach ( @{$portsOnNet{$net}} ); }
   }
-  my @nodes = sort { $a <=> $b } keys %on;
+  my @nodes = sort { $a <=> $b } keys %$on;
   next unless ( @nodes >= 2 );
   my $e = @netNodes;
   push(@netNodes, \@nodes);
@@ -204,6 +226,7 @@ foreach my $net ( sort keys %NETS_ALREADY ) {
   next unless ( $opt );
   foreach my $n ( @nodes ) { push(@{$nNets[$n]}, $e) if ( $mov[$n] ); }
 }
+$profMark->("nets");
 my $nNet = @netNodes;
 
 my $netLen = sub {
@@ -258,6 +281,7 @@ for ( my $n = 0 ; $n < @nName ; $n++ ) {
   $off{$n} = $d;
   $offAsg{$n} = 1 if ( $a );
 }
+$profMark->("measure");
 my $nOff = keys %off;
 my $nOffAsg = keys %offAsg;
 my $allBefore = 0; $allBefore += $netLen->($_) for ( 0 .. $nNet - 1 );
@@ -265,6 +289,7 @@ my $sumOff = 0; $sumOff += $_ foreach ( values %off );
 printf("INFO-ALG-PL_STRAY : 005 : %d of %d movable cell(s) %d um or more off route (%.1f mm off in all); assign buffers: %d of %d\n",
        $nOff, $nMov, $minUm, $sumOff / $dbu / 1000, $nOffAsg, $nAsg);
 
+$profMark->("wire");
 my @worst = sort { $off{$b} <=> $off{$a} || $a <=> $b } keys %off;
 if ( $reportFile ne "" ) {
   if ( open(my $fh, ">", $reportFile) ) {
@@ -284,6 +309,7 @@ if ( $reportOnly || $nOff == 0 ) {
     printf("INFO-ALG-PL_STRAY : 011 :   %s (%s) %.1f um off route at %.1f,%.1f\n", $nName[$n],
            $CADB{$nName[$n]}->dbCadbGetCellref, $off{$n} / $dbu, $nX[$n] / $dbu, $nY[$n] / $dbu);
   }
+  $profMark->("report"); $profLine->();
   my $t1 = new Benchmark;
   print "Command place_stray_cells took:", timestr(timediff($t1, $t0)), "\n";
   return;
@@ -338,6 +364,7 @@ for ( my $it = 1 ; $it <= $iters && @todo ; $it++ ) {
 #<!-- a cell a later round moved back where it began is not a move -->
 #<!-- the nets of every cell moved, before (each put back for a moment)
 #     and after -->
+$profMark->("moves");
 my %touched = ();
 foreach my $n ( keys %moved ) { $touched{$_} = 1 foreach ( @{$nNets[$n]} ); }
 my $lenTouched = sub { my $s = 0; $s += $netLen->($_) foreach ( keys %touched ); return $s; };
@@ -358,9 +385,11 @@ foreach my $n ( sort { $a <=> $b } keys %moved ) {
   }
   $nMoved++;
 }
+$profMark->("writeback");
 my $allAfter = 0; $allAfter += $netLen->($_) for ( 0 .. $nNet - 1 );
 #<!-- every movable cell measured again, not only the first strays: a
 #     neighbour's move can leave a cell off route -->
+$profMark->("wire_after");
 my ($stillOff, $stillAsg) = (0, 0);
 for ( my $n = 0 ; $n < @nName ; $n++ ) {
   next unless ( $mov[$n] && $nNets[$n] );
@@ -370,6 +399,7 @@ for ( my $n = 0 ; $n < @nName ; $n++ ) {
   next unless ( $d >= $minD );
   $stillOff++; $stillAsg++ if ( $isAsg->($n) );
 }
+$profMark->("remeasure");
 printf("INFO-ALG-PL_STRAY : 009 : %d cell(s) moved; their nets %.1f -> %.1f mm, the design %.1f -> %.1f mm (%+.2f%%)\n",
        $nMoved, $lenBefore / $dbu / 1000, $lenAfter / $dbu / 1000, $allBefore / $dbu / 1000, $allAfter / $dbu / 1000,
        $allBefore > 0 ? 100 * ($allAfter - $allBefore) / $allBefore : 0);
@@ -383,6 +413,7 @@ foreach my $n ( @worst ) {
          $CADB{$nName[$n]}->dbCadbGetCellref, $off{$n} / $dbu, $w->[0] / $dbu, $w->[1] / $dbu, $nX[$n] / $dbu, $nY[$n] / $dbu);
 }
 &set_inst_box if ( $nMoved > 0 );
+$profMark->("inst_box"); $profLine->();
 
 my $t1 = new Benchmark;
 print "Command place_stray_cells took:", timestr(timediff($t1, $t0)), "\n";

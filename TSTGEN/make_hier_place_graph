@@ -1745,8 +1745,11 @@ foreach my $group ( @groups ) {
     }
   }
   #<!-- one instance twice on a net is one node, and one node is no edge -->
-  my %uniq = map { $PSEUDO_NODE_NUM{$_} => $_ } @members;
-  my @nodes = sort { $a <=> $b } keys %uniq;
+  #<!-- a fresh hash per net: a "my %uniq" is cleared and reused, and Perl
+  #     keeps a cleared hash's buckets, so after one wide net every later
+  #     "keys" walks them all (place_stray_cells lost 19 min to it) -->
+  my $uniq = { map { $PSEUDO_NODE_NUM{$_} => $_ } @members };
+  my @nodes = sort { $a <=> $b } keys %$uniq;
   if ( @nodes < 2 ) {
     next;
   }
@@ -1763,7 +1766,7 @@ foreach my $group ( @groups ) {
   my $centre;
   my $sawUnknown = 0;
   foreach my $node ( @nodes ) {
-    my $inst = $uniq{$node};
+    my $inst = $uniq->{$node};
     unless ( exists $vinsts->{$inst} ) {
       #<!-- the port node is a bit, data[0], while the input list holds data -->
       my $portBase = $inst;
@@ -1817,7 +1820,7 @@ foreach my $group ( @groups ) {
     next if ( $node == $centre );
     my $col = $wcol;
     if ( defined $portW
-         && ( ! exists $vinsts->{$uniq{$node}} || ! exists $vinsts->{$uniq{$centre}} ) ) {
+         && ( ! exists $vinsts->{$uniq->{$node}} || ! exists $vinsts->{$uniq->{$centre}} ) ) {
       $col = sprintf(" %.4g", $w * $portW);
     }
     print WRITE_PSEUDO_GRAPH "$centre $node$col\n";
