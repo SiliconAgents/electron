@@ -1439,7 +1439,8 @@ my $tool = $GLOBAL->dbfGlobalGetElectronHome . "/3RDBIN/block_legalize";
 #     reaper takes the child before a backtick or system() can read it -->
 unlink($out);
 my $log = "$in.log";
-system("python3 $tool $in $out --aspect $aspect > $log 2>&1");
+my $pw = ( defined $HIER_PAIR_WEIGHT && $HIER_PAIR_WEIGHT ne "" ) ? " --pair_weight $HIER_PAIR_WEIGHT" : "";
+system("python3 $tool $in $out --aspect $aspect$pw > $log 2>&1");
 my $msg = "";
 if ( open(my $lf, "<", $log) ) { local $/; $msg = <$lf>; close($lf); }
 $msg = ( $msg =~ m/^(block_legalize: \d+ block.*)$/m ) ? $1 : $msg;
@@ -2393,6 +2394,7 @@ my $metricsFile = "hier_place_all.metrics.jsonl";
 my $sliceBlocks = 0;
 my $legalizeBlocks = 0;
 my $blockPairsFile = "";
+my $pairWeight = "";
 my $blockTargetsFile = "";
 my $blockAspect = 3;
 my $blockGrowthFile = "";
@@ -2507,6 +2509,10 @@ if ( $noOfArguments > 0 && ($_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP'
   print "                                               logic, ports and beyond); the legalizer\n";
   print "                                               pulls timed blocks together, the targets\n";
   print "                                               only break ties\n";
+  print "                       -pair_weight <w>        with -block_pairs: the timing's weight\n";
+  print "                                               against the blocks' targets (default 4:\n";
+  print "                                               timing leads; 0.5-1 keeps a plan's layout\n";
+  print "                                               and lets timing adjust it; 0: no timing)\n";
   print "                       -block_aspect <r>       --legalize_blocks may reshape a block to\n";
   print "                                               any aspect within 1:r (default 3)\n";
   print "                       -block_growth <file>    with -sizing budget: lines of\n";
@@ -2600,6 +2606,7 @@ for (my $i = 0; $i < $noOfArguments; $i++) {
   elsif ($_[$i] eq "--legalize_blocks") { $legalizeBlocks = 1; }
   elsif ($_[$i] eq "-block_targets") { $blockTargetsFile = $_[$i+1]; $legalizeBlocks = 1; }
   elsif ($_[$i] eq "-block_pairs")   { $blockPairsFile = $_[$i+1]; $legalizeBlocks = 1; }
+  elsif ($_[$i] eq "-pair_weight")   { $pairWeight = $_[$i+1]; }
   elsif ($_[$i] eq "-block_aspect")  { $blockAspect = $_[$i+1]; }
   elsif ($_[$i] eq "-block_growth")  { $blockGrowthFile = $_[$i+1]; }
   elsif ($_[$i] eq "--unshare")      { $unshare = 1; }
@@ -2790,6 +2797,17 @@ if ( $blockGrowthFile ne "" ) {
          $listed, $blockGrowthFile, scalar(grep { $_ != 1 } @gs), scalar(@gs), $gs[0], $gs[-1]) if ( @gs );
 }
 %HIER_BLOCK_PAIRS = (); %HIER_BP_PATHS = ();
+#<!-- -pair_weight: handed to every block_legalize call as --pair_weight.  At
+#     its default (4) the timed pairs outweigh the targets four to one, and on
+#     a 3M-cell tile whose targets came from a reference placement a through
+#     table turned a module's three blocks from two rows into three tall
+#     columns and added 11% to the wire.  Lower keeps the targets' layout. -->
+$HIER_PAIR_WEIGHT = "";
+if ( $pairWeight ne "" ) {
+  unless ( $pairWeight =~ m/^\d+(\.\d*)?$|^\.\d+$/ ) { print "ERR-TST-HR_PL_ALL : 143 : -pair_weight $pairWeight is not a number >= 0\n"; return &dbfBatchRefused("hier_place_all"); }
+  print "WARN-TST-HR_PL_ALL : 144 : -pair_weight without -block_pairs does nothing\n" if ( $blockPairsFile eq "" );
+  $HIER_PAIR_WEIGHT = $pairWeight;
+}
 if ( $blockPairsFile ne "" ) {
   return &dbfBatchRefused("hier_place_all") unless ( defined &dbfTstgenHierReadBlockPairs($blockPairsFile) );
 }

@@ -168,7 +168,8 @@ block_legalize_pairs:
 # (vedic_8x8, four instances: only V9's path has a row).  Fails unless the
 # table is read, each module's legalizer gets its lines, V9 and V11 end up
 # side by side (centres 40 um or less apart; 88 without the table), nothing
-# overlaps, and the run without the table has no timing at all.
+# overlaps, and the run without the table has no timing at all.  The same
+# table at -pair_weight 0 lays the top out exactly as the run without it.
 BPH = cd workarea/block_pairs/$(1) && PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../../../block_pairs/hp_$(1).tcl > hp.log 2>&1
 BPH_EXPECT = grep -q "$(2)" workarea/block_pairs/$(1)/hp.log || { echo "nangate_block_pairs: expected \"$(2)\" in workarea/block_pairs/$(1)/hp.log"; exit 1; }
 nangate_block_pairs:
@@ -184,6 +185,10 @@ nangate_block_pairs:
 	@! grep -q "timing:" workarea/block_pairs/nopairs/hp.log || { echo "nangate_block_pairs: timing lines in the run without -block_pairs"; exit 1; }
 	@grep -q "^PULL	V5	" workarea/block_pairs/pairs/vedic_8x8.blocks.tsv || { echo "nangate_block_pairs: no pull for V5 in vedic_8x8.blocks.tsv"; exit 1; }
 	@$(call BP_DIST,pairs/vedic_16x16.blocks.placed.tsv,V9,V11,40)
+	mkdir -p workarea/block_pairs/pw0
+	$(call BPH,pw0)
+	$(call BPH_EXPECT,pw0,INFO-TST-HR_PL_ALL : 142 : -block_pairs: 4 block pair(s))
+	@cmp -s workarea/block_pairs/pw0/vedic_16x16.blocks.placed.tsv workarea/block_pairs/nopairs/vedic_16x16.blocks.placed.tsv || { echo "nangate_block_pairs: -pair_weight 0 laid vedic_16x16 out unlike the run without a table"; exit 1; }
 	@echo "nangate_block_pairs: all expected results"
 
 # nangate_batch_refuse: hier_place_all refusing its arguments (ERR 057, a
