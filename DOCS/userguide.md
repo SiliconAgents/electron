@@ -831,10 +831,54 @@ undone in the session. Each module is judged while the blocks below it are
 still unplaced, so confirm a walked plan with a real place_opt before calling
 it better — `verify`.
 
+**`plan_place loop`** — the fast pass: plan from a placement, and pay for one
+electron placement a pass:
+
+```bash
+plan_place start <plan_dir> ... --from <tile>/workarea/place
+plan_place loop <plan_dir> [--screen 10] [--per_module 2] [--min_cells 20000] \
+    [--min_share 0.01] [--wns_paths 50] [--wns_tol 0.002] [--congest_tol 0.05] \
+    [--waves N] [--no_strays] [--min_um 40] [--skip '<glob>']
+plan_place verify <plan_dir> --tile <tile dir> --base_from <the tile's place_opt LSF .out>
+```
+
+`walk` re-places every wave in the session, places a losing move back, and
+places the top twice before it starts; on a 3.28M-cell tile that is an hour
+before the first wave and about half an hour a wave, while everything Photon
+does takes seconds. `loop` moves the waves onto the server:
+
+1. Each module, top down, is **diagnosed** on the server: `diagnose -scope`
+   traces the failing paths through its blocks once and runs every engine on
+   that trace — the audit's pulls, blame's logic/placement split and charges,
+   detour, block pairs, congestion, stray cells and glue — giving one ranked
+   list of actions per block (`move` to fx, fy; `reshape`; `split`; `cells`).
+2. The best `--screen` rows are **screened**: each applied as a moveby,
+   timed, the congestion of the tiles it touches read, and undone.
+3. The rows that gain TNS — or WNS without losing TNS — and do not push their
+   tiles over `max(before, 1.0) + --congest_tol` are **applied**, best first,
+   each kept only if the die got better with the ones before it in (a move
+   may cost up to `--wns_tol` ns of WNS). At most `--per_module` block moves
+   a module; `split` rows are listed, never moved. A `move` becomes the
+   module's `-block_targets` line for that child; a `reshape` is reported
+   (no targets column takes a stretch yet).
+4. A child with `--min_share` of the die's placement blame (and
+   `--min_cells` cells, and children of its own) is diagnosed in the next
+   wave, against its moved parent.
+5. **One placement**: the changed modules are placed again in one session
+   command, parents first (`hier2flat` once, after the last), then
+   `place_stray_cells` (unless `--no_strays`), and the server takes the
+   placement as electron made it (`write_moves -all`).
+
+The log reads start → predicted (the server's rigid moves) → placed. No
+control run, no put-back: a move the placement does not bear out shows in the
+placed number and in the next loop's diagnosis. `verify --base_from` takes the
+tile's own `make place place_opt sta` output as the base and runs only the
+plan, so a loop costs its waves (minutes), one placement and one place_opt.
+
 **`plan_place verify`** — the plan judged by the flow, not the predictor:
 
 ```bash
-plan_place verify <plan_dir> --tile <tile dir> [--base_targets <tsv>] [--make 'PLACE_JOBS=16']
+plan_place verify <plan_dir> --tile <tile dir> [--base_targets <tsv> | --base_from <LSF .out>] [--make 'PLACE_JOBS=16']
 plan_place verify <plan_dir> --report
 plan_place stop <plan_dir> --verify <tile dir>      # the same, after stop
 ```

@@ -395,6 +395,71 @@ nangate_plan_walk:
 	! grep -q "wave 0" $(PW)_drift/plan.log || { echo "nangate_plan_walk: walked on after the determinism check failed"; exit 1; }
 	@echo "nangate_plan_walk: all expected results"
 
+# nangate_plan_loop: plan_place loop -- waves on the Photon server alone,
+# then ONE placement -- against the stand-in server (plan_audit/pyspark:
+# diagnose answers the rows of plan_audit/diagnose.tsv for the scopes asked,
+# screen applies each row's moves and puts them back) and the stand-in
+# session.  From TNS -1000:
+#   wave 0 top_m: A's detour row gains most (+15) but crowds its tiles (0.80
+#          -> 1.30 of their tracks): not taken; A's audit row (+10) kept;
+#          C and B gain nothing; E is torn: listed.  mb queued (3.3% of the
+#          placement blame, over --min_share 3%); md (0%) not; leaves not
+#   wave 1 mb: B1 (+6) and mb's own logic (+2) kept, B2 torn
+#   then   top_m placed again, then mb (--no_flatten on the first: one
+#          hier2flat), place_stray_cells, write_moves -all: the server takes
+#          the placement as electron made it -- -970, against -982 predicted
+#          (B1's line moves it farther than the rigid screen did)
+# No control, no put-back, no re-place before the waves.  _nostray: no
+# place_stray_cells.  _walk: a --no_place session is refused.  verify
+# --base_from: the tile's own run is the base, only the plan is run, and the
+# report compares with the loop's prediction (-1000 -> -970, +3.00%).
+PL = workarea/plan_loop
+PL_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) loop $(1) --min_cells 2 --min_share 0.03 $(2) > $(1)/loop.out 2>&1 ; rc=$$? ; \
+	kill $$fs 2>/dev/null
+PL_EXPECT = grep -qF -- "$(2)" $(1)/plan.log || { echo "nangate_plan_loop: expected \"$(2)\" in $(1)/plan.log"; cat $(1)/plan.log; exit 1; }
+nangate_plan_loop:
+	$(call PW_SETUP,$(PL)_walk,true)
+	$(call PL_RUN,$(PL)_walk,) ; test $$rc != 0 || { echo "nangate_plan_loop: a --no_place session was looped"; exit 1; }
+	$(call PL_EXPECT,$(PL)_walk,refused: loop plans from a placement)
+	$(call PW_SETUP,$(PL),false)
+	$(call PL_RUN,$(PL),) ; test $$rc = 0 || { echo "nangate_plan_loop: loop failed"; cat $(PL)/loop.out; exit 1; }
+	$(call PL_EXPECT,$(PL),loop 1: top_m from WNS -0.5000 TNS -1000.0 violating 100; waves on the server only$(COMMA) then one placement)
+	$(call PL_EXPECT,$(PL),top_m: split E: coherence 0.20$(COMMA) 10.0 ns of blame -- torn$(COMMA) a move cannot help; listed$(COMMA) not moved)
+	$(call PL_EXPECT,$(PL),top_m: rank 1 move A: TNS +15.0 but its tiles 0.80 -> 1.30 of their tracks: not taken)
+	$(call PL_EXPECT,$(PL),top_m: kept rank 2 move A -> top_m A 0.3000 0.5000 h=0.2: TNS -1000.0 -> -990.0)
+	$(call PL_EXPECT,$(PL),blame: logic -100.0 (fails with no wire: synthesis's)$(COMMA) placement -900.0)
+	$(call PL_EXPECT,$(PL),queued: mb (3.3% of the placement blame))
+	$(call PL_EXPECT,$(PL),not walked: md: 0.0% of the placement blame$(COMMA) under --min_share 3.0%)
+	$(call PL_EXPECT,$(PL),mb: kept rank 1 move B1 -> mb B1 0.2500 0.3000: TNS -990.0 -> -984.0)
+	$(call PL_EXPECT,$(PL),mb: kept rank 2 move * -> mb * 0.6000 0.6900: TNS -984.0 -> -982.0)
+	$(call PL_EXPECT,$(PL),loop 1: 3 move(s) kept on the server)
+	$(call PL_EXPECT,$(PL),TNS -1000.0 -> -982.0$(COMMA) WNS -0.5000 -> -0.5000 (predicted))
+	$(call PL_EXPECT,$(PL),PL_STRAY : 009 : 2 cell(s) moved)
+	$(call PL_EXPECT,$(PL),TNS -1000.0 -> -970.0 (predicted -982.0))
+	! grep -q "wave [0-9]*: m[acde] \|wave [0-9]*: mb[12]\|put back\|control\|noise" $(PL)/plan.log || { echo "nangate_plan_loop: walked a module it should not have, or a put-back or control ran"; exit 1; }
+	test `ls $(PL)/step_*.tcl | wc -l` = 1 || { echo "nangate_plan_loop: not one session command"; ls $(PL)/step_*.tcl; exit 1; }
+	grep -q "^hier_place_all -depth 0 .* --no_flatten$$" $(PL)/step_loop1_*.tcl && grep -q "^hier_place_all -only mb .*spec$$" $(PL)/step_loop1_*.tcl || { echo "nangate_plan_loop: not the top then mb, flattened once"; cat $(PL)/step_loop1_*.tcl; exit 1; }
+	! grep -q "edit_module" $(PL)/step_loop1_*.tcl || { echo "nangate_plan_loop: edit_module in the re-place (it drops the pseudo models below)"; exit 1; }
+	grep -q "^place_stray_cells -min_um 40.0 " $(PL)/step_loop1_*.tcl || { echo "nangate_plan_loop: no place_stray_cells"; exit 1; }
+	LC_ALL=C sort $(PL)/plan.block_targets.tsv > $(PL)/targets.sorted
+	printf 'mb\t*\t0.6000\t0.6900\nmb\tB1\t0.2500\t0.3000\ntop_m\tA\t0.3000\t0.5000\th=0.2\ntop_m\tB\t0.70\t0.50\ntop_m\tC\t0.20\t0.80\n' | cmp -s - $(PL)/targets.sorted || { echo "nangate_plan_loop: the plan's targets"; cat $(PL)/plan.block_targets.tsv; exit 1; }
+	$(call PW_TNS,$(PL),-970.0)
+	test `grep -c '"source": "loop"' $(PL)/kb/trials.jsonl` = 3 || { echo "nangate_plan_loop: the knowledge base has not the three kept moves"; exit 1; }
+	$(call PW_SETUP,$(PL)_nostray,false)
+	$(call PL_RUN,$(PL)_nostray,--no_strays) ; test $$rc = 0 || { echo "nangate_plan_loop: loop --no_strays failed"; cat $(PL)_nostray/loop.out; exit 1; }
+	! grep -q place_stray_cells $(PL)_nostray/step_loop1_*.tcl || { echo "nangate_plan_loop: --no_strays ran place_stray_cells"; exit 1; }
+	rm -rf $(PL)_v ; mkdir -p $(PL)_v/tile/workarea/synth
+	cp plan_audit/flow.mk plan_audit/flow_tns.py $(PL)_v/ ; cp -r plan_audit/tile/. $(PL)_v/tile/
+	printf 'photon: period 0.2500   WNS -0.5000   TNS -1000.00   100 violating endpoint(s) of 300\nSuccessfully completed.\n' > $(PL)_v/tile_run.lsf.out
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) verify $(PL) --tile $(PL)_v/tile --base_from $(PL)_v/tile_run.lsf.out > $(PL)_v/verify.out 2>&1 || { cat $(PL)_v/verify.out; exit 1; }
+	test ! -e $(PL)/verify/base -a -f $(PL)/verify/plan/verify.cmd || { echo "nangate_plan_loop: verify ran a base beside the tile's own run"; exit 1; }
+	$(call PL_EXPECT,$(PL),verify: one run of make place place_opt sta)
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) verify $(PL) --report > $(PL)_v/report.out 2>&1 || { cat $(PL)_v/report.out; exit 1; }
+	$(call PL_EXPECT,$(PL),verify base: WNS -0.5  TNS -1000.0  violating 100)
+	$(call PL_EXPECT,$(PL),(predicted +3.00%); the prediction had the sign right)
+	@echo "nangate_plan_loop: all expected results"
+
 # nangate_plan_verify: plan_place verify on nangate_plan_walk's plan.  The
 # tile (plan_audit/tile) includes ../flow.mk, a stand-in for the kit whose
 # sta prints a Photon summary from block A's target (plan_audit/flow_tns.py:
@@ -1414,7 +1479,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

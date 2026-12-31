@@ -10,7 +10,10 @@ and answers the three things a level asks of it:
       with what it last placed and moves the difference: a child block by a SHIFT of each of its instances, M's own
       region ("*") by INST lines for the cells directly under each instance
       of M (positions from cells.tsv), fraction x M's box from M.blocks.tsv
-  write_moves [-all] -output <f>      the moves since the last write_moves
+  write_moves [-all] -output <f>      the moves since the last write_moves;
+                                      -all: every move since the start,
+                                      marked "# ALL" (absolute, as electron's)
+  place_stray_cells ...               two PL_STRAY lines into session.log
   shell echo DONE_<tag>               the line, into <plan dir>/session.log
 `exit`, or a minute with nothing to do, ends it.
 
@@ -73,6 +76,7 @@ for l in open(os.path.join(fix, "cells.tsv")):
     n, x, y = l.split()
     pos[n] = [float(x), float(y)]
 pending = []
+done = []
 skew = {}
 if os.path.isfile(os.path.join(d, "session_skew.tsv")):
     for l in open(os.path.join(d, "session_skew.tsv")):
@@ -113,6 +117,22 @@ def place(m, targets):
                 pending.append(f"SHIFT {(q + '/') if q else ''}{f[1]} {int(round(dx * DBU))} {int(round(dy * DBU))}")
 
 
+def absolute(lines):
+    """every move since the start as one line a block or cell: where it is now"""
+    sh, cells, order = {}, {}, []
+    for l in lines:
+        x = l.split()
+        if x[0] == "SHIFT":
+            if x[1] not in sh:
+                order.append(("S", x[1])); sh[x[1]] = [0, 0]
+            sh[x[1]][0] += int(x[2]); sh[x[1]][1] += int(x[3])
+        elif x[0] == "INST":
+            if x[1] not in cells:
+                order.append(("I", x[1]))
+            cells[x[1]] = (x[2], x[3])
+    return [f"SHIFT {n} {sh[n][0]} {sh[n][1]}" if k == "S" else f"INST {n} {cells[n][0]} {cells[n][1]}" for k, n in order]
+
+
 def run(tcl):
     global pending
     for l in open(tcl):
@@ -123,8 +143,17 @@ def run(tcl):
             m = f[f.index("-only") + 1] if "-only" in f else "top_m"
             place(m, f[f.index("-block_targets") + 1])
         elif f[0] == "write_moves":
-            open(f[f.index("-output") + 1], "w").write(f"DBU {DBU}\n" + "".join(x + "\n" for x in pending))
+            done.extend(pending)
+            #<!-- -all: every cell where it is now, as electron writes it --
+            #     here every move since the fixture's placement, marked so
+            #     the stand-in server starts from the fixture's timing -->
+            mv = (["# ALL"] + absolute(done)) if "-all" in f else pending
+            open(f[f.index("-output") + 1], "w").write(f"DBU {DBU}\n" + "".join(x + "\n" for x in mv))
             pending = []
+        elif f[0] == "place_stray_cells":
+            with open(os.path.join(d, "session.log"), "a") as fh:
+                fh.write("INFO-ALG-PL_STRAY : 005 : 2 of 12 movable cell(s) 40 um or more off route (0.1 mm off in all); assign buffers: 0 of 0\n"
+                         "INFO-ALG-PL_STRAY : 009 : 2 cell(s) moved; their nets 0.1 -> 0.0 mm, the design 1.0 -> 0.9 mm (-10.00%)\n")
         elif f[:2] == ["shell", "echo"]:
             with open(os.path.join(d, "session.log"), "a") as fh:
                 fh.write(" ".join(f[2:]) + "\n")
