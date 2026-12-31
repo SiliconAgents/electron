@@ -429,6 +429,41 @@ wirelength. On a 4×4 matrix block: two-thirds of the tiles over 80 pins
 eliminated for 4.9% wirelength. These numbers come from an independent DEF
 sweep, not from the command's own report.
 
+### Stray cells: `place_stray_cells`, before legalizing
+
+`hier_place_all` places a module's cells inside the module's box. A cell
+whose driver and loads are all outside the module ends up somewhere between
+the module's pins, which can be far from the route its net takes. Feedthrough
+assign buffers (`bt_assign_buf_N`, the ones `merge_assign_nets` keeps because
+they join two ports) are the common case. place_opt then builds repeaters
+around such a cell, and after that nothing moves it back.
+
+Run `place_stray_cells` between `hier_place_all` and `legalize_flat`:
+
+```tcl
+hier_place_all ...
+place_stray_cells -min_um 40 -report stray.tsv   # move the strays back onto their route
+legalize_flat
+place_stray_cells -min_um 40 --report_only       # the off-route count after legalizing
+```
+
+- **Where a cell belongs:** for each of the cell's nets, take the box of the
+  net's other pins. The cell's region runs between the medians of those
+  boxes' edges, in x and in y.
+- **What counts as a stray:** a combinational cell `-min_um` or more from that
+  region. Flops and latches only with `-flops`.
+- **The move:** to the nearest point of the region. A target inside a macro is
+  pushed to the macro's edge.
+- **Later rounds** catch the neighbours a move left off route.
+- **The report:** how many cells are off route, how many of those are assign
+  buffers, the wire, and the ten worst.
+
+On vedic_16x16, 59 cells were 5 µm or more off route, the worst 44 µm, and all
+59 were back on route after it. After `legalize_flat`: 188 strays against the
+control's 206, and 27.1 against 27.4 mm of wire. `legalize_flat` makes strays of
+its own as it removes overlaps, which is why the count after it is worth
+printing.
+
 ### `--spread`: use with caution
 
 The density spread pass retargets cells to neighboring bins. On the Nangate
@@ -741,8 +776,8 @@ skipped by default — time it through a multicycle in the SDC instead.
 
 ```bash
 plan_place start <plan_dir> ... --no_place --graph synth_opt.sgraph
-plan_place walk <plan_dir> [--per_module 2] [--screen 6] [--min_cells 20000] \
-    [--min_share 0.01] [--hours H] [--skip '<glob>']
+plan_place walk <plan_dir> [--per_module 2] [--min_cells 20000] [--min_share 0.01] \
+    [--wns_paths 50] [--wns_tol 0.002] [--screen N] [--hours H] [--skip '<glob>']
 plan_place status <plan_dir>
 ```
 
@@ -758,18 +793,32 @@ the hierarchy. `walk` puts the two together:
 1. A wave is every module whose parents are all done; the modules of a wave
    sit in different subtrees. Their levels are placed in one session command
    and timed once.
-2. The audit is cut one level below each (one audit per depth), and only the
-   moves of each module's own layout are kept — its child blocks and its own
-   `*` region; a move the plan already holds is not offered again.
-3. Each is screened rigidly on the server (seconds), and the best
-   `--per_module` of each module that the screen says help are written into
-   the targets together. The changed modules are placed again — one re-place
-   and one timing for the whole wave.
-4. Each move is judged on the failing paths it was meant to fix: the audit's
+2. The wave's placement is diagnosed before anything moves. `blame` splits
+   its TNS into logic — what fails with no wire at all, synthesis's to fix —
+   and placement, and charges each wire to its owner: a pair of blocks in a
+   module (`arrangement`), a block against the module's own logic
+   (`own-vs-block`), or the cells of one region (`cells`). The
+   `--wns_paths` worst endpoints' paths are followed stage by stage through
+   the blocks. Both go into `walk/w<n>.diagnosis.json`.
+3. The audit is cut one level below each module (one audit per depth), and
+   only the moves of each module's own layout are kept — its child blocks
+   and its own `*` region; a move the plan already holds is not offered
+   again. A move whose block blame charges nothing, and that no worst path
+   goes through, is dropped: its failing paths are not wire it owns. The rest
+   are ranked by blame's charge (every copy of the module counted), the
+   ones on worst paths first.
+4. Every one is screened rigidly on the server (seconds each; `--screen N`
+   caps it), and a screen counts if TNS improves, or if WNS does and TNS
+   does not get worse. The best `--per_module` of each module are written
+   into the targets together and the changed modules placed again — one
+   re-place and one timing for the whole wave.
+5. Each move is judged on the failing paths it was meant to fix: the audit's
    deficit on its block, in every copy, before and after. It is kept if that
-   fell. If the wave left the die's TNS worse, nothing is kept. A move not
-   kept has its targets line put back and its module placed once more.
-5. Each module's children are queued by the audit's deficit under them. A
+   fell — or, for a move screened for WNS alone, if the die's WNS improved
+   and those paths are no worse. If the wave left the die's TNS worse, or its
+   WNS worse by more than `--wns_tol` ns, nothing is kept. A move not kept
+   has its targets line put back and its module placed once more.
+6. Each module's children are queued by the audit's deficit under them. A
    leaf, a child under `--min_cells` cells or under `--min_share` of the
    deficit keeps the placer's own arrangement and is listed in `status` as
    not walked.

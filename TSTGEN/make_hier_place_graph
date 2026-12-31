@@ -103,6 +103,9 @@ if ( $wantPorts ) {
   }
 }
 
+#<!-- a net is on several pins, and its expansion depends only on the
+#     expression and the module: blast each one once per call -->
+my %blasted = ();
 foreach my $conn ( $MODULE_ALREADY{$module}->dbVNOMGetConn ) {
   $conn =~ s/^\s+//;
   $conn =~ s/\s*\;?\s*$//;
@@ -142,7 +145,8 @@ foreach my $conn ( $MODULE_ALREADY{$module}->dbVNOMGetConn ) {
     #     array_of_blasted_expr is the same expansion read_verilog uses for an
     #     assign: it splits a {a,b} concatenation, expands a[3:0] to its bits,
     #     and looks a bare bus name up in the module's wire and port widths. -->
-    my @netList = &array_of_blasted_expr($net, $module);
+    my $bl = $blasted{$net} //= [ &array_of_blasted_expr($net, $module) ];
+    my @netList = @$bl;
     unless ( @netList ) {
       push(@netList, $net);   #<!-- nothing known about it, take it as written -->
     }
@@ -1216,6 +1220,12 @@ use Benchmark;
 my $t0 = new Benchmark;
 
 my $noOfArguments = @_;
+#<!-- ELECTRON_PROFILE=1: wall seconds of each part, one line at the end -->
+my $prof = $ENV{ELECTRON_PROFILE} ? 1 : 0;
+my @profT = ();
+my $profMark = sub { push(@profT, [$_[0], Time::HiRes::time()]) if ( $prof ); };
+require Time::HiRes if ( $prof );
+$profMark->("start");
 #----------------- Defaults --------------------#
 my $module = $TOP_MODULE;
 my $nodeFile;
@@ -1543,6 +1553,7 @@ unless ( $nodeCnt > 0 ) {
   return;
 }
 
+$profMark->("nodes");
 #-------------------------------- write the nodefile ------------------------------#
 unless ( open(WRITE_PSEUDO_NODE, ">$nodeFile") ) {
   print "ERR-TST-WR_PS_GRPH : 006 : cannot open $nodeFile for writing\n";
@@ -1609,8 +1620,10 @@ if ( $nodeFileOnly ) {
 #     leaf cells while the nets are being collected, so a connection that runs
 #     hier_A -> buffer -> hier_B is two different nets, neither with two hier
 #     members, and it disappears rather than being collapsed. -->
+$profMark->("nodefile");
 my ($netToInst, $netToPin) =
     &dbfTstgenHierNetToInst($module, ($anchorMode ? 0 : $hierOnly), 1);
+$profMark->("net_to_inst");
 
 unless ( open(WRITE_PSEUDO_GRAPH, ">$graphFile") ) {
   print "ERR-TST-WR_PS_GRPH : 009 : cannot open $graphFile for writing\n";
@@ -1655,6 +1668,7 @@ my %modInput = map { $_ => 1 }
 my ($netCnt, $edgeCnt, $skipCnt, $noNodeCnt, $synthCnt, $unknownCnt) = (0,0,0,0,0,0);
 my $noPortNodeCnt = 0;
 
+$profMark->("weights");
 #-------------------------- group the nets into hyperedges ------------------------#
 #<!-- Normally one net is one hyperedge.  In anchor mode a hyperedge is a whole
 #     CONE: the nets and non-anchor instances reachable from each other, which
@@ -1692,14 +1706,23 @@ else {
   }
 }
 
+#<!-- per call, not per net: %ENV is magic, and one module here is 250k nets.
+#     A cell's pin drives or does not whatever net it is on, so each
+#     (cell, pin) is asked once. -->
+my $starNorm = $ENV{ELECTRON_STAR_NORM};
+my $portW = $ENV{ELECTRON_PORT_WEIGHT};
+$portW = undef if ( defined $portW && $portW eq "" );
+my $vinsts = $PSEUDO_VINST_ALREADY{$module};
+my %drives = ();
 foreach my $group ( @groups ) {
   my @groupNets = @$group;
   #<!-- only members that made it into the nodefile.  In anchor mode that is the
   #     anchors, and the non-anchor instances of the cone are what got us here
   #     rather than being endpoints themselves. -->
   my @members = ();
+  #<!-- no sort: the members are a set, ordered by node number below -->
   foreach my $net ( @groupNets ) {
-    foreach my $inst ( sort keys %{$netToInst->{$net}} ) {
+    foreach my $inst ( keys %{$netToInst->{$net}} ) {
       if ( exists $PSEUDO_NODE_NUM{$inst} ) {
         push(@members, $inst);
       }
@@ -1722,8 +1745,11 @@ foreach my $group ( @groups ) {
     }
   }
   #<!-- one instance twice on a net is one node, and one node is no edge -->
-  my %uniq = map { $PSEUDO_NODE_NUM{$_} => $_ } @members;
-  my @nodes = sort { $a <=> $b } keys %uniq;
+  #<!-- a fresh hash per net: a "my %uniq" is cleared and reused, and Perl
+  #     keeps a cleared hash's buckets, so after one wide net every later
+  #     "keys" walks them all (place_stray_cells lost 19 min to it) -->
+  my $uniq = { map { $PSEUDO_NODE_NUM{$_} => $_ } @members };
+  my @nodes = sort { $a <=> $b } keys %$uniq;
   if ( @nodes < 2 ) {
     next;
   }
@@ -1740,8 +1766,8 @@ foreach my $group ( @groups ) {
   my $centre;
   my $sawUnknown = 0;
   foreach my $node ( @nodes ) {
-    my $inst = $uniq{$node};
-    unless ( exists $PSEUDO_VINST_ALREADY{$module}{$inst} ) {
+    my $inst = $uniq->{$node};
+    unless ( exists $vinsts->{$inst} ) {
       #<!-- the port node is a bit, data[0], while the input list holds data -->
       my $portBase = $inst;
       $portBase =~ s/\[.*$//;
@@ -1751,13 +1777,15 @@ foreach my $group ( @groups ) {
       }
       next;
     }
-    my $cellref = $PSEUDO_VINST_ALREADY{$module}{$inst}->dbPimDBGetInstCellref;
+    my $cellref = $vinsts->{$inst}{cellref};
     #<!-- a cone spans several nets, and the anchor drives it if it drives any
     #     one of them; outside anchor mode this is the single net as before -->
     foreach my $gnet ( @groupNets ) {
       next unless ( exists $netToPin->{$gnet}{$inst} );
-      foreach my $pin ( sort keys %{$netToPin->{$gnet}{$inst}} ) {
-        my $drives = &dbfTstgenHierPinDrives($cellref, $pin);
+      #<!-- no sort: any driving pin makes the centre, and "unknown" only
+      #     counts when none does -->
+      foreach my $pin ( keys %{$netToPin->{$gnet}{$inst}} ) {
+        my $drives = $drives{"$cellref\0$pin"} //= &dbfTstgenHierPinDrives($cellref, $pin);
         if ( $drives == 1 ) { $centre = $node; last; }
         if ( $drives < 0 )  { $sawUnknown = 1; }
       }
@@ -1780,7 +1808,7 @@ foreach my $group ( @groups ) {
   #     logic every cell actually talks to: on a 900k-cell module the
   #     quadratic lower bound came out at 24 um an edge, against 4 um a net in
   #     another tool's placement of the same logic. -->
-  $w = $w / (scalar(@nodes) - 1) if ( $ENV{ELECTRON_STAR_NORM} );
+  $w = $w / (scalar(@nodes) - 1) if ( $starNorm );
   my $wcol = "";
   if ( $w != 1 ) { $wcol = sprintf(" %.4g", $w); $wtCnt++ if ( $w > 1 ); $wtMax = $w if ( $w > $wtMax ); }
   #<!-- ELECTRON_PORT_WEIGHT=<f>: an edge to one of the module's own ports
@@ -1788,12 +1816,11 @@ foreach my $group ( @groups ) {
   #     at full weight every chain of logic that reaches one is stretched out
   #     to it; on a 924k-cell module 0.1 took its own nets from 13.6 to 12.0
   #     um each (star weights and --linear on in both). -->
-  my $portW = $ENV{ELECTRON_PORT_WEIGHT};
   foreach my $node ( @nodes ) {
     next if ( $node == $centre );
     my $col = $wcol;
-    if ( defined $portW && $portW ne ""
-         && ( ! exists $PSEUDO_VINST_ALREADY{$module}{$uniq{$node}} || ! exists $PSEUDO_VINST_ALREADY{$module}{$uniq{$centre}} ) ) {
+    if ( defined $portW
+         && ( ! exists $vinsts->{$uniq->{$node}} || ! exists $vinsts->{$uniq->{$centre}} ) ) {
       $col = sprintf(" %.4g", $w * $portW);
     }
     print WRITE_PSEUDO_GRAPH "$centre $node$col\n";
@@ -1802,7 +1829,12 @@ foreach my $group ( @groups ) {
 }
 
 close(WRITE_PSEUDO_GRAPH);
-
+$profMark->("edges");
+if ( $prof ) {
+  print "PROFILE write_pseudo_graph $module:";
+  for ( my $i = 1 ; $i < @profT ; $i++ ) { printf(" %s %.2f", $profT[$i][0], $profT[$i][1] - $profT[$i-1][1]); }
+  print "\n";
+}
 
 my $groupWord = ( $anchorMode ? "logic cones" : "nets" );
 print "INFO-TST-WR_PS_GRPH : 010 : wrote $edgeCnt edges from $netCnt $groupWord of $module to $graphFile\n";

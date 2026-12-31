@@ -1,0 +1,422 @@
+#****f* /place_stray_cells
+#  place_stray_cells
+# FUNCTION
+#  Finds the combinational cells the placer left far from the nets they sit
+#  on, and moves each one back between its real drivers and loads, before
+#  legalize_flat and before any buffering.
+#
+#  WHY.  hier_place_all places a module's cells inside the module's box.  A
+#  cell whose driver and loads are all OUTSIDE the module -- a feedthrough,
+#  most often an assign buffer (bt_assign_buf_N) that merge_assign_nets kept
+#  because it joins two ports -- is placed somewhere between the module's two
+#  pins, which may be nowhere near the route its net takes.  On one tile 3,184
+#  of 12,285 assign buffers were 40 um or more off route, 749 mm of wire, and
+#  place_opt then built repeaters around them: once the repeaters are there,
+#  nothing moves the cell back.  Logic cells that mostly talk outside their
+#  module stray the same way.
+#
+#  WHERE A CELL BELONGS.  Goto's optimal region, as improve_congestion uses
+#  it: the bounding box of each of the cell's nets WITHOUT the cell, and the
+#  region between the medians of those boxes' low and high edges, in x and in
+#  y separately.  Anywhere in it the cell's own wirelength is the least it can
+#  be with everything else held still; for a buffer on two two-pin nets it is
+#  the box between its driver and its load.  A cell's distance to that region
+#  (Manhattan, from its centre) is how far off route it is.
+#
+#  THE MOVE.  A cell -min_um or more off route goes to the nearest point of
+#  its region -- the least move that puts it on route.  A chain of strays (a
+#  feedthrough at every level of the hierarchy) pulls itself straight over
+#  a few rounds: in the rounds after the first, a stray or a cell that moved
+#  goes to its region at any distance, and any other cell on a net with a
+#  moved one goes too if the move left it -min_um off route.  A target
+#  inside a macro is pushed to the macro's nearest edge, and everything is
+#  kept inside the rows.  Positions are not legal afterwards: legalize_flat
+#  runs next, as it would have anyway.
+#
+#  WHAT IT MOVES.  PLACED CORE cells that are not flops or latches (-flops
+#  takes those too).  FIXED cells, macros and ports are where they are.  Nets
+#  of -fanout_limit pins or more say nothing about where one cell belongs and
+#  are left out of the regions, as in improve_congestion, but counted in the
+#  wirelength reported.
+#
+#  THE REPORT.  The off-route count (assign buffers on their own line), the
+#  wire it costs, the wire the moves saved, and the ten worst, each with its
+#  cell, distance, and where it was and went.  --report_only measures and
+#  moves nothing; -report <file> lists every off-route cell.
+#
+# SYNOPSIS
+#  place_stray_cells [-min_um 40] [-iters 4] [-fanout_limit n] [-flops]
+#                    [-report <file>] [--report_only]
+#
+# OUTPUTS
+#  instance locations in CADB, and the instance boxes
+#****
+sub place_stray_cells {
+
+use Benchmark;
+my $t0 = new Benchmark;
+
+my $noOfArguments = @_;
+my $minUm = 40;
+my $iters = 4;
+my $fanoutLimit = 0;
+my $flops = 0;
+my $reportOnly = 0;
+my $reportFile = "";
+my $show = 10;
+
+if ( $noOfArguments > 0 && ($_[0] eq '-h' || $_[0] eq '-help' || $_[0] eq 'HELP') ) {
+  print "Usage : place_stray_cells -min_um <off route this far is a stray, default 40>\n";
+  print "                          -iters <rounds, default 4>\n";
+  print "                          -fanout_limit <leave out nets this big, default\n";
+  print "                                         the global fanout limit>\n";
+  print "                          -flops        move flops and latches too\n";
+  print "                          -report <file> every off-route cell, one a line\n";
+  print "                          -n <the worst listed, default 10>\n";
+  print "                          --report_only measure and move nothing\n";
+  print "\n";
+  print "        Run after hier_place_all, before legalize_flat.  A combinational\n";
+  print "        cell -min_um or more from where its nets want it (the optimal\n";
+  print "        region of its nets without it) moves to the nearest point of\n";
+  print "        that region: a feedthrough assign buffer goes back between its\n";
+  print "        real driver and loads before place_opt buffers around it.\n";
+  return;
+}
+for ( my $i = 0 ; $i < $noOfArguments ; $i++ ) {
+  if    ( $_[$i] eq "-min_um" )        { $minUm = $_[$i+1]; $i++; }
+  elsif ( $_[$i] eq "-iters" )         { $iters = $_[$i+1]; $i++; }
+  elsif ( $_[$i] eq "-fanout_limit" )  { $fanoutLimit = $_[$i+1]; $i++; }
+  elsif ( $_[$i] eq "-report" )        { $reportFile = $_[$i+1]; $i++; }
+  elsif ( $_[$i] eq "-n" )             { $show = $_[$i+1]; $i++; }
+  elsif ( $_[$i] eq "-flops" )         { $flops = 1; }
+  elsif ( $_[$i] eq "--report_only" )  { $reportOnly = 1; }
+  else { print "WARN-ALG-PL_STRAY : 001 : invalid option $_[$i]\n"; }
+}
+
+#<!-- ELECTRON_PROFILE=1: wall seconds of each part, one line at the end -->
+my $prof = $ENV{ELECTRON_PROFILE} ? 1 : 0;
+require Time::HiRes if ( $prof );
+my @profT = ();
+my $profMark = sub { push(@profT, [$_[0], Time::HiRes::time()]) if ( $prof ); };
+my $profLine = sub {
+  return unless ( $prof );
+  print "PROFILE place_stray_cells:";
+  for ( my $i = 1 ; $i < @profT ; $i++ ) { printf(" %s %.2f", $profT[$i][0], $profT[$i][1] - $profT[$i-1][1]); }
+  print "\n";
+};
+$profMark->("start");
+my $dbu = $GLOBAL->dbfGlobalGetDBU;
+unless ( defined $dbu && $dbu > 0 ) {
+  print "ERR-ALG-PL_STRAY : 002 : database units are not set\n";
+  return;
+}
+my $flplanID = $FLOORPLAN_LOOKUP{"$TOP_MODULE/_self_"};
+unless ( defined $flplanID && exists $FLOORPLAN_ALREADY{$flplanID} ) {
+  print "ERR-ALG-PL_STRAY : 003 : module $TOP_MODULE has no floorplan\n";
+  return;
+}
+if ( $fanoutLimit <= 0 ) {
+  my $g = $GLOBAL->dbfGlobalGetFanoutLimit;
+  $fanoutLimit = ( defined $g && $g > 0 ) ? $g : 100;
+}
+my $minD = $minUm * $dbu;
+
+#<!-- the rows' extent: where a moved cell's centre may go -->
+my $rowH = $GLOBAL->dbGlobalGetRowHeight;
+$rowH = ( defined $rowH && $rowH > 0 ) ? int($rowH * $dbu + 0.5) : 0;
+my ($bx0, $by0, $bx1, $by1);
+foreach my $tag ( $FLOORPLAN_ALREADY{$flplanID}->dbFlplanGetRows ) {
+  my @f = split(/\s+/, $tag);
+  next unless ( @f >= 8 );
+  my ($x0, $y, $numX, $stepX) = ($f[2], $f[3], $f[5], $f[7]);
+  my $x1 = $x0 + $numX * $stepX;
+  $bx0 = $x0 if ( !defined $bx0 || $x0 < $bx0 );
+  $bx1 = $x1 if ( !defined $bx1 || $x1 > $bx1 );
+  $by0 = $y if ( !defined $by0 || $y < $by0 );
+  $by1 = $y + $rowH if ( !defined $by1 || $y + $rowH > $by1 );
+}
+unless ( defined $bx0 ) {
+  print "ERR-ALG-PL_STRAY : 004 : $TOP_MODULE has no ROWs, run floorplan first\n";
+  return;
+}
+
+#------------------------------ the nodes --------------------------------#
+my @nName = (); my @nX = (); my @nY = ();
+my %nodeOf = (); my %portNode = ();
+my @mov = ();          #<!-- node -> 1 if it may move -->
+my @hw = (); my @hh = ();   #<!-- node -> half width, half height -->
+my @macros = ();       #<!-- [x0, y0, x1, y1] of FIXED or non-CORE blocks -->
+my ($unplaced, $nMov) = (0, 0);
+foreach my $inst ( sort keys %CADB ) {
+  my $ref = $CADB{$inst}->dbCadbGetCellref;
+  next unless ( defined $ref && exists $PLDB{$ref} );
+  my @size = $PLDB{$ref}->dbMdbGetSize;
+  next unless ( @size >= 2 );
+  my $st = $CADB{$inst}->dbCadbGetStatus;
+  $st = "" unless ( defined $st );
+  if ( $st ne "PLACED" && $st ne "FIXED" ) { $unplaced++; next; }
+  my ($w, $h) = ( $size[0] * $dbu, $size[1] * $dbu );
+  my $o = $CADB{$inst}->dbCadbGetOrient;
+  ($w, $h) = ($h, $w) if ( defined $o && $o =~ m/^F?[EW]$/ );
+  my @loc = $CADB{$inst}->dbCadbGetLoc;
+  my $n = @nName;
+  push(@nName, $inst);
+  push(@nX, $loc[0] + $w / 2);
+  push(@nY, $loc[1] + $h / 2);
+  push(@hw, $w / 2); push(@hh, $h / 2);
+  $nodeOf{$inst} = $n;
+  my $class = $PLDB{$ref}->dbMdbGetClass;
+  $class = "" unless ( defined $class );
+  my $m = 0;
+  if ( $st eq "FIXED" || $class !~ m/^CORE/ ) {
+    push(@macros, [$loc[0], $loc[1], $loc[0] + $w, $loc[1] + $h]) if ( $rowH > 0 && $h > $rowH );
+  }
+  elsif ( $flops || &dbfFlatNodeType($ref) ne "seq" ) {
+    $m = 1; $nMov++;
+  }
+  push(@mov, $m);
+}
+$profMark->("cells");
+foreach my $port ( sort keys %{$PORTS_ALREADY{$TOP_MODULE}} ) {
+  my $st = $PORTS_ALREADY{$TOP_MODULE}{$port}->dbPortGetStatus;
+  next unless ( defined $st && ($st == 2 || $st == 3) );
+  my @loc = $PORTS_ALREADY{$TOP_MODULE}{$port}->dbPortGetLoc;
+  next unless ( @loc >= 2 && defined $loc[0] && defined $loc[1] );
+  my $n = @nName;
+  push(@nName, $port); push(@nX, $loc[0]); push(@nY, $loc[1]);
+  push(@hw, 0); push(@hh, 0); push(@mov, 0);
+  $portNode{$port} = $n;
+}
+my %portsOnNet = ();
+foreach my $port ( keys %portNode ) {
+  my @conn = $PORTS_ALREADY{$TOP_MODULE}{$port}->dbPortGetConn;
+  push(@{$portsOnNet{$conn[0]}}, $port) if ( @conn && defined $conn[0] );
+}
+
+#------------------------------- the nets --------------------------------#
+$profMark->("ports");
+my @netNodes = (); my @netOpt = ();
+my @nNets = ();        #<!-- node -> [nets it is on, optimised ones only] -->
+my @allNets = sort keys %NETS_ALREADY;
+$profMark->("netsort");
+foreach my $net ( @allNets ) {
+  next if ( $net eq "" || $net =~ m/\d*\'b[01]+/ );
+  if ( exists $NETS_ROUTING_ALREADY{$net} ) {
+    my $use = $NETS_ROUTING_ALREADY{$net}->dbNetGetType;
+    next if ( defined $use && ($use eq "POWER" || $use eq "GROUND") );
+  }
+  #<!-- a fresh hash per net, never a "my %on" cleared and reused: Perl keeps
+  #     a cleared hash's buckets, so after one wide net (a reset or a scan
+  #     enable) every later net walks thousands of empty buckets in "keys" --
+  #     and the sub's pad keeps the hash from one call to the next.  That was
+  #     19 and 23 minutes of a 3.3M-cell tile's place for two calls, and 50 s
+  #     against 5 s for a second call on an 800k-cell design. -->
+  my $on = {};
+  foreach my $k ( keys %{$NETS_ALREADY{$net}} ) {
+    if    ( exists $nodeOf{$k} )   { $on->{$nodeOf{$k}} = 1; }
+    elsif ( exists $portNode{$k} ) { $on->{$portNode{$k}} = 1; }
+    elsif ( $k eq "PIN" && exists $portsOnNet{$net} ) { $on->{$portNode{$_}} = 1 foreach ( @{$portsOnNet{$net}} ); }
+  }
+  my @nodes = sort { $a <=> $b } keys %$on;
+  next unless ( @nodes >= 2 );
+  my $e = @netNodes;
+  push(@netNodes, \@nodes);
+  my $opt = ( @nodes < $fanoutLimit ) ? 1 : 0;
+  push(@netOpt, $opt);
+  next unless ( $opt );
+  foreach my $n ( @nodes ) { push(@{$nNets[$n]}, $e) if ( $mov[$n] ); }
+}
+$profMark->("nets");
+my $nNet = @netNodes;
+
+my $netLen = sub {
+  my $nodes = $netNodes[$_[0]];
+  my ($x0, $x1, $y0, $y1) = (1e30, -1e30, 1e30, -1e30);
+  foreach my $n ( @$nodes ) {
+    $x0 = $nX[$n] if ( $nX[$n] < $x0 ); $x1 = $nX[$n] if ( $nX[$n] > $x1 );
+    $y0 = $nY[$n] if ( $nY[$n] < $y0 ); $y1 = $nY[$n] if ( $nY[$n] > $y1 );
+  }
+  return ( ($x1 - $x0) + ($y1 - $y0) );
+};
+
+#<!-- the optimal region of node n: per net, the box of its other nodes; the
+#     region is between the middle two of the sorted low and high edges -->
+my $region = sub {
+  my ($n) = @_;
+  my (@ex, @ey);
+  foreach my $e ( @{$nNets[$n] || []} ) {
+    my ($x0, $x1, $y0, $y1) = (1e30, -1e30, 1e30, -1e30);
+    foreach my $m ( @{$netNodes[$e]} ) {
+      next if ( $m == $n );
+      $x0 = $nX[$m] if ( $nX[$m] < $x0 ); $x1 = $nX[$m] if ( $nX[$m] > $x1 );
+      $y0 = $nY[$m] if ( $nY[$m] < $y0 ); $y1 = $nY[$m] if ( $nY[$m] > $y1 );
+    }
+    next if ( $x1 < $x0 );
+    push(@ex, $x0, $x1); push(@ey, $y0, $y1);
+  }
+  return () unless ( @ex );
+  @ex = sort { $a <=> $b } @ex; @ey = sort { $a <=> $b } @ey;
+  my $k = @ex / 2;
+  return ($ex[$k - 1], $ex[$k], $ey[$k - 1], $ey[$k]);
+};
+my $near = sub {     #<!-- nearest point of [lo, hi] to v -->
+  my ($v, $lo, $hi) = @_;
+  return ( $v < $lo ? $lo : $v > $hi ? $hi : $v );
+};
+
+#------------------------------ measure ----------------------------------#
+my $isAsg = sub { return ( $nName[$_[0]] =~ m/(^|\/)bt_assign_buf_\d+$/ ) ? 1 : 0; };
+my (%off, %offAsg);
+my ($nAsg, $wireOff) = (0, 0);
+my %where = ();      #<!-- node -> [x, y] where it started, for the report -->
+for ( my $n = 0 ; $n < @nName ; $n++ ) {
+  next unless ( $mov[$n] && $nNets[$n] );
+  my $a = $isAsg->($n);
+  $nAsg += $a;
+  my @r = $region->($n);
+  next unless ( @r );
+  my $tx = $near->($nX[$n], $r[0], $r[1]); my $ty = $near->($nY[$n], $r[2], $r[3]);
+  my $d = abs($tx - $nX[$n]) + abs($ty - $nY[$n]);
+  next unless ( $d >= $minD );
+  $off{$n} = $d;
+  $offAsg{$n} = 1 if ( $a );
+}
+$profMark->("measure");
+my $nOff = keys %off;
+my $nOffAsg = keys %offAsg;
+my $allBefore = 0; $allBefore += $netLen->($_) for ( 0 .. $nNet - 1 );
+my $sumOff = 0; $sumOff += $_ foreach ( values %off );
+printf("INFO-ALG-PL_STRAY : 005 : %d of %d movable cell(s) %d um or more off route (%.1f mm off in all); assign buffers: %d of %d\n",
+       $nOff, $nMov, $minUm, $sumOff / $dbu / 1000, $nOffAsg, $nAsg);
+
+$profMark->("wire");
+my @worst = sort { $off{$b} <=> $off{$a} || $a <=> $b } keys %off;
+if ( $reportFile ne "" ) {
+  if ( open(my $fh, ">", $reportFile) ) {
+    print $fh "cell\tref\toff_um\tx_um\ty_um\tassign\n";
+    foreach my $n ( @worst ) {
+      printf $fh ("%s\t%s\t%.1f\t%.2f\t%.2f\t%d\n", $nName[$n], $CADB{$nName[$n]}->dbCadbGetCellref,
+                  $off{$n} / $dbu, $nX[$n] / $dbu, $nY[$n] / $dbu, exists $offAsg{$n} ? 1 : 0);
+    }
+    close($fh);
+  }
+  else { print "WARN-ALG-PL_STRAY : 006 : cannot write $reportFile\n"; }
+}
+if ( $reportOnly || $nOff == 0 ) {
+  my $i = 0;
+  foreach my $n ( @worst ) {
+    last if ( $i++ >= $show );
+    printf("INFO-ALG-PL_STRAY : 011 :   %s (%s) %.1f um off route at %.1f,%.1f\n", $nName[$n],
+           $CADB{$nName[$n]}->dbCadbGetCellref, $off{$n} / $dbu, $nX[$n] / $dbu, $nY[$n] / $dbu);
+  }
+  $profMark->("report"); $profLine->();
+  my $t1 = new Benchmark;
+  print "Command place_stray_cells took:", timestr(timediff($t1, $t0)), "\n";
+  return;
+}
+
+#------------------------------- move ------------------------------------#
+my %moved = ();
+my $place = sub {      #<!-- node n to (x, y): kept off macros, inside the rows -->
+  my ($n, $x, $y) = @_;
+  foreach my $b ( @macros ) {
+    next unless ( $x > $b->[0] && $x < $b->[2] && $y > $b->[1] && $y < $b->[3] );
+    my @c = ( [$x - $b->[0], $b->[0] - $hw[$n], $y], [$b->[2] - $x, $b->[2] + $hw[$n], $y],
+              [$y - $b->[1], $x, $b->[1] - $hh[$n]], [$b->[3] - $y, $x, $b->[3] + $hh[$n]] );
+    my ($best) = sort { $a->[0] <=> $b->[0] } @c;
+    if ( $best->[1] == $x ) { $y = $best->[2]; } else { $x = $best->[1]; }
+    last;
+  }
+  $x = $bx0 + $hw[$n] if ( $x < $bx0 + $hw[$n] ); $x = $bx1 - $hw[$n] if ( $x > $bx1 - $hw[$n] );
+  $y = $by0 + $hh[$n] if ( $y < $by0 + $hh[$n] ); $y = $by1 - $hh[$n] if ( $y > $by1 - $hh[$n] );
+  return 0 if ( abs($x - $nX[$n]) + abs($y - $nY[$n]) < 1 );
+  $where{$n} = [$nX[$n], $nY[$n]] unless ( exists $where{$n} );
+  ($nX[$n], $nY[$n]) = ($x, $y);
+  $moved{$n} = 1;
+  return 1;
+};
+my @todo = @worst;
+for ( my $it = 1 ; $it <= $iters && @todo ; $it++ ) {
+  my ($cnt, %next) = (0);
+  foreach my $n ( @todo ) {
+    my @r = $region->($n);
+    next unless ( @r );
+    my $tx = $near->($nX[$n], $r[0], $r[1]); my $ty = $near->($nY[$n], $r[2], $r[3]);
+    my $d = abs($tx - $nX[$n]) + abs($ty - $nY[$n]);
+    #<!-- a stray, or a cell already moved, goes to its region at any
+    #     distance after the first round; any other cell only when it is a
+    #     stray now, because a neighbour's move left it off route -->
+    next if ( $d < $minD && ($it == 1 || !(exists $off{$n} || exists $moved{$n})) );
+    next unless ( $place->($n, $tx, $ty) );
+    $cnt++;
+    #<!-- the next round: this cell and every movable cell on its nets --
+    #     its move changed their regions -->
+    $next{$n} = 1;
+    foreach my $e ( @{$nNets[$n]} ) {
+      foreach my $m ( @{$netNodes[$e]} ) { $next{$m} = 1 if ( $mov[$m] ); }
+    }
+  }
+  print "INFO-ALG-PL_STRAY : 008 : round $it: $cnt cell(s) moved\n";
+  @todo = sort { $a <=> $b } keys %next;
+  last unless ( $cnt );
+}
+
+#<!-- a cell a later round moved back where it began is not a move -->
+#<!-- the nets of every cell moved, before (each put back for a moment)
+#     and after -->
+$profMark->("moves");
+my %touched = ();
+foreach my $n ( keys %moved ) { $touched{$_} = 1 foreach ( @{$nNets[$n]} ); }
+my $lenTouched = sub { my $s = 0; $s += $netLen->($_) foreach ( keys %touched ); return $s; };
+my $lenAfter = $lenTouched->();
+my %now = map { $_ => [$nX[$_], $nY[$_]] } keys %where;
+($nX[$_], $nY[$_]) = @{$where{$_}} foreach ( keys %where );
+my $lenBefore = $lenTouched->();
+($nX[$_], $nY[$_]) = @{$now{$_}} foreach ( keys %now );
+my $nMoved = 0;
+foreach my $n ( sort { $a <=> $b } keys %moved ) {
+  my ($x, $y) = ( $nX[$n] - $hw[$n], $nY[$n] - $hh[$n] );
+  my @was = $CADB{$nName[$n]}->dbCadbGetLoc;
+  next if ( abs($was[0] - $x) < 1 && abs($was[1] - $y) < 1 );
+  $CADB{$nName[$n]}->dbCadbSetLoc(int($x + 0.5), int($y + 0.5));
+  #<!-- as in legalize_flat: the placer keeps a parallel location for flops -->
+  if ( $flops && exists $PLACE{$TOP_MODULE} && $PLACE{$TOP_MODULE}->dbPlaceGetIsInstFlop($nName[$n]) ) {
+    $PLACE{$TOP_MODULE}->dbPlaceSetFlopLoc($nName[$n], int($x + 0.5), int($y + 0.5));
+  }
+  $nMoved++;
+}
+$profMark->("writeback");
+my $allAfter = 0; $allAfter += $netLen->($_) for ( 0 .. $nNet - 1 );
+#<!-- every movable cell measured again, not only the first strays: a
+#     neighbour's move can leave a cell off route -->
+$profMark->("wire_after");
+my ($stillOff, $stillAsg) = (0, 0);
+for ( my $n = 0 ; $n < @nName ; $n++ ) {
+  next unless ( $mov[$n] && $nNets[$n] );
+  my @r = $region->($n);
+  next unless ( @r );
+  my $d = abs($near->($nX[$n], $r[0], $r[1]) - $nX[$n]) + abs($near->($nY[$n], $r[2], $r[3]) - $nY[$n]);
+  next unless ( $d >= $minD );
+  $stillOff++; $stillAsg++ if ( $isAsg->($n) );
+}
+$profMark->("remeasure");
+printf("INFO-ALG-PL_STRAY : 009 : %d cell(s) moved; their nets %.1f -> %.1f mm, the design %.1f -> %.1f mm (%+.2f%%)\n",
+       $nMoved, $lenBefore / $dbu / 1000, $lenAfter / $dbu / 1000, $allBefore / $dbu / 1000, $allAfter / $dbu / 1000,
+       $allBefore > 0 ? 100 * ($allAfter - $allBefore) / $allBefore : 0);
+printf("INFO-ALG-PL_STRAY : 010 : still %d um or more off route: %d cell(s), %d before (assign buffers %d)%s\n",
+       $minUm, $stillOff, $nOff, $stillAsg, $stillOff ? " -- a macro or the die edge in the way, or -iters too few" : "");
+my $i = 0;
+foreach my $n ( @worst ) {
+  last if ( $i++ >= $show );
+  my $w = $where{$n} || [$nX[$n], $nY[$n]];
+  printf("INFO-ALG-PL_STRAY : 007 :   %s (%s) %.1f um off route: %.1f,%.1f -> %.1f,%.1f\n", $nName[$n],
+         $CADB{$nName[$n]}->dbCadbGetCellref, $off{$n} / $dbu, $w->[0] / $dbu, $w->[1] / $dbu, $nX[$n] / $dbu, $nY[$n] / $dbu);
+}
+&set_inst_box if ( $nMoved > 0 );
+$profMark->("inst_box"); $profLine->();
+
+my $t1 = new Benchmark;
+print "Command place_stray_cells took:", timestr(timediff($t1, $t0)), "\n";
+}# sub place_stray_cells
+
+1;

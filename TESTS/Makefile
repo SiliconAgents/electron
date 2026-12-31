@@ -288,11 +288,14 @@ nangate_plan_audit:
 # (plan_audit/netlist.v) puts mb (B1, B2) under the top with leaves ma, mc, me
 # and md (D1).  With --min_cells 2 --min_share 0.03:
 #   same   the top placed twice with nothing changed: the same; walk goes on
+#   diag   each wave is diagnosed first: blame (plan_audit/blame.owners.tsv:
+#          A-C 60 ns at the top, B's own logic 20 ns) and the worst paths
+#          (plan_audit/worst.tsv: through A and C)
 #   wave 0 top_m: of the audit's moves only A is the top's (B's own region and
 #          B/B1 are mb's); A's paths 100 -> 90 ns, kept.  mb queued (16% of
 #          the deficit: B, B/B1, B/B2); md (2.5%) not; ma, mc, me leaves
-#   wave 1 mb: B/B1 screened -0.51%, not placed; B's own region 30 -> 24 ns,
-#          kept; mb1, mb2 leaves
+#   wave 1 mb: B/B1 is charged nothing and on no worst path: not screened;
+#          B's own region 30 -> 24 ns, kept; mb1, mb2 leaves
 #   torn   E at the top, B/B2 at mb: listed, never moved
 # No control re-place anywhere.  The same walk again finds nothing to do.
 # Then three more plans:
@@ -302,6 +305,9 @@ nangate_plan_audit:
 #   _back  the session places A 20% of the top's width off its line: A's
 #          paths 100 -> 110 ns, rejected, its line put back and the top placed
 #          again (TNS -1000); mb's move still kept (-994)
+#   _wns   a worst path through B/B1, whose move leaves TNS as it is and
+#          takes WNS -0.5 -> -0.45: screened, placed with B's own region,
+#          kept on WNS with its paths no worse
 #   _drift every placement of the top moves C: the walk stops before wave 0
 # A plan not started with --no_place is refused.  About 90 s, no LSF.
 # PLAN_PLACE=<an older plan_place> runs the same checks on it (the control).
@@ -325,6 +331,9 @@ nangate_plan_walk:
 	$(call PW_RUN,$(PW),,walk)
 	$(call PW_EXPECT,$(PW),the top placed twice with nothing changed: the same layout and the same timing)
 	$(call PW_EXPECT,$(PW),wave 0: top_m (12 cells))
+	$(call PW_EXPECT,$(PW),blame: logic -100.0 (fails with no wire: synthesis's)$(COMMA) placement -900.0; charged arrangement 60.0 ns$(COMMA) own-vs-block 20.0 ns$(COMMA) cells 15.0 ns)
+	$(call PW_EXPECT,$(PW),worst 2 path(s) go through: C (2$(COMMA) slack -0.500)$(COMMA) A (1$(COMMA) slack -0.500))
+	test -s $(PW)/walk/w0.diagnosis.json -a -s $(PW)/blame/w1.owners.tsv || { echo "nangate_plan_walk: the diagnosis was not kept"; exit 1; }
 	$(call PW_EXPECT,$(PW),audit level 1: TNS -1000.0)
 	$(call PW_EXPECT,$(PW),torn: E coherence 0.30$(COMMA) 20.0 ns$(COMMA) self_far 0 -- split it$(COMMA) do not move it)
 	$(call PW_EXPECT,$(PW),top_m: screening 1 move(s) from TNS -1000.0)
@@ -337,7 +346,8 @@ nangate_plan_walk:
 	$(call PW_EXPECT,$(PW),wave 1: mb (5 cells))
 	$(call PW_EXPECT,$(PW),audit level 2: TNS -990.0)
 	$(call PW_EXPECT,$(PW),torn: B/B2 coherence 0.20$(COMMA) 80.0 ns$(COMMA) self_far 7 -- reshape it$(COMMA) do not move it)
-	$(call PW_EXPECT,$(PW),screen c0 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -990.0 -> -995.0 (-0.51%))
+	$(call PW_EXPECT,$(PW),not screened: B/B1: blame charges no wire to it and no worst path goes through it -- none of its 50.0 ns is placement a move can fix)
+	$(call PW_EXPECT,$(PW),mb: screening 1 move(s) from TNS -990.0)
 	$(call PW_EXPECT,$(PW),accepted: B (own logic): its failing paths 30.0 -> 24.0 ns)
 	$(call PW_EXPECT,$(PW),wave 1: TNS -990.0 -> -984.0$(COMMA) 1 of 1 kept)
 	$(call PW_EXPECT,$(PW),not walked: mb1: a leaf: no child blocks to arrange)
@@ -371,6 +381,13 @@ nangate_plan_walk:
 	grep -qxF "$$(printf 'top_m\tA\t0.20\t0.50\th=0.2')" $(PW)_back/plan.block_targets.tsv || { echo "nangate_plan_walk: A's line was not put back"; cat $(PW)_back/plan.block_targets.tsv; exit 1; }
 	$(call PW_TNS,$(PW)_back,-994.0)
 	test `grep -c '"verdict": "rejected"' $(PW)_back/kb/trials.jsonl` = 1 || { echo "nangate_plan_walk: the rejected move is not in the knowledge base"; exit 1; }
+	$(call PW_SETUP,$(PW)_wns,true)
+	printf 'SHIFT\tA\t1\t0\nSHIFT\tB/B1\t0\t0\nOWN\tB\t-1\t0\nWNS\tB/B1\t0\t-0.01\n' > $(PW)_wns/photon.ep.want.tsv
+	{ cat plan_audit/worst.tsv ; printf 'B/B1/x1/D\t-0.5000\tB/B1/x1/CK B/B1/x1/D\n' ; } > $(PW)_wns/photon.ep.worst.tsv
+	$(call PW_RUN,$(PW)_wns,,walk)
+	$(call PW_EXPECT,$(PW)_wns,screen c1 B/B1: pull 15 um at coherence 0.80$(COMMA) moved +0.0$(COMMA)-5.0 um -> mb B1 0.2500 0.0625: TNS -990.0 -> -990.0 (+0.00%)$(COMMA) WNS -0.5000 -> -0.4500)
+	$(call PW_EXPECT,$(PW)_wns,accepted: B/B1: WNS -0.5000 -> -0.4500$(COMMA) its failing paths 50.0 -> 50.0 ns)
+	$(call PW_EXPECT,$(PW)_wns,wave 1: TNS -990.0 -> -984.0$(COMMA) 2 of 2 kept)
 	$(call PW_SETUP,$(PW)_drift,true)
 	touch $(PW)_drift/session_drift
 	$(call PW_WALK,$(PW)_drift,,walk) ; test $$rc != 0 || { echo "nangate_plan_walk: a session that is not deterministic was walked"; exit 1; }
@@ -727,6 +744,52 @@ nangate_fp_def: nangate_fixed_fp
 	grep -q "^- w1/ram1 TESTRAM" workarea/fp_def.legal.def || { echo "nangate_fp_def: w1/ram1 lost its name"; exit 1; }
 	python3 check_fp_def.py workarea/fp_in.def workarea/fp_def.legal.def 98 47 110 63
 	@echo "nangate_fp_def: all expected results"
+
+# nangate_stray_cells: place_stray_cells, between hier_place_all and
+# legalize_flat, moves a combinational cell that sits -min_um or more from
+# where its nets want it back onto their route, before anything buffers
+# around it.  Two designs, each judged from the written DEF by
+# stray/check_stray.py (the optimal region from the DEF, not the session):
+#   vedic   vedic_16x16 as nangate_recurse_qp places it, once with
+#           place_stray_cells -min_um 5 and once without (the control): the
+#           placer's own strays (59, the worst 44 um) are on route after it,
+#           and the legalized DEF has fewer strays and less wire than the
+#           control's, with no overlaps
+#   asg     the feedthrough assign buffers merge_assign_nets keeps: one of
+#           them and an inverter put in the die's far corner, then moved
+#           back; both on route after legalize_flat.  Also proves
+#           set_instance_location places an instance (it refused all).
+ST_LEF = library/NangateOpenCellLibrary_PDKv1_2_v2008_10.lef
+ST_RUN = cd workarea/stray && PATH=/usr/bin:$$PATH ELECTRON_HOME=$(ELECTRON) $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f $(1).tcl > $(1).log 2>&1
+ST_EXPECT = grep -qF -- "$(2)" workarea/stray/$(1).log || { echo "nangate_stray_cells: expected \"$(2)\" in workarea/stray/$(1).log"; exit 1; }
+ST_CHK = cd workarea/stray && python3 ../../stray/check_stray.py $(1).def ../../$(ST_LEF) $(2) > $(1).chk
+nangate_stray_cells:
+	mkdir -p workarea/stray && find workarea/stray -mindepth 1 -maxdepth 1 ! -name ".nfs*" -exec rm -rf {} +
+	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/vedic_filter.vg
+	sed 's/@TAG@/fix/; s/@STRAY@/place_stray_cells -min_um 5 -report fix.stray.tsv/' stray/vedic.tcl > workarea/stray/fix.tcl
+	sed 's/@TAG@/ctl/; s/@STRAY@//' stray/vedic.tcl > workarea/stray/ctl.tcl
+	sed 's/@FAR@/118000/g' stray/assigns.tcl > workarea/stray/asg.tcl
+	$(call ST_RUN,fix)
+	$(call ST_RUN,ctl)
+	$(call ST_RUN,asg)
+	$(call ST_EXPECT,fix,INFO-ALG-PL_STRAY : 005 : 59 of 3617 movable cell(s) 5 um or more off route)
+	$(call ST_EXPECT,fix,INFO-ALG-PL_STRAY : 010 : still 5 um or more off route: 0 cell(s), 59 before)
+	$(call ST_EXPECT,fix,A3/_165_ (XOR2_X1) 43.9 um off route)
+	[ "$$(wc -l < workarea/stray/fix.stray.tsv)" = 60 ] || { echo "nangate_stray_cells: fix.stray.tsv should list 59 cells"; exit 1; }
+	$(call ST_CHK,fix.hier,--min_um 5)
+	$(call ST_CHK,fix,--min_um 5)
+	$(call ST_CHK,ctl.hier,--min_um 5)
+	[ "$$(cut -d" " -f10 workarea/stray/fix.hier.chk)" = "$$(cut -d" " -f10 workarea/stray/ctl.hier.chk)" ] || { echo "nangate_stray_cells: the two vedic placements differ before place_stray_cells"; exit 1; }
+	$(call ST_CHK,fix.legal,--min_um 5)
+	$(call ST_CHK,ctl.legal,--min_um 5)
+	grep -q "^strays 59 " workarea/stray/fix.hier.chk && grep -q "^strays 0 " workarea/stray/fix.chk || { cat workarea/stray/fix.hier.chk workarea/stray/fix.chk; echo "nangate_stray_cells: want 59 strays before and 0 after, from the DEFs"; exit 1; }
+	python3 stray/compare.py workarea/stray/fix.legal.chk workarea/stray/ctl.legal.chk
+	$(call ST_EXPECT,asg,INFO-ALG-PL_STRAY : 005 : 2 of 16 movable cell(s) 10 um or more off route (0.1 mm off in all); assign buffers: 1 of 6)
+	$(call ST_EXPECT,asg,INFO-ALG-PL_STRAY : 010 : still 10 um or more off route: 0 cell(s), 2 before (assign buffers 0))
+	$(call ST_CHK,asg_far,--min_um 10 --cell u1/bt_assign_buf_2 --cell u0/g2)
+	$(call ST_CHK,asg_back.legal,--min_um 10 --cell u1/bt_assign_buf_2 --cell u0/g2)
+	grep -q "^strays 2 assign 1 " workarea/stray/asg_far.chk && grep -q "^strays 0 assign 0 .* overlaps 0 " workarea/stray/asg_back.legal.chk || { cat workarea/stray/asg_far.chk workarea/stray/asg_back.legal.chk; echo "nangate_stray_cells: the far-corner cells were not put back on route"; exit 1; }
+	@echo "nangate_stray_cells: all expected results"
 
 # nangate_held_macros: read_floorplan_def --keep_blocks, a block that holds
 # fixed macros kept whole.  vedic_16x16's adder A3 becomes ramadd, holding its
@@ -1351,7 +1414,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  nangate_plan_audit nangate_plan_walk nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.
@@ -1747,6 +1810,22 @@ nangate_multirow_rows:
 	cd workarea && PATH=/usr/bin:$$PATH $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../rowstart/multirow_fpdef.tcl > multirow_fpdef.log 2>&1
 	python3 rowstart/check_multirow.py workarea/multirow.legal.def workarea/multirow.reread.def workarea/multirow.fpdef.def workarea/multirow.fpmade.def
 	@echo "nangate_multirow_rows: site rows made, kept and written once; placement sees the base rows only"
+
+# nangate_lef_once: read_config_file reads a LEF listed twice only once
+# (lefonce/lefonce.config lists Nangate's LEF and rowstart/tall.lef under two
+# VT keys).  Once per mode, though: Nangate's one LEF is the tech LEF and the
+# cell LEF both, and must still be read as each.  Checks: three read_lef
+# commands, not five; two repeats reported; write_lef byte-identical to three
+# plain read_lefs (lefonce/plain.tcl), both with the hash seed pinned:
+# write_lef walks a hash.  A few seconds.
+nangate_lef_once:
+	mkdir -p workarea/lefonce
+	cd workarea && PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../lefonce/once.tcl > lefonce/once.log 2>&1
+	cd workarea && PATH=/usr/bin:$$PATH PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 $(ELECTRON)/electron_hier --nogui --cleanlog --nolog -f ../lefonce/plain.tcl > lefonce/plain.log 2>&1
+	grep -q "Generated load_lefs.tcl with 3 read_lef commands" workarea/lefonce/once.log || { echo "nangate_lef_once: not three read_lef commands"; grep "Generated load_lefs" workarea/lefonce/once.log; exit 1; }
+	grep -q "INFO-PAR-CONFIG : 021 : 2 LEF(s) listed more than once in the config, read once" workarea/lefonce/once.log || { echo "nangate_lef_once: the repeats were not reported"; exit 1; }
+	test -s workarea/lefonce/once.lef && cmp -s workarea/lefonce/once.lef workarea/lefonce/plain.lef || { echo "nangate_lef_once: write_lef differs from three plain read_lefs"; exit 1; }
+	@echo "nangate_lef_once: all expected results"
 
 # Boundary cells and well taps from the cell family's physical-cells recipe
 # (physcells/physcells.config, physcells/phys.lef's stand-ins for a library's

@@ -26,7 +26,8 @@ Level walk -- plan one level of the hierarchy at a time, top down:
   plan_place start  <plan dir> ... --no_place --graph <synth_opt.sgraph>
   plan_place level  <plan dir> <module> [--tree '<cut tree>'] [--note <text>]
   plan_place walk   <plan dir> [--per_module 2] [--min_cells 20000] [--min_share 0.01]
-                    [--hours H] [audit's --frac --min_coherence --min_pull --screen --skip]
+                    [--hours H] [--wns_paths 50] [--wns_tol 0.002]
+                    [audit's --frac --min_coherence --min_pull --screen --skip]
   plan_place save   <plan dir>            # the levels into <kb>/place_plans.tsv
 save is the user's acceptance: the KB holds adopted plans, so run it only
 when the user has accepted the levels.  stop writes the plan files in the
@@ -42,12 +43,19 @@ stale -- they were sized from the old one.
 walk does the levels and their decisions in one pass, a depth at a time.
 First the top is placed twice with nothing changed: a re-place must give the
 same layout, or the walk stops.  Then each wave -- every module whose parents
-are done -- is placed in one session command, the audit is cut one level
-below it, and the moves of each module's own layout (its child blocks, its
-own region) are screened on the server.  The best --per_module of each go
-into the targets together and the changed modules are placed again, once.
-A move is kept if the failing paths through its block got better and the
-wave did not leave the die worse; one not kept is put back.  Then the
+are done -- is placed in one session command and diagnosed: blame splits
+its TNS into logic and placement and charges each wire to the pair of
+blocks (or block and own logic) that own it, and the --wns_paths worst
+endpoints' paths are followed through the blocks.  The audit, cut one level
+below the wave, proposes the moves of each module's own layout (its child
+blocks, its own region); a move whose block blame charges nothing and no
+worst path crosses is dropped (its paths fail without wires), the rest are
+ranked by blame's charge and every one is screened on the server -- a
+screen counts if TNS improves, or WNS does without losing TNS.  The best
+--per_module of each go into the targets together and the changed modules
+are placed again, once.  A move is kept if the failing paths through its
+block got better and the wave left the die's TNS no worse and its WNS
+within --wns_tol; one not kept is put back.  Then the
 children are queued by the audit's deficit under them; a leaf, a child under
 --min_cells or under --min_share of the deficit keeps the placer's
 arrangement.  No ungroups (a dissolve that loses cannot be taken back in the
@@ -307,6 +315,8 @@ def blame(d, s, tag):
     owners = []
     ow = f"{d}/blame/{tag}.owners.tsv"
     ow = ow if os.path.exists(ow) or not os.path.exists(ow + ".gz") else ow + ".gz"   # Photon gzips its tables
+    if not os.path.exists(ow):
+        return m, owners                         # a server that did not answer blame
     for l in (gzip.open(ow, "rt") if ow.endswith(".gz") else open(ow)).read().splitlines()[1:]:
         f = l.split("\t")
         owners.append({"charge": float(f[0]), "paths": int(f[1]), "kind": f[2],
@@ -450,8 +460,14 @@ cd {d} && apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /pro
         for f in ("photon.sca", "wireplan.sca", "size.sca", "repeat.sca", "photon_server.sca"):
             fh.write(open(os.path.join(a.pyspark, "scala", f)).read())
     # bsub hands the job its environment, and apptainer the container's
+    #<!-- the JVM held to the job's 16 slots: its common pool and GC otherwise
+    #     size to the whole machine (45-49 threads on 8 slots in the tile
+    #     flow), and a node whose other slots are busy then takes minutes
+    #     instead of seconds -- the kit caps its Photon the same way -->
+    jvm = "-XX:ActiveProcessorCount=16 -Djava.util.concurrent.ForkJoinPool.common.parallelism=15"
     env = "".join(f"{k}={shlex.quote(v)} " for k, v in (("PHOTON_CASE", s["case"]), ("PHOTON_CLOCK_SLEW", s["clock_slew"]),
-                                                          ("PHOTON_CELL_FUNCS", s.get("cell_funcs", ""))) if v)
+                                                          ("PHOTON_CELL_FUNCS", s.get("cell_funcs", "")),
+                                                          ("SPARK_SUBMIT_OPTS", jvm)) if v)
     r = sh(f"source /etc/profile.d/modules.sh; module load flow >/dev/null 2>&1; {env}bsub -q {a.queue} -n 16 "
            f"-R 'select[mem>={a.server_mem}] rusage[mem={a.server_mem}] span[hosts=1]' -J plan_photon "
            f"-o {d}/server.%J.out apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /proj:/proj --bind /tmp:/tmp {a.sif} "
@@ -1707,11 +1723,12 @@ def server_cells(s):
     return run
 
 
-def audit_screen(d, s, cands, frames, dbu, prefix, opts, rnd, head):
+def audit_screen(d, s, cands, frames, dbu, prefix, opts, rnd, head, wns=False):
     """each candidate made rigidly on the server (moveby), timed (wns and the
     audit), undone; its patch line and moves written beside the round's
-    tables.  Returns the ones whose screened TNS improves, and where the
-    screens started from."""
+    tables.  Returns the ones whose screened TNS improves (with wns, also
+    those that leave TNS as it was and improve WNS), and where the screens
+    started from."""
     base = now(s)
     log(d, f"{head} from TNS {base['tns']:.1f}")
     cells_of = server_cells(s)
@@ -1729,24 +1746,26 @@ def audit_screen(d, s, cands, frames, dbu, prefix, opts, rnd, head):
         pq(s, "moveby undo")
         placed = next((int(x.group(1).replace(",", "")) for x in (re.search(r"([\d,]+) cell\(s\) placed", l) for l in mv) if x), 0)
         c.update({"tag": f"c{i}", "patch": pf, "moves": mf, "copies": copies,
-                  "screened": m, "screened_audit": au, "gain": (m["tns"] - base["tns"]) / abs(base["tns"]) if base["tns"] else 0.0})
+                  "screened": m, "screened_audit": au, "gain": (m["tns"] - base["tns"]) / abs(base["tns"]) if base["tns"] else 0.0,
+                  "wns_only": wns and m["tns"] <= base["tns"] and m["wns"] > base["wns"] + 1e-6})
         short = f"; only {placed:,} of {want:,} cells found by name" if c["child"] == "*" and placed < want else ""
         what = f"{c['block']}{' (own logic)' if c['own'] else ''}"
         log(d, f"   screen c{i} {what}: pull {c['pull_um']:.0f} um at coherence {c['coherence']:.2f}, "
                f"moved {c['shift'][0]:+.1f},{c['shift'][1]:+.1f} um -> {c['module']} {c['child']} "
                f"{c['fx']:.4f} {c['fy']:.4f}{f' (x{copies} copies)' if copies > 1 else ''}: "
                f"TNS {base['tns']:.1f} -> {m['tns']:.1f} ({c['gain'] * 100:+.2f}%)" +
+               (f", WNS {base['wns']:.4f} -> {m['wns']:.4f}" if abs(m["wns"] - base["wns"]) > 1e-6 else "") +
                (f", far {au['classes']['far']['tns']:.1f}" if "far" in au.get("classes", {}) else "") + short)
         rec = {x: c[x] for x in ("block", "own", "module", "child", "line", "repl", "patch", "fx", "fy",
                                  "pull_um", "coherence", "deficit_ns", "score", "gain", "tag")}
         rec.update({"screened_tns": m["tns"], "shift_um": [round(c["shift"][0], 2), round(c["shift"][1], 2)]})
         rnd["candidates"].append(rec)
-        if m["tns"] > base["tns"]:
+        if m["tns"] > base["tns"] or (wns and m["wns"] > base["wns"] + 1e-6 and m["tns"] >= base["tns"] - 1e-6):
             screened.append(c)
     back = now(s)
     if abs(back["tns"] - base["tns"]) > max(1e-6, abs(base["tns"]) * 1e-6):
         log(d, f"   warning: the server did not come back to where the screens started (TNS {back['tns']:.1f}, was {base['tns']:.1f})")
-    screened.sort(key=lambda c: -c["gain"])
+    screened.sort(key=lambda c: (-c["gain"], -c["screened"]["wns"]))
     return screened, base
 
 
@@ -2099,6 +2118,109 @@ def walk_same(d, s):
     return "; ".join(why) or None
 
 
+#<!-- the diagnosis: every engine run on the wave's placement before a move
+#     is chosen.  The audit alone ranks a block by the deficit of every
+#     failing path through it -- logic paths included, which fail with no
+#     wire and that no move can fix -- and never looks at WNS.  So, once per
+#     wave:
+#       blame   splits TNS into logic (synthesis's) and placement, and charges
+#               the placement part to the wire's owner: a pair of blocks in
+#               a module (arrangement), a block against the module's own
+#               logic (own-vs-block), or the cells of one region (cells).  A
+#               move is ranked by what blame charges to its block in its
+#               module, not by the audit's deficit.
+#       worst   the --wns_paths worst endpoints' paths, stage by stage: the
+#               blocks they go through.  A block on them is screened even
+#               when blame charges it nothing, and a screen that improves
+#               WNS without losing TNS counts.
+#     A block blame charges nothing and no worst path goes through is not
+#     screened: its paths fail without wires.  Each wave's diagnosis is kept
+#     in walk/w<n>.diagnosis.json. -->
+def walk_worst(s, frames, k):
+    """the blocks the k worst failing endpoints' paths go through, each
+    block with every block above it: {block: [paths, worst slack]}"""
+    ends = []
+    for l in pq(s, f"top {k}"):
+        m = re.match(r"\s+arrival (\S+)\s+slack (\S+)\s+(?:\[\S+\] )?(\S+)", l)
+        if m and float(m.group(2)) < 0:
+            ends.append((float(m.group(2)), m.group(3)))
+    on = {}
+    for sl, e in ends[:k]:
+        through = set()
+        for x in pq(s, "worst " + e)[1:]:
+            m = re.match(r"\s+(\S+)\s+(\S+) [v^] (\S+) \(", x)
+            if not m:
+                continue
+            o = owner_of(m.group(3).rsplit("/", 1)[0], frames)
+            while o:
+                through.add(o)
+                o = o.rsplit("/", 1)[0] if "/" in o else ""
+        for b in through:
+            r = on.setdefault(b, [0, 0.0])
+            r[0] += 1; r[1] = min(r[1], sl)
+    return on, len(ends[:k])
+
+
+def walk_diagnose(d, s, n, frames, a):
+    """blame and the worst paths on the wave's placement (see above)"""
+    t0 = time.time()
+    os.makedirs(os.path.join(d, "blame"), exist_ok=True)
+    split, owners = blame(d, s, f"w{n}")
+    charge = {}
+    for o in owners:
+        if o["kind"] not in ("arrangement", "own-vs-block"):
+            continue
+        mp = o["module_path"].replace("\\", "")
+        for part in {o["a"].replace("\\", ""), o["b"].replace("\\", "")}:
+            charge[(mp, part)] = charge.get((mp, part), 0.0) + o["charge"]
+    on, k = walk_worst(s, frames, a.wns_paths) if a.wns_paths else ({}, 0)
+    kinds = {}
+    for o in owners:
+        kinds[o["kind"]] = kinds.get(o["kind"], 0.0) + o["charge"]
+    dg = {"blame": bool(owners), "split": split, "kinds": {x: round(v, 2) for x, v in kinds.items()},
+          "worst_paths": k, "on_worst": {b: [v[0], round(v[1], 4)] for b, v in on.items()},
+          "seconds": round(time.time() - t0)}
+    if owners:
+        log(d, f"   blame: logic {split.get('tns_logic', 0):.1f} (fails with no wire: synthesis's), placement "
+               f"{split.get('tns_placement', 0):.1f}; charged " +
+               ", ".join(f"{x} {v:.1f} ns" for x, v in sorted(kinds.items(), key=lambda kv: -kv[1])))
+    else:
+        log(d, "   blame: no answer from the server; moves ranked by the audit's deficit")
+    if k:
+        top = sorted(on.items(), key=lambda kv: (kv[1][1], -kv[1][0], kv[0]))[:6]
+        log(d, f"   worst {k} path(s) go through: " +
+               (", ".join(f"{b} ({v[0]}, slack {v[1]:.3f})" for b, v in top) or "no placed block"))
+    dg["charge"] = charge
+    rec = {x: v for x, v in dg.items() if x != "charge"}
+    rec["charge"] = [[mp, part, round(v, 2)] for (mp, part), v in sorted(charge.items(), key=lambda kv: (-kv[1], kv[0]))]
+    json.dump(rec, open(f"{d}/walk/w{n}.diagnosis.json", "w"), indent=1)
+    return dg
+
+
+def walk_rank(cands, frames, dg, d):
+    """the audit's moves re-ranked by the diagnosis: blame's charge to the
+    block in its module (every copy of the module), the worst paths through
+    it; one charged nothing and on no worst path dropped"""
+    if not dg["blame"] and not dg["on_worst"]:
+        return cands
+    out = []
+    for c in cands:
+        mod = frames[c["holder"]][0]
+        holders = [q for q, f in frames.items() if f[0] == mod] or [c["holder"]]
+        fix = sum(dg["charge"].get((q, c["child"]), 0.0) for q in holders)
+        w = dg["on_worst"].get(c["block"])
+        c["fixable_ns"], c["worst"] = fix, w
+        if dg["blame"] and fix <= 0 and not w:
+            log(d, f"   not screened: {c['block']}{' (own logic)' if c['own'] else ''}: blame charges no wire to it "
+                   f"and no worst path goes through it -- none of its {c['deficit_ns']:.1f} ns is placement a move can fix")
+            continue
+        if dg["blame"]:
+            c["score"] = fix * c["pull_um"] * c["coherence"]
+        out.append(c)
+    out.sort(key=lambda c: (-(c["worst"] is not None), -c["score"]))
+    return out
+
+
 def walk_wave(d, a, n, wave, mods, paths, insts, live):
     s = load(d)
     log(d, f"wave {n}: " + ", ".join(f"{m} ({mods[m]['cells']:,} cells)" for m in wave))
@@ -2117,6 +2239,9 @@ def walk_wave(d, a, n, wave, mods, paths, insts, live):
     charges = {m: {} for m in wave}
     levels = sorted({L for m in wave for L in module_levels(insts, m)})
     rows_before, here, seen = {}, {}, set()
+    dg = walk_diagnose(d, s, n, frames, a)
+    rec["diagnosis"] = {"split": dg["split"], "kinds": dg["kinds"], "worst_paths": dg["worst_paths"],
+                        "seconds": dg["seconds"]}
     for L in levels:
         prefix = f"{d}/walk/w{n}_L{L}"
         rep = audit_reply(pq(s, f"audit {prefix} -level {L}{skip}"))
@@ -2128,7 +2253,7 @@ def walk_wave(d, a, n, wave, mods, paths, insts, live):
                 charges[m][c] = charges[m].get(c, 0.0) + v
         cands, torn, _ = audit_candidates(blocks, frames, dirs, s["top"], L, s["targets"],
                                           a.frac, a.min_coherence, a.min_pull)
-        held = 0
+        held, mine = 0, []
         for c in cands:
             key = (c["module"], c["child"])
             if c["module"] not in at or key in seen:
@@ -2138,6 +2263,8 @@ def walk_wave(d, a, n, wave, mods, paths, insts, live):
             if t and abs(t[0] - c["fx"]) < 5e-5 and abs(t[1] - c["fy"]) < 5e-5:
                 held += 1; continue
             c["level"] = L
+            mine.append(c)
+        for c in walk_rank(mine, frames, dg, d):
             here.setdefault(c["module"], []).append(c)
         cl = rep.get("classes", {})
         log(d, f"   audit level {L}: TNS {rep.get('tns', 0):.1f}; " +
@@ -2151,13 +2278,13 @@ def walk_wave(d, a, n, wave, mods, paths, insts, live):
     # screen: rigid on the server, seconds each, a module's best --screen
     chosen = []
     for m in wave:
-        cs = here.get(m, [])[:a.screen]
+        cs = here.get(m, [])[:a.screen] if a.screen else here.get(m, [])
         if not cs:
             continue
         L = cs[0]["level"]
         rnd = {"candidates": []}
         screened, _ = audit_screen(d, s, cs, frames, dbu, f"{d}/walk/w{n}_{safe(m)}", f" -level {L}{skip}", rnd,
-                                   f"   {m}: screening {len(cs)} move(s)")
+                                   f"   {m}: screening {len(cs)} move(s)", wns=True)
         if not screened:
             log(d, f"   {m}: no screened move improves TNS")
         took = set()
@@ -2186,20 +2313,29 @@ def walk_wave(d, a, n, wave, mods, paths, insts, live):
             prefix = f"{d}/walk/w{n}_L{L}_after"
             pq(s, f"audit {prefix} -level {L}{skip}")
             rows_after[L] = {b["block"]: b["deficit_ns"] for b in audit_tables(prefix)[0]}
-        worse = after["tns"] < start["tns"] - 1e-6
+        #<!-- the die judged on both: a wave that buys TNS with the worst
+        #     path is not kept -->
+        worse = after["tns"] < start["tns"] - 1e-6 or after["wns"] < start["wns"] - a.wns_tol
         dropped = []
         for c in chosen:
             rows = move_rows(c, frames)
             db = sum(rows_before[c["level"]].get(r, 0.0) for r in rows)
             da = sum(rows_after[c["level"]].get(r, 0.0) for r in rows)
-            verdict = "accepted" if da < db - 1e-9 and not worse else "rejected"
-            why = "its paths did not get better" if da >= db - 1e-9 else "the wave left the die worse" if worse else ""
-            log(d, f"   {verdict}: {c['block']}{' (own logic)' if c['own'] else ''}: its failing paths "
-                   f"{db:.1f} -> {da:.1f} ns" + (f" -- {why}" if verdict == "rejected" else ""))
+            #<!-- a move screened for WNS alone is judged by WNS: the die's
+            #     got better and its block's paths no worse -->
+            better = da < db - 1e-9 or \
+                (c.get("wns_only") and after["wns"] > start["wns"] + 1e-6 and da <= db + 1e-9)
+            verdict = "accepted" if better and not worse else "rejected"
+            why = "its paths did not get better" if not better else \
+                f"the wave left the die worse (WNS {start['wns']:.4f} -> {after['wns']:.4f})" if worse else ""
+            log(d, f"   {verdict}: {c['block']}{' (own logic)' if c['own'] else ''}: " +
+                   (f"WNS {start['wns']:.4f} -> {after['wns']:.4f}, " if c.get("wns_only") else "") +
+                   f"its failing paths {db:.1f} -> {da:.1f} ns" + (f" -- {why}" if verdict == "rejected" else ""))
             if verdict != "accepted":
                 dropped.append(c)
             rec["moves"].append({"module": c["module"], "block": c["block"], "own": c["own"], "line": c["line"],
                                  "screened_gain": c["gain"], "deficit_before": db, "deficit_after": da,
+                                 "fixable_ns": round(c.get("fixable_ns", 0.0), 2), "worst": c.get("worst"),
                                  "verdict": verdict})
             fp = fingerprints(s).get(c["module"], {})
             owner = {x: fp[x] for x in ("fingerprint", "cells", "own_cells", "children", "copies", "depth", "port_bits",
@@ -3055,6 +3191,10 @@ def cmd_status(a):
             kept = [x for x in r["moves"] if x["verdict"] == "accepted"]
             print(f"   wave {r['wave']}: {', '.join(r['modules'])}: TNS {r['start']['tns']:.1f} -> {r['end']['tns']:.1f}, "
                   f"{len(r['moves'])} moved, {len(kept)} kept")
+            dg = r.get("diagnosis")
+            if dg and dg.get("kinds"):
+                print(f"      blame: logic {dg['split'].get('tns_logic', 0):.1f}, placement {dg['split'].get('tns_placement', 0):.1f}; "
+                      + ", ".join(f"{x} {v:.1f} ns" for x, v in sorted(dg["kinds"].items(), key=lambda kv: -kv[1])))
             for x in r["moves"]:
                 print(f"      {x['verdict']:<9} paths {x['deficit_before']:.1f} -> {x['deficit_after']:.1f} ns "
                       f"(screened {x['screened_gain'] * 100:+.2f}%)  {x['line'].replace(chr(9), ' ')}")
@@ -3212,7 +3352,12 @@ def main():
                                    "layout screened, the best placed together, each kept if its failing paths got better")
     x.add_argument("dir")
     x.add_argument("--per_module", type=int, default=2, help="screened moves of one module placed in its wave (default 2)")
-    x.add_argument("--screen", type=int, default=6, help="the best N moves of a module screened on the server (default 6)")
+    x.add_argument("--screen", type=int, default=0,
+                   help="screen only the best N moves of a module on the server (default 0: every move the diagnosis keeps)")
+    x.add_argument("--wns_paths", type=int, default=50,
+                   help="the worst N endpoints whose paths the diagnosis follows through the blocks (default 50; 0: none)")
+    x.add_argument("--wns_tol", type=float, default=0.002,
+                   help="a wave that worsens the die's WNS by more than this many ns is not kept (default 0.002)")
     x.add_argument("--frac", type=float, default=0.5, help="the part of the pull a move follows (default 0.5)")
     x.add_argument("--min_coherence", type=float, default=0.5, help="below it a block is torn: listed, not moved (default 0.5)")
     x.add_argument("--min_pull", type=float, default=10.0, help="the smallest pull worth a move, um (default 10)")
