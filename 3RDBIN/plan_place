@@ -2648,6 +2648,81 @@ def loop_replace(d, a, s, mods, changed):
     return (metrics(sz) or now(s)), te
 
 
+#<!-- blocks: the block arrangement driven by Photon's timing, pass after pass.
+#     Each pass asks the server for blockpairs (every failing endpoint's TNS
+#     charged to the pair of children, in each parent, its registers sit in --
+#     or the parent's own logic, a port, the registers beyond it), places the
+#     whole hierarchy again with --legalize_blocks -block_pairs (the block
+#     legalizer pulls timed blocks together; module shapes kept), pulls the
+#     stray cells back onto their nets, and moves the server to the result:
+#     the next pass's table is timed on this pass's placement.  Judged on
+#     Photon's TNS right after placement (cells sized, no repeaters); it
+#     stops at the first pass that does not improve it, and names the best
+#     pass's table -- what make place takes (-block_pairs). -->
+def cmd_blocks(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    if s.get("walk"):
+        log(d, "refused: blocks re-places a placement, and this session was started --no_place"); return 1
+    if not os.path.exists(s.get("ep", "")):
+        log(d, f"refused: no Photon server ({s.get('ep')} is gone)"); return 1
+    bad = check_session(d, s)
+    if bad:
+        log(d, "refused: " + bad); return 1
+    os.makedirs(os.path.join(d, "blocks"), exist_ok=True)
+    bl = s.setdefault("blocks", {"n": 0, "passes": []})
+    args = place_args_for_try(s)
+    args = re.sub(r"\s--slice_blocks\b", " ", " " + args)
+    args = re.sub(r"\s-block_pairs\s+\S+", " ", args).strip()
+    if "--legalize_blocks" not in args:
+        args += " --legalize_blocks"
+    best = None
+    for _ in range(a.passes):
+        bl["n"] += 1; k = bl["n"]; save(d, s)
+        t0 = time.time()
+        start = now(s)
+        bp = f"{d}/blocks/b{k}.blockpairs.tsv"
+        pq(s, f"blockpairs {bp} 0 depth {a.depth}", timeout=3600)
+        if not os.path.exists(bp) and os.path.exists(bp + ".gz"):
+            with gzip.open(bp + ".gz", "rt") as fi, open(bp, "w") as fo:
+                shutil.copyfileobj(fi, fo)
+        if not os.path.exists(bp):
+            log(d, f"blocks {k}: the server wrote no blockpairs table ({bp})"); return 1
+        rows = sum(1 for _ in open(bp)) - 1
+        ts = time.time() - t0
+        log(d, f"blocks {k}: from WNS {start['wns']:.4f} TNS {start['tns']:.1f} violating {start['violating']:,}; "
+               f"blockpairs {rows:,} row(s) in {ts:.0f} s")
+        lines = [" ".join(f"hier_place_all --keep_shapes {args} -block_pairs {bp} {s.get('place_extra', '')} {spec_opt(s)}".split())]
+        if not a.no_strays:
+            lines.append(f"place_stray_cells -min_um {a.min_um} -report {d}/blocks/b{k}.stray.tsv")
+        pos = log_size(d)
+        te = session_cmd(d, s, lines + [f"write_moves -all -output {d}/blocks/b{k}.moves"], f"blocks{k}", timeout=14400)
+        out = log_since(d, pos).splitlines()
+        errs = [l for l in out if "ERR-TST-" in l or "ERR-RD_HR_" in l or "ERR-PL_STRAY" in l]
+        if errs:
+            log(d, f"   refused in the session: {errs[-1][9:]}"); return 1
+        for l in out:
+            if "HR_PL_ALL : 142" in l or ("legalized" in l and "timing:" in l) or "PL_STRAY : 005" in l or "PL_STRAY : 009" in l:
+                log(d, "   " + re.sub(r"block_legalize: .*?timing:", "timing:", l[9:].strip()))
+        pq(s, f"moveby {d}/blocks/b{k}.moves")
+        sz = [l for l in pq(s, "size moved 2") if "now:" in l]
+        after = metrics(sz) or now(s)
+        rec = {"pass": k, "start": start, "placed": after, "blockpairs": bp,
+               "server_s": round(ts, 1), "electron_s": round(te or 0, 1), "seconds": round(time.time() - t0, 1)}
+        bl["passes"].append(rec); save(d, s)
+        gain = after["tns"] - start["tns"]
+        log(d, f"blocks {k}: placed in {te or 0:.0f} s: WNS {start['wns']:.4f} -> {after['wns']:.4f}  "
+               f"TNS {start['tns']:.1f} -> {after['tns']:.1f} ({100 * gain / abs(start['tns']) if start['tns'] else 0:+.1f}%)  "
+               f"violating {start['violating']:,} -> {after['violating']:,}; {time.time() - t0:.0f} s in all")
+        if best is None or after["tns"] > best[1]["tns"]:
+            best = (k, after, bp)
+        if gain <= 0:
+            log(d, f"blocks {k}: no better than its start -- stopping")
+            break
+    if best:
+        log(d, f"blocks: best pass {best[0]}, TNS {best[1]['tns']:.1f}; make place takes its table: -block_pairs {best[2]}")
+    return 0
+
+
 def cmd_loop(a):
     d = os.path.abspath(a.dir); s = load(d)
     if s.get("walk"):
@@ -3704,6 +3779,12 @@ def main():
     x.add_argument("--torn", type=int, default=8, help="torn blocks listed a module (default 8)")
     x.add_argument("--dbu", default="", help="DBU per micron, when the plan has no moves file to read it from")
     x.set_defaults(f=cmd_walk)
+    x = sp.add_parser("blocks", help="the block arrangement driven by Photon's timing: blockpairs on the server, "
+                      "the hierarchy placed again with -block_pairs, timed; pass after pass while TNS improves")
+    x.add_argument("dir"); x.add_argument("--passes", type=int, default=3)
+    x.add_argument("--depth", type=int, default=8, help="blockpairs' hierarchy depth")
+    x.add_argument("--min_um", type=float, default=40.0); x.add_argument("--no_strays", action="store_true")
+    x.set_defaults(f=cmd_blocks)
     x = sp.add_parser("loop", help="from a placement: waves of diagnose, screen and apply on the Photon server "
                                    "alone, top down; then the changed modules placed again once, the stray cells "
                                    "pulled in, and the result timed")

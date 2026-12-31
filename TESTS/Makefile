@@ -458,6 +458,43 @@ nangate_plan_walk:
 # place_stray_cells.  _walk: a --no_place session is refused.  verify
 # --base_from: the tile's own run is the base, only the plan is run, and the
 # report compares with the loop's prediction (-1000 -> -970, +3.00%).
+# nangate_plan_blocks: plan_place blocks -- each pass asks the server for
+# blockpairs, places the hierarchy again with --legalize_blocks -block_pairs
+# <that table> (the session's --slice_blocks dropped, shapes kept), pulls the
+# strays in and moves the server to the result.  The stand-in session's k-th
+# -block_pairs placement moves what line k of blocks_shifts.tsv says: pass 1
+# A 10 um right (+10: -1000 -> -990), pass 2 back 5 um (-990 -> -995): no
+# better, so it stops after pass 2 and names pass 1's table.  A --no_place
+# session is refused.
+PB = workarea/plan_blocks
+PB_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) blocks $(1) --passes 3 > $(1)/blocks.out 2>&1 ; rc=$$? ; \
+	kill $$fs 2>/dev/null
+PB_EXPECT = grep -qF -- "$(2)" $(1)/plan.log || { echo "nangate_plan_blocks: expected \"$(2)\" in $(1)/plan.log"; cat $(1)/plan.log; exit 1; }
+nangate_plan_blocks:
+	$(call PW_SETUP,$(PB)_walk,true)
+	$(call PB_RUN,$(PB)_walk) ; test $$rc != 0 || { echo "nangate_plan_blocks: a --no_place session was re-placed"; exit 1; }
+	$(call PB_EXPECT,$(PB)_walk,refused: blocks re-places a placement)
+	$(call PW_SETUP,$(PB),false)
+	sed -i 's/"place_args": "/"place_args": "-sizing budget --slice_blocks /' $(PB)/state.json
+	printf 'SHIFT A 10000 0\nSHIFT A -5000 0\n' > $(PB)/blocks_shifts.tsv
+	$(call PB_RUN,$(PB)) ; test $$rc = 0 || { echo "nangate_plan_blocks: blocks failed"; cat $(PB)/blocks.out; exit 1; }
+	$(call PB_EXPECT,$(PB),blocks 1: from WNS -0.5000 TNS -1000.0 violating 100; blockpairs 2 row(s))
+	$(call PB_EXPECT,$(PB),HR_PL_ALL : 142 : -block_pairs: 2 block pair(s))
+	$(call PB_EXPECT,$(PB),TNS -1000.0 -> -990.0 (+1.0%))
+	$(call PB_EXPECT,$(PB),PL_STRAY : 009 : 2 cell(s) moved)
+	$(call PB_EXPECT,$(PB),blocks 2: from WNS -0.5000 TNS -990.0)
+	$(call PB_EXPECT,$(PB),TNS -990.0 -> -995.0 (-0.5%))
+	$(call PB_EXPECT,$(PB),blocks 2: no better than its start -- stopping)
+	$(call PB_EXPECT,$(PB),blocks: best pass 1$(COMMA) TNS -990.0; make place takes its table: -block_pairs $(CURDIR)/$(PB)/blocks/b1.blockpairs.tsv)
+	! grep -q "^blocks 3:" $(PB)/plan.log || { echo "nangate_plan_blocks: a third pass after one that did not improve"; exit 1; }
+	test `ls $(PB)/step_blocks*.tcl | wc -l` = 2 || { echo "nangate_plan_blocks: not one session command a pass"; ls $(PB)/step_*.tcl; exit 1; }
+	grep -q "^hier_place_all --keep_shapes .*--legalize_blocks -block_pairs $(CURDIR)/$(PB)/blocks/b1.blockpairs.tsv" $(PB)/step_blocks1_*.tcl || { echo "nangate_plan_blocks: pass 1 not placed with its own table"; cat $(PB)/step_blocks1_*.tcl; exit 1; }
+	! grep -q -- "--slice_blocks\|-only\|-depth" $(PB)/step_blocks1_*.tcl || { echo "nangate_plan_blocks: --slice_blocks kept, or not the whole hierarchy"; cat $(PB)/step_blocks1_*.tcl; exit 1; }
+	grep -q "^place_stray_cells -min_um 40.0 " $(PB)/step_blocks1_*.tcl && grep -q "^write_moves -all " $(PB)/step_blocks1_*.tcl || { echo "nangate_plan_blocks: no strays or no write_moves -all"; exit 1; }
+	$(call PW_TNS,$(PB),-995.0)
+	@echo "nangate_plan_blocks: all expected results"
+
 PL = workarea/plan_loop
 PL_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
 	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) loop $(1) --min_cells 2 --min_share 0.03 $(2) > $(1)/loop.out 2>&1 ; rc=$$? ; \
@@ -1524,7 +1561,7 @@ nangate_print:
 	@echo "nangate_print: no simulation code in either netlist"
 
 nangate_both: nangate_flat nangate_hier
-nangate_all:  block_legalize_pairs nangate_block_pairs nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
+nangate_all:  block_legalize_pairs nangate_block_pairs nangate_plan_blocks nangate_plan_audit nangate_plan_walk nangate_plan_loop nangate_plan_verify nangate_batch_refuse nangate_hp_args nangate_clone nangate_hstack_area nangate_macro_legal nangate_blackbox nangate_bbwidth nangate_aldff nangate_elabtask nangate_addchain nangate_clockgate nangate_methods undefined_mod nangate_keptsub rtl_patch_headers nangate_rowstart nangate_multirow_rows nangate_physcells nangate_lef_once nangate_physwall nangate_portline nangate_fill nangate_klayout nangate_pg nangate_pg_lef nangate_escaped nangate_ungroup_escaped nangate_def_names nangate_def_pins nangate_merge_assigns nangate_wire_stack nangate_buftree nangate_buftree_mixed nangate_assignload nangate_mpn nangate_flat nangate_hier nangate_recurse nangate_recurse_qp nangate_keep_shapes nangate_ungroup nangate_fixed_fp nangate_l_die nangate_legal_keepout nangate_legal_obstacles nangate_macro_halo nangate_macro_rules nangate_macro_band nangate_fp_def nangate_held_macros nangate_stray_cells nangate_flatten_below nangate_dissolve nangate_recurse_hl nangate_rtl_hier nangate_dead_logic nangate_bbox_hier nangate_print nangate_sgraph nangate_repeat nangate_replace_auto nangate_notice
 
 # The container the targets above need.  apptainer shell inherits DISPLAY,
 # which is what lets the electron GUI open.

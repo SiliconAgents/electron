@@ -3,7 +3,7 @@
 
   pq.py <endpoint> '<command>'
 
-Answers wns, audit, blame, top, worst, where, moveby (and moveby undo), size, room,
+Answers wns, blockpairs (a two-row table), audit, blame, top, worst, where, moveby (and moveby undo), size, room,
 diagnose and screen from the fixtures
 beside it, with a timing that is known in advance: TNS starts at -1000 and a
 move changes it by the dot product of the move (um) with the weights in
@@ -167,6 +167,13 @@ def main():
         out.append(f"moveby {f[1]}: {nsh} block shift(s) moving 0 instance(s), 0 scale(s) moving 0, {ncel} cell(s) placed; "
                    f"0 net(s) re-wired")
         out.append(f"  WNS {w0:.4f} -> {st.get('wns', -0.5):.4f}   TNS {t0:.1f} -> {st['tns']:.1f}   violating 100 -> 100")
+    elif f[0] == "blockpairs":
+        #<!-- a table in Photon's columns: two of top_m's children, and one
+        #     child pulled by the top's own logic -->
+        open(f[1], "w").write("parent\tstart\tend\tpairs\tweight\tworst_nowire\tsum_nowire\tworst_slack\tsum_slack\tmean_um\tmax_um\tstart_x\tstart_y\tend_x\tend_y\n"
+                              "(top)\tA\tB\t10\t20.0\t0.1\t1.0\t-0.3\t-5.0\t40.0\t60.0\t10.0\t10.0\t50.0\t10.0\n"
+                              "(top)\tC\t*\t5\t10.0\t0.1\t1.0\t-0.2\t-2.0\t20.0\t30.0\t30.0\t40.0\t25.0\t25.0\n")
+        out.append(f"regpairs: 100 endpoint(s) with slack worse than 0.0 ns reach 40 start pin(s); 2 pair(s) of groups -- {f[1]}")
     elif f[0] == "diagnose":
         prefix = f[1]
         scopes = f[f.index("-scope") + 1].split(",") if "-scope" in f else ["/"]

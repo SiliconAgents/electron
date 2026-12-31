@@ -867,6 +867,23 @@ undone in the session. Each module is judged while the blocks below it are
 still unplaced, so confirm a walked plan with a real place_opt before calling
 it better — `verify`.
 
+**`plan_place blocks`** — the block arrangement driven by Photon's timing,
+pass after pass, from a placement:
+
+```
+plan_place blocks <plan_dir> [--passes 3] [--depth 8] [--min_um 40] [--no_strays]
+```
+
+Each pass asks the server for `blockpairs` (timed on the placement as it
+stands), places the whole hierarchy again with `--legalize_blocks -block_pairs
+<that table>` (see *Timing-driven block layout*; module shapes kept, the
+session's `--slice_blocks` dropped), runs `place_stray_cells`, and moves the
+server to what electron placed (`write_moves -all`, then the moved cells
+sized). Judged on Photon's TNS right after placement; it stops at the first
+pass that does not improve it and names the best pass's table, which `make
+place` takes as `-block_pairs`. The session and server are left at the last
+pass, not the best.
+
 **`plan_place loop`** — the fast pass: plan from a placement, and pay for one
 electron placement a pass:
 

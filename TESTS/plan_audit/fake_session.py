@@ -5,6 +5,9 @@
 
 Follows <plan dir>/cmd as the real session does (one `source <tcl>` a line)
 and answers the three things a level asks of it:
+  hier_place_all ... -block_pairs <f>  (plan_place blocks) the k-th such
+      placement moves what line k of <plan dir>/blocks_shifts.tsv says (a
+      SHIFT or INST line), and checks <f> is a blockpairs table
   hier_place_all -only M | -depth 0 (M = the top) ... -block_targets <f>
       compares M's lines in <f> (a block with no line: where it started)
       with what it last placed and moves the difference: a child block by a SHIFT of each of its instances, M's own
@@ -77,6 +80,7 @@ for l in open(os.path.join(fix, "cells.tsv")):
     pos[n] = [float(x), float(y)]
 pending = []
 done = []
+npairs = 0
 skew = {}
 if os.path.isfile(os.path.join(d, "session_skew.tsv")):
     for l in open(os.path.join(d, "session_skew.tsv")):
@@ -134,12 +138,25 @@ def absolute(lines):
 
 
 def run(tcl):
-    global pending
+    global pending, npairs
     for l in open(tcl):
         f = l.split()
         if not f:
             continue
-        if f[0] == "hier_place_all":
+        if f[0] == "hier_place_all" and "-block_pairs" in f:
+            bp = f[f.index("-block_pairs") + 1]
+            if not open(bp).readline().startswith("parent\tstart\tend"):
+                with open(os.path.join(d, "session.log"), "a") as fh:
+                    fh.write("ERR-TST-HR_PL_ALL : 141 : -block_pairs %s has no column parent: not a blockpairs table\n" % bp)
+                continue
+            sh = os.path.join(d, "blocks_shifts.tsv")
+            rows = open(sh).read().splitlines() if os.path.isfile(sh) else []
+            if npairs < len(rows):
+                pending.append(rows[npairs])
+            npairs += 1
+            with open(os.path.join(d, "session.log"), "a") as fh:
+                fh.write("INFO-TST-HR_PL_ALL : 142 : -block_pairs: 2 block pair(s) of 1 parent(s), weight 30.0, from %s\n" % bp)
+        elif f[0] == "hier_place_all":
             m = f[f.index("-only") + 1] if "-only" in f else "top_m"
             place(m, f[f.index("-block_targets") + 1])
         elif f[0] == "write_moves":
