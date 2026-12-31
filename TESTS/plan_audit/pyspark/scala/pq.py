@@ -3,7 +3,8 @@
 
   pq.py <endpoint> '<command>'
 
-Answers wns, audit, blame, top, worst, where, moveby (and moveby undo), size and room from the fixtures
+Answers wns, audit, blame, top, worst, where, moveby (and moveby undo), size, room,
+diagnose and screen from the fixtures
 beside it, with a timing that is known in advance: TNS starts at -1000 and a
 move changes it by the dot product of the move (um) with the weights in
 want.tsv --
@@ -16,6 +17,11 @@ A test's own want.tsv, worst.tsv or blame.owners.tsv beside the endpoint
 blame writes blame.owners.tsv as its owners table and splits TNS 10% logic,
 90% placement; top and worst answer the paths in worst.tsv (endpoint, slack,
 the path's pins).
+diagnose writes the rows of diagnose.tsv whose scope is asked for (its
+moves column is what screen applies, ";" between lines; congest_after what
+screen reports for the tiles); screen applies each, reads the change, puts
+the state back.  A moves file with an "# ALL" line (write_moves -all) is
+every cell where it is now: the timing starts from the fixture's again.
 State (TNS, the undo stack, every command) is kept in <endpoint>.fake.json.
 """
 import gzip
@@ -49,6 +55,49 @@ def want(ep):
         k, p, x, y = l.split()
         w[(k, p)] = (float(x), float(y))
     return w
+
+
+def tsv(p):
+    rows = [l.rstrip("\n").split("\t") for l in open(p) if l.strip()]
+    return [dict(zip(rows[0], r + [""] * (len(rows[0]) - len(r)))) for r in rows[1:]]
+
+
+def moveby(ep, st, lines):
+    """apply electron's moves; an "# ALL" file (write_moves -all) is every
+    cell where it now is: the timing starts again from the fixture's"""
+    pre = (st["tns"], st.get("wns", -0.5), dict(st.setdefault("gain", {})), {n: list(v) for n, v in st["pos"].items()})
+    if any(l.startswith("# ALL") for l in lines):
+        base = load(ep + ".none")
+        st["tns"], st["wns"], st["pos"], st["gain"] = base["tns"], -0.5, base["pos"], {}
+    w = want(ep); dbu = 1.0; delta = 0.0; nsh = ncel = 0; own = {}
+    for l in lines:
+        x = l.split()
+        if not x:
+            continue
+        if x[0] == "DBU":
+            dbu = float(x[1])
+        elif x[0] == "SHIFT":
+            nsh += 1
+            wx, wy = w.get(("SHIFT", x[1]), (0.0, 0.0))
+            g = (wx * float(x[2]) + wy * float(x[3])) / dbu
+            delta += g
+            st["gain"][x[1]] = st["gain"].get(x[1], 0.0) + g
+            vx, vy = w.get(("WNS", x[1]), (0.0, 0.0))
+            st["wns"] = round(st.get("wns", -0.5) + (vx * float(x[2]) + vy * float(x[3])) / dbu, 6)
+        elif x[0] == "INST" and x[1] in st["pos"]:
+            ncel += 1
+            n = x[1]
+            nx, ny = float(x[2]) / dbu, float(x[3]) / dbu
+            own.setdefault(n.rsplit("/", 1)[0], []).append((nx - st["pos"][n][0], ny - st["pos"][n][1]))
+            st["pos"][n] = [nx, ny]
+    for p, mv in own.items():
+        wx, wy = w.get(("OWN", p), (0.0, 0.0))
+        g = wx * sum(m[0] for m in mv) / len(mv) + wy * sum(m[1] for m in mv) / len(mv)
+        delta += g
+        st["gain"][p] = st["gain"].get(p, 0.0) + g
+    st["stack"].append([pre[0], pre[3], pre[2], pre[1]])
+    st["tns"] = round(st["tns"] + delta, 6)
+    return nsh, ncel, pre[0], pre[1]
 
 
 def main():
@@ -114,36 +163,51 @@ def main():
                 st["gain"] = e[2]
         out.append(f"moveby undo: 0 net(s) re-estimated; {len(st['stack'])} more to undo")
     elif f[0] == "moveby":
-        w = want(ep); dbu = 1.0; delta = 0.0; nsh = ncel = 0; old = {}; own = {}
-        g0 = dict(st.setdefault("gain", {}))
-        for l in open(f[1]):
-            x = l.split()
-            if x[0] == "DBU":
-                dbu = float(x[1])
-            elif x[0] == "SHIFT":
-                nsh += 1
-                wx, wy = w.get(("SHIFT", x[1]), (0.0, 0.0))
-                g = (wx * float(x[2]) + wy * float(x[3])) / dbu
-                delta += g
-                st["gain"][x[1]] = st["gain"].get(x[1], 0.0) + g
-                vx, vy = w.get(("WNS", x[1]), (0.0, 0.0))
-                st["wns"] = round(st.get("wns", -0.5) + (vx * float(x[2]) + vy * float(x[3])) / dbu, 6)
-            elif x[0] == "INST" and x[1] in st["pos"]:
-                ncel += 1
-                n = x[1]; old[n] = list(st["pos"][n])
-                nx, ny = float(x[2]) / dbu, float(x[3]) / dbu
-                own.setdefault(n.rsplit("/", 1)[0], []).append((nx - st["pos"][n][0], ny - st["pos"][n][1]))
-                st["pos"][n] = [nx, ny]
-        for p, mv in own.items():
-            wx, wy = w.get(("OWN", p), (0.0, 0.0))
-            g = wx * sum(m[0] for m in mv) / len(mv) + wy * sum(m[1] for m in mv) / len(mv)
-            delta += g
-            st["gain"][p] = st["gain"].get(p, 0.0) + g
-        st["stack"].append([st["tns"], old, g0, wns])
-        t0 = st["tns"]; st["tns"] = round(t0 + delta, 6)
+        nsh, ncel, t0, w0 = moveby(ep, st, open(f[1]).read().splitlines())
         out.append(f"moveby {f[1]}: {nsh} block shift(s) moving 0 instance(s), 0 scale(s) moving 0, {ncel} cell(s) placed; "
                    f"0 net(s) re-wired")
-        out.append(f"  WNS {wns:.4f} -> {st.get('wns', -0.5):.4f}   TNS {t0:.1f} -> {st['tns']:.1f}   violating 100 -> 100")
+        out.append(f"  WNS {w0:.4f} -> {st.get('wns', -0.5):.4f}   TNS {t0:.1f} -> {st['tns']:.1f}   violating 100 -> 100")
+    elif f[0] == "diagnose":
+        prefix = f[1]
+        scopes = f[f.index("-scope") + 1].split(",") if "-scope" in f else ["/"]
+        rows = [r for r in tsv(fixture(ep, "diagnose.tsv")) if r["scope"] in scopes]
+        hd = open(fixture(ep, "diagnose.tsv")).readline().rstrip("\n").split("\t")
+        with open(prefix + ".diagnose.tsv", "w") as fh:
+            fh.write("\t".join(hd) + "\n")
+            for i, r in enumerate(rows):
+                r["rank"] = str(i + 1)
+                fh.write("\t".join(r[c] for c in hd) + "\n")
+        open(prefix + ".diagnose.cells.tsv", "w").write("cell\tscope\tchild\tkind\toff_um\ttarget_x_um\ttarget_y_um\n")
+        t = st["tns"]
+        json.dump({"scope": scopes, "split": {"logic_tns_ns": round(t * 0.1, 3), "placement_tns_ns": round(t * 0.9, 3)}},
+                  open(prefix + ".diagnose.json", "w"))
+        out.append(f"diagnose: 300 failing path(s) through {','.join(scopes)}, TNS {t:.1f} (die: 300, TNS {t:.1f}); "
+                   f"logic 30 path(s) TNS {t * 0.1:.1f}, wires cost {t * 0.9:.1f}; {len(rows)} action(s)")
+    elif f[0] == "screen":
+        prefix = f[1][:-len(".diagnose.tsv")]
+        top = int(f[f.index("-top") + 1]) if "-top" in f else 10
+        res = []
+        for r in tsv(f[1]):
+            rk = int(r["rank"])
+            if rk > top:
+                continue
+            if r["action"] == "split" or not r.get("moves"):
+                res.append([r["rank"], r["scope"], r["child"], r["action"], "-", "-", "-", "-", "-", "0", "0",
+                            f"{r['action']} is not screened"])
+                continue
+            lines = ["DBU 1000"] + r["moves"].split(";")
+            open(f"{prefix}.screen.{rk}.moves", "w").write("\n".join(lines) + "\n")
+            keep = json.loads(json.dumps(st))
+            _, _, t0, w0 = moveby(ep, st, lines)
+            dt, dw = st["tns"] - t0, st.get("wns", -0.5) - w0
+            st.clear(); st.update(keep)
+            res.append([r["rank"], r["scope"], r["child"], r["action"], f"{dw:.4f}", f"{dt:.2f}", "0", "0.800",
+                        r.get("congest_after") or "0.800", "1", "0.1", "-"])
+        with open(prefix + ".screen.tsv", "w") as fh:
+            fh.write("rank\tscope\tchild\taction\td_wns\td_tns\td_violating\tcongest_before\tcongest_after\tcells_moved\tseconds\tskipped\n")
+            for x in res:
+                fh.write("\t".join(x) + "\n")
+        out.append(f"screen: {len(res)} row(s)")
     else:
         out.append(f"ERR unknown command {f[0]}")
     json.dump(st, open(ep + ".fake.json", "w"), indent=1)

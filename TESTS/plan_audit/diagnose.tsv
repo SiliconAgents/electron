@@ -1,0 +1,9 @@
+rank	scope	child	action	fx	fy	shape	score_ns	wns_paths	worst_slack	blame_ns	deficit_ns	detour_um	pairs_ns	congest	glue	stray	coherence	cells	why	moves	congest_after
+1	/	A	move	0.350	0.500	-	40.00	2	-0.5000	60.00	100.00	400	10.00	0.800	0	0	0.900	500	detour+blame	SHIFT A 15000 0	1.300
+2	/	A	move	0.300	0.500	-	30.00	2	-0.5000	60.00	100.00	400	10.00	0.800	0	0	0.900	500	audit+blame	SHIFT A 10000 0	
+3	/	C	move	0.400	0.800	-	20.00	1	-0.4000	40.00	60.00	0	5.00	0.800	0	0	0.800	200	pairs+blame	SHIFT C 10000 0	
+4	/	B	move	0.600	0.500	-	15.00	0	-	30.00	50.00	0	0.00	0.800	0	0	0.700	300	audit+blame	SHIFT B -5000 0	
+5	/	E	split	-	-	-	8.00	0	-	10.00	20.00	0	0.00	0.800	0	0	0.200	100	audit+blame		
+1	B	B1	move	0.250	0.300	-	12.00	0	-	20.00	50.00	0	0.00	0.800	0	0	0.800	100	pairs+blame	SHIFT B/B1 0 6000	
+2	B	*	move	0.600	0.690	-	6.00	0	-	10.00	30.00	0	0.00	0.800	0	0	0.800	3	audit+blame	INST B/o1 69000 60000;INST B/o2 73500 66250;INST B/o3 86125 70000	
+3	B	B2	split	-	-	-	16.00	0	-	80.00	80.00	0	0.00	0.800	0	0	0.200	300	audit+blame		

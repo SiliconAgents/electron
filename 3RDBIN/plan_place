@@ -29,6 +29,25 @@ Level walk -- plan one level of the hierarchy at a time, top down:
                     [--hours H] [--wns_paths 50] [--wns_tol 0.002]
                     [audit's --frac --min_coherence --min_pull --screen --skip]
   plan_place save   <plan dir>            # the levels into <kb>/place_plans.tsv
+
+Loop -- plan from a placement, one electron placement a pass:
+  plan_place start  <plan dir> ... --from <the tile's workarea/place>
+  plan_place loop   <plan dir> [--screen 10] [--per_module 2] [--min_cells 20000]
+                    [--min_share 0.01] [--waves N] [--no_strays] [--min_um 40]
+  plan_place verify <plan dir> --tile <tile> --base_from <the tile's place_opt LSF .out>
+loop diagnoses each module top down on the Photon server (diagnose: every
+engine on one trace of the failing paths, ranked actions per block), screens
+the best --screen rows (each a moveby, timed, its tiles' congestion read,
+undone) and applies the ones that gain TNS -- or WNS without losing TNS --
+without crowding their tiles, each kept only if the die got better with the
+ones before it.  A child with --min_share of the die's placement blame is
+diagnosed in the next wave, against the moved parent.  Nothing is placed
+during the waves.  Then the kept moves become -block_targets lines, the
+changed modules are placed again in one session command (parents first),
+place_stray_cells pulls in the cells left off their nets' route, and the
+server takes the placement as electron made it.  The loop prints start ->
+predicted -> placed; verify --base_from runs only the plan through make
+place place_opt sta and compares it with the tile's own run.
 save is the user's acceptance: the KB holds adopted plans, so run it only
 when the user has accepted the levels.  stop writes the plan files in the
 plan directory and the KB only with --save (stop --save = accept and stop).
@@ -508,24 +527,13 @@ cd {d} && apptainer exec --bind /tech:/tech --bind /proj_pd:/proj_pd --bind /pro
         log(d, f"   {o['charge']:9.1f} ns  {o['kind']:<13} {o['module_path'] or '(top)'}: {o['a']} <-> {o['b']}")
     s["owners"] = owners[:200]
     save(d, s)
-    # the noise: the most-charged module placed again with nothing changed
     mods, paths = structure(s["netlist"], s["top"])
     s["structure"] = {"paths": paths}
-    #<!-- the control: a module that is charged but not huge.  An -only re-place
-    #     of a 2.5M-cell block with nothing changed lost 5% by itself -- it does
-    #     not reproduce the walk -- and the noise measured from it is meaningless. -->
-    #<!-- not a module the load script dissolved (an ungroup line in it): its
-    #     -only is refused, and the session's first try was wasted on it -->
-    gone = set()
-    for m in re.finditer(r"^\s*ungroup\s+-module\s+(\S+)\s+-(inst|cell)\s+(\S+)", loadtxt, re.M):
-        par, kind, x = m.group(1), m.group(2), m.group(3)
-        gone.add(x if kind == "cell" else mods.get(par, {}).get("kids", {}).get(x, ""))
-    target = next((paths.get(o["module_path"]) for o in owners
-                   if paths.get(o["module_path"]) not in (None, s["top"]) and paths.get(o["module_path"]) not in gone
-                   and mods[paths.get(o["module_path"])]["cells"] <= 300000), None)
+    #<!-- no control re-place: a re-place is deterministic (the kit pins the
+    #     hash seed), so a module placed again with nothing changed measures
+    #     nothing, and on a 3M-cell tile it cost a re-place before the first
+    #     real step.  A move is judged on the paths it was meant to fix. -->
     save(d, s)
-    if target:
-        do_try(d, s, ("control", target), mods, paths)
     sess = {"record": "session", "session": s["session"], "design": kb_design(s), "tools": tool_commits(s),
             "cells": mods[s["top"]]["cells"], "predictor": "repeated+size3", "baseline": s["baseline"],
             "timing": {"sdc": s["sdc"], "case": s["case"], "clock_slew": s["clock_slew"], "cell_funcs": s.get("cell_funcs", "")},
@@ -2444,6 +2452,310 @@ def cmd_walk(a):
     return 0
 
 
+# ------------------------------------------------------------------ loop --
+#<!-- loop: one pass of plan mode that pays for ONE electron placement.  The
+#     walk re-placed every wave in the session, twice when a move lost, and
+#     placed the top twice first to prove the placer deterministic: on a
+#     3.28M-cell tile that is an hour before the first wave and ~30 min a
+#     wave, against seconds for everything Photon does.  So here the waves
+#     run on the server alone, from a placement already made (start --from,
+#     or a placed start):
+#       diagnose  one trace of the failing paths through the module's
+#                 blocks, every engine (audit, blame's split and charges,
+#                 detour, pairs, congestion, strays, glue): ranked actions
+#       screen    each of the best --screen rows applied as a moveby, timed,
+#                 its tiles' congestion read, undone
+#       apply     the screened rows that gain TNS (or WNS without losing
+#                 TNS) and do not crowd their tiles, best first, each
+#                 applied for real and kept only if the die got better --
+#                 the next row is judged with it in
+#     and a module's children with --min_share of the scope's placement
+#     blame are diagnosed in the next wave, against the moved parent.
+#     Then the kept moves become block_targets lines, the changed modules
+#     are placed again in one session command, place_stray_cells pulls the
+#     cells left off their nets' route back onto it, and the server takes
+#     the real placement (write_moves -all: every cell where electron put
+#     it, whatever the screens did).  The loop reports start -> predicted
+#     -> placed; make place place_opt sta (verify) is the judge.  No
+#     control, no put-back: a move the real placement does not bear out
+#     shows in the placed number and in the next loop's diagnosis. -->
+def read_tsv(p):
+    p = p if os.path.exists(p) or not os.path.exists(p + ".gz") else p + ".gz"
+    if not os.path.exists(p):
+        return []
+    op = gzip.open(p, "rt") if p.endswith(".gz") else open(p)
+    with op as fh:
+        rows = [l.rstrip("\n").split("\t") for l in fh if l.strip() and not l.startswith("#")]
+    if not rows:
+        return []
+    hd = rows[0]
+    return [dict(zip(hd, r)) for r in rows[1:] if len(r) >= len(hd)]
+
+
+def fnum(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def set_target(f, m, child, fx, fy):
+    """m's line for child set to (fx, fy), its shape column kept"""
+    lines = [l.rstrip("\n") for l in open(f) if l.strip()] if os.path.exists(f) else []
+    out, done = [], False
+    for l in lines:
+        x = l.split("\t")
+        if not l.startswith("#") and len(x) >= 4 and x[0] == m and x[1] == child:
+            x[2], x[3] = f"{fx:.4f}", f"{fy:.4f}"
+            l = "\t".join(x); done = True
+        out.append(l)
+    if not done:
+        out.append(f"{m}\t{child}\t{fx:.4f}\t{fy:.4f}")
+    open(f, "w").write("\n".join(out) + "\n")
+    return next(l for l in out if l.split("\t")[:2] == [m, child])
+
+
+def loop_module(d, a, s, k, n, m, scopes):
+    """one module's diagnose, screen and apply on the server; the moves
+    kept, and the children worth a wave of their own"""
+    prefix = f"{d}/loop/l{k}_w{n}_{safe(m)}"
+    skip = f" -skip {a.skip}" if a.skip else ""
+    sc = ",".join(p or "/" for p in scopes)
+    t0 = time.time()
+    rep = pq(s, f"diagnose {prefix} -scope {sc}{skip} -wns_paths {a.wns_paths} -min_um {a.min_um} -n 5", timeout=3600)
+    if any(l.startswith("ERR") for l in rep):
+        log(d, f"   {m}: diagnose refused: {next(l for l in rep if l.startswith('ERR'))}")
+        return [], {}, {}
+    head = next((l for l in rep if l.startswith("diagnose:")), "")
+    log(d, f"   {m}: {head[10:]} ({time.time() - t0:.0f} s)")
+    rows = read_tsv(prefix + ".diagnose.tsv")
+    split = [r for r in rows if r["action"] == "split"]
+    for r in split[:3]:
+        log(d, f"   {m}: split {r['child']}: coherence {fnum(r['coherence']):.2f}, {fnum(r['blame_ns']):.1f} ns of blame -- "
+               f"torn, a move cannot help; listed, not moved")
+    # each child's blame, once (every row of a block carries it)
+    blame_of = {}
+    for r in rows:
+        blame_of[(r["scope"], r["child"])] = fnum(r["blame_ns"])
+    kept = []
+    if rows and a.screen:
+        t1 = time.time()
+        pq(s, f"screen {prefix}.diagnose.tsv -top {a.screen}", timeout=3600)
+        sc_rows = {int(r["rank"]): r for r in read_tsv(prefix + ".screen.tsv")}
+        by_rank = {int(r["rank"]): r for r in rows}
+        good = []
+        for rk, r in sorted(sc_rows.items()):
+            if r.get("skipped", "-") not in ("-", ""):
+                continue
+            dt, dw = fnum(r["d_tns"]), fnum(r["d_wns"])
+            cb, ca = fnum(r["congest_before"], None), fnum(r["congest_after"], None)
+            crowd = cb is not None and ca is not None and ca > max(cb, 1.0) + a.congest_tol
+            if crowd:
+                log(d, f"   {m}: rank {rk} {by_rank[rk]['action']} {by_rank[rk]['child']}: TNS {dt:+.1f} but its tiles "
+                       f"{cb:.2f} -> {ca:.2f} of their tracks: not taken")
+                continue
+            if dt > 1e-6 or (dw > 1e-6 and dt >= -1e-6):
+                good.append((dt, dw, rk))
+        log(d, f"   {m}: screened {len(sc_rows)} row(s) in {time.time() - t1:.0f} s, {len(good)} gain")
+        took = set()
+        for dt, dw, rk in sorted(good, key=lambda x: (-x[0], -x[1], x[2])):
+            r = by_rank[rk]
+            key = (r["child"], r["action"])
+            if len([x for x in took if x[1] != "cells"]) >= a.per_module and r["action"] != "cells":
+                break
+            if key in took or (r["action"] != "cells" and any(c == r["child"] for c, _ in took)):
+                continue
+            before = now(s)
+            out = pq(s, f"moveby {prefix}.screen.{rk}.moves")
+            after = metrics([l for l in out if "TNS" in l and "->" not in l]) or now(s)
+            better = after["tns"] > before["tns"] + 1e-6 and after["wns"] >= before["wns"] - a.wns_tol or \
+                after["wns"] > before["wns"] + 1e-6 and after["tns"] >= before["tns"] - 1e-6
+            if not better:
+                pq(s, "moveby undo")
+                log(d, f"   {m}: rank {rk} {r['action']} {r['child']}: screened TNS {dt:+.1f} alone, "
+                       f"{after['tns'] - before['tns']:+.1f} with the moves kept before it: undone")
+                continue
+            took.add(key)
+            mv = {"module": m, "scope": r["scope"], "child": r["child"], "action": r["action"], "rank": rk,
+                  "why": r.get("why", ""), "score_ns": fnum(r["score_ns"]), "screened_tns": dt, "screened_wns": dw,
+                  "before": before, "after": after}
+            if r["action"] == "move":
+                mv["line"] = set_target(s["targets"], m, r["child"], fnum(r["fx"]), fnum(r["fy"]))
+            elif r["action"] == "reshape":
+                mv["shape"] = r["shape"]        # a stretch; no -block_targets column takes it yet
+            kept.append(mv)
+            log(d, f"   {m}: kept rank {rk} {r['action']} {r['child']}" +
+                   (f" -> {mv['line'].replace(chr(9), ' ')}" if "line" in mv else f" {r['shape']}" if r["action"] == "reshape" else "") +
+                   f": TNS {before['tns']:.1f} -> {after['tns']:.1f}, WNS {before['wns']:.4f} -> {after['wns']:.4f} ({r.get('why', '')})")
+    sp_ = {}
+    js = prefix + ".diagnose.json"
+    if os.path.exists(js):
+        try:
+            sp_ = json.load(open(js)).get("split", {})
+        except ValueError:
+            sp_ = {}
+    return kept, blame_of, sp_
+
+
+def loop_children(a, m, mods, live, blame_of, total):
+    """m's children worth a wave: their share of the die's placement blame"""
+    bl = {}
+    for (_, ch), v in blame_of.items():
+        bl[ch] = bl.get(ch, 0.0) + v
+    q, sk = [], {}
+    for inst, c in sorted(mods[m]["kids"].items()):
+        if c not in live:
+            continue
+        share = bl.get(inst.lstrip("\\"), bl.get(inst, 0.0)) / total if total else 0.0
+        if not mods[c]["kids"]:
+            sk[c] = "a leaf: no child blocks to arrange"
+        elif mods[c]["cells"] < a.min_cells:
+            sk[c] = f"{mods[c]['cells']:,} cells, under --min_cells {a.min_cells:,}"
+        elif share < a.min_share:
+            sk[c] = f"{share * 100:.1f}% of the placement blame, under --min_share {a.min_share * 100:.1f}%"
+        else:
+            q.append((share, c))
+    return q, sk
+
+
+def loop_replace(d, a, s, mods, changed):
+    """the changed modules placed again (parents first), the strays pulled
+    in, and the server moved to what electron placed"""
+    depth = {}
+    for p, m in s["structure_paths"].items():
+        depth[m] = min(depth.get(m, 99), p.count("/") + (1 if p else 0))
+    order = sorted(changed, key=lambda m: (depth.get(m, 99), m))
+    args = f"--keep_shapes {place_args_for_try(s)} {s.get('place_extra', '')} {spec_opt(s)}"
+    #<!-- each hier_place_all puts $TOP_MODULE back and ends with hier2flat;
+    #     only the last needs the flat copy (place_stray_cells and
+    #     write_moves read it), so the others skip it -->
+    lines = [f"hier_place_all {'-depth 0' if m == s['top'] else '-only ' + m} {args}"
+             + (" --no_flatten" if i < len(order) - 1 else "") for i, m in enumerate(order)]
+    if a.strays:
+        lines.append(f"place_stray_cells -min_um {a.min_um} -report {d}/loop/l{s['loop']['n']}.stray.tsv")
+    tag = f"loop{s['loop']['n']}"
+    pos = log_size(d)
+    te = session_cmd(d, s, lines + [f"write_moves -all -output {d}/loop/{tag}.moves"], tag, timeout=14400)
+    errs = [l for l in log_since(d, pos).splitlines() if "ERR-TST-" in l or "ERR-RD_HR_" in l or "ERR-PL_STRAY" in l]
+    if errs:
+        log(d, f"   refused in the session: {errs[-1][9:]}")
+        return None, te
+    st = [l for l in log_since(d, pos).splitlines() if "PL_STRAY : 005" in l or "PL_STRAY : 009" in l]
+    for l in st[-2:]:
+        log(d, "   " + l[9:].strip())
+    pq(s, f"moveby {d}/loop/{tag}.moves")
+    sz = [l for l in pq(s, "size moved 2") if "now:" in l]
+    return (metrics(sz) or now(s)), te
+
+
+def cmd_loop(a):
+    d = os.path.abspath(a.dir); s = load(d)
+    if s.get("walk"):
+        log(d, "refused: loop plans from a placement (start --from, or a placed start), and this session was "
+               "started --no_place: nothing is placed to diagnose"); return 1
+    if not os.path.exists(s.get("ep", "")):
+        log(d, f"refused: no Photon server ({s.get('ep')} is gone)"); return 1
+    bad = check_session(d, s)
+    if bad:
+        log(d, "refused: " + bad); return 1
+    if not s.get("targets"):
+        log(d, "refused: loop's moves are -block_targets lines, and this session was started without one"); return 1
+    mods, paths = structure(s["netlist"], s["top"])
+    s["structure_paths"] = paths
+    insts, live = inst_paths(paths), reachable(mods, s["top"])
+    os.makedirs(os.path.join(d, "loop"), exist_ok=True)
+    lp = s.setdefault("loop", {"n": 0, "loops": []})
+    lp["n"] += 1; k = lp["n"]
+    save(d, s)
+    shutil.copy(s["targets"], f"{d}/loop/l{k}.targets_before.tsv")
+    t_start = time.time()
+    start = now(s)
+    log(d, f"loop {k}: {s['top']} from WNS {start['wns']:.4f} TNS {start['tns']:.1f} violating {start['violating']:,}; "
+           f"waves on the server only, then one placement")
+    rec = {"loop": k, "start": start, "waves": [], "moves": [], "skipped": {}}
+    queue, done, n = [s["top"]], [], 0
+    total = 0.0
+    while True:
+        left = [m for m in queue if m not in done]
+        wave = [m for m in left if all(p in done for p in live if m in mods[p]["kids"].values())]
+        if not wave or (a.waves and n >= a.waves):
+            if left:
+                log(d, f"   not reached: {', '.join(left)}" + (f" (--waves {a.waves})" if a.waves and n >= a.waves else ""))
+            break
+        tw = time.time()
+        log(d, f"wave {n}: " + ", ".join(f"{m} ({mods[m]['cells']:,} cells)" for m in wave))
+        w0 = now(s)
+        wr = {"wave": n, "modules": wave, "start": w0}
+        for m in wave:
+            kept, blame_of, sp_ = loop_module(d, a, s, k, n, m, insts.get(m, [""]))
+            if not total and sp_:
+                #<!-- a child's share is of the die's placement TNS, as the
+                #     top's diagnose splits it -->
+                total = abs(sp_.get("placement_tns_ns", 0.0))
+                log(d, f"   blame: logic {sp_.get('logic_tns_ns', 0):.1f} (fails with no wire: synthesis's), "
+                       f"placement {sp_.get('placement_tns_ns', 0):.1f}")
+            q, sk = loop_children(a, m, mods, live, blame_of, total)
+            rec["moves"] += kept
+            for share, c in sorted(q, key=lambda x: (-x[0], x[1])):
+                if c not in queue:
+                    queue.append(c)
+                    log(d, f"   queued: {c} ({share * 100:.1f}% of the placement blame)")
+            for c, why in sorted(sk.items()):
+                if c not in rec["skipped"]:
+                    rec["skipped"][c] = why
+                    log(d, f"   not walked: {c}: {why}")
+            done.append(m)
+        wr["end"] = now(s); wr["seconds"] = round(time.time() - tw)
+        rec["waves"].append(wr)
+        log(d, f"   wave {n}: TNS {w0['tns']:.1f} -> {wr['end']['tns']:.1f} on the server ({wr['seconds']} s)")
+        n += 1
+    predicted = now(s)
+    rec["predicted"] = predicted
+    rec["server_s"] = round(time.time() - t_start)
+    changed = sorted({mv["module"] for mv in rec["moves"] if mv["action"] == "move"})
+    log(d, f"loop {k}: {len(rec['moves'])} move(s) kept on the server in {rec['server_s']} s: "
+           f"TNS {start['tns']:.1f} -> {predicted['tns']:.1f}, WNS {start['wns']:.4f} -> {predicted['wns']:.4f} (predicted)")
+    for mv in rec["moves"]:
+        if mv["action"] == "reshape":
+            log(d, f"   note: {mv['module']}/{mv['child']} gains from a stretch {mv['shape']}, which no target column takes yet")
+    if changed or (a.strays and rec["moves"]):
+        log(d, f"placing {', '.join(changed) or 'nothing'} again, parents first" + (", then the stray cells" if a.strays else ""))
+        placed, te = loop_replace(d, a, s, mods, changed)
+        if placed is None:
+            shutil.copy(f"{d}/loop/l{k}.targets_before.tsv", s["targets"])
+            log(d, f"loop {k}: the placement failed; the targets are as they were"); save(d, s); return 1
+        rec["placed"] = placed; rec["electron_s"] = round(te)
+        log(d, f"loop {k}: placed in {te:.0f} s: TNS {start['tns']:.1f} -> {placed['tns']:.1f} "
+               f"(predicted {predicted['tns']:.1f}), WNS {start['wns']:.4f} -> {placed['wns']:.4f} "
+               f"(predicted {predicted['wns']:.4f})")
+    else:
+        rec["placed"] = predicted
+        log(d, f"loop {k}: nothing to place: no move gained on the server")
+    rec["seconds"] = round(time.time() - t_start)
+    s = load(d); s["structure_paths"] = paths
+    s["loop"]["loops"].append(rec)
+    save(d, s)
+    fps = fingerprints(s)
+    recs = []
+    for mv in rec["moves"]:
+        fp = fps.get(mv["module"], {})
+        owner = {x: fp[x] for x in ("fingerprint", "cells", "own_cells", "children", "copies", "depth", "port_bits",
+                                    "pins_per_cell") if x in fp} or {"fingerprint": "m" + "0" * 16, "cells": 0, "depth": 0}
+        recs.append({"record": "trial", "session": s["session"], "trial": f"loop{k}_{safe(mv['module'])}_{mv['rank']}",
+                     "owner_kind": "arrangement", "owner": owner,
+                     "action": {"type": "arrange" if mv["action"] == "move" else mv["action"],
+                                "params": {"source": "loop", "child": mv["child"], "line": mv.get("line", ""),
+                                           "shape": mv.get("shape", ""), "why": mv["why"], "score_ns": mv["score_ns"],
+                                           "screened_tns": mv["screened_tns"], "screened_wns": mv["screened_wns"]}},
+                     "before": mv["before"], "after": mv["after"], "seconds": rec["seconds"], "verdict": "accepted",
+                     "note": "plan_place loop (server; the loop's placement judges)"})
+    if recs:
+        kb_add(s, recs)
+    log(d, f"loop {k}: done in {rec['seconds']} s ({rec['server_s']} s on the server, {rec.get('electron_s', 0)} s placing); "
+           f"make place place_opt sta with the plan's targets judges it (plan_place verify)")
+    return 0
+
+
 # ---------------------------------------------------------------- verify --
 #<!-- verify: the plan judged by the flow, not by the predictor.  A plan's
 #     every decision is Photon's prediction -- ideal repeaters, sizing in a
@@ -2482,6 +2794,9 @@ def photon_line(out):
 
 def predicted(s):
     """what the plan said it would gain: (start TNS, end TNS) of the session"""
+    lp = (s.get("loop") or {}).get("loops")
+    if lp:
+        return lp[0]["start"]["tns"], lp[-1].get("placed", lp[-1]["predicted"])["tns"]
     wp = s.get("walkplan")
     if wp and wp.get("waves"):
         return wp["waves"][0]["start"]["tns"], wp["waves"][-1]["end"]["tns"]
@@ -2541,13 +2856,24 @@ def cmd_verify(a):
     if not s.get("spec_from"):
         log(d, "   note: this plan was started before the spec's source was recorded; its spec is assumed unchanged")
     base_t = os.path.abspath(a.base_targets) if a.base_targets else s.get("targets_from", "")
-    if not base_t or not os.path.isfile(base_t):
+    #<!-- --base_from: the tile's own make place place_opt sta output is the
+    #     base -- the placement the plan started from has been through the
+    #     flow already, and running it again would only repeat it -->
+    base_out = os.path.abspath(a.base_from) if getattr(a, "base_from", "") else ""
+    if base_out:
+        done, ok = verify_jobs_done(base_out)
+        if not (done and ok and photon_line(base_out)):
+            log(d, f"refused: --base_from {base_out} is not a finished run with a Photon summary"); return 1
+    elif not base_t or not os.path.isfile(base_t):
         log(d, "refused: no targets to verify against -- the plan does not record where its targets came from; "
                "give --base_targets <the tile's block targets>"); return 1
     if not s.get("targets") or not os.path.isfile(s["targets"]):
         log(d, "refused: the plan has no block targets"); return 1
     sides = {}
     for side, tgt in (("base", base_t), ("plan", s["targets"])):
+        if side == "base" and base_out:
+            sides["base"] = {"dir": "", "targets": base_t, "make": "(the tile's own run)", "job": "", "out": base_out}
+            continue
         dst = os.path.join(vd, side)
         why = sibling_tile(tile, dst, lambda m: log(d, m))
         if why:
@@ -2573,9 +2899,10 @@ def cmd_verify(a):
     s["verify"] = {"tile": tile, "sides": sides, "base_targets": base_t, "predicted": list(predicted(s))}
     save(d, s)
     for side, v in sides.items():
-        log(d, f"verify {side}: " + (f"LSF job {v['job']}" if v["job"] else "not submitted (--no_submit)") + f"; {v['make']}")
+        log(d, f"verify {side}: " + (f"LSF job {v['job']}" if v["job"] else f"from {v['out']}" if side == "base" and base_out
+                                     else "not submitted (--no_submit)") + f"; {v['make']}")
     if not a.no_submit:
-        log(d, f"verify: two runs of make place place_opt sta (an hour or more each on a large tile); "
+        log(d, f"verify: {'one run' if base_out else 'two runs'} of make place place_opt sta (an hour or more each on a large tile); "
                f"plan_place verify {d} --report when they are done")
     return 0
 
@@ -3184,6 +3511,14 @@ def cmd_status(a):
             print(f"{r['seq']:<4} {r['before']['tns']:11.1f} {r['after']['tns']:11.1f} {r['after']['wns']:9.4f}  {m}  {r['spec_line']}")
         if s.get("stale"):
             print("stale (a parent was redone): " + ", ".join(sorted(s["stale"])))
+    for r in (s.get("loop") or {}).get("loops", []):
+        pl = r.get("placed", r["predicted"])
+        print(f"loop {r['loop']}: TNS {r['start']['tns']:.1f} -> {r['predicted']['tns']:.1f} on the server -> {pl['tns']:.1f} placed; "
+              f"WNS {r['start']['wns']:.4f} -> {pl['wns']:.4f}; {len(r['moves'])} move(s), {len(r['waves'])} wave(s), "
+              f"{r.get('server_s', 0)} s on the server, {r.get('electron_s', 0)} s placing")
+        for mv in r["moves"]:
+            print(f"      {mv['module']}: {mv['action']} {mv['child']}  screened TNS {mv['screened_tns']:+.1f}  "
+                  f"{mv.get('line', mv.get('shape', '')).replace(chr(9), ' ')}  ({mv['why']})")
     wp = s.get("walkplan")
     if wp:
         print("walk:")
@@ -3369,6 +3704,26 @@ def main():
     x.add_argument("--torn", type=int, default=8, help="torn blocks listed a module (default 8)")
     x.add_argument("--dbu", default="", help="DBU per micron, when the plan has no moves file to read it from")
     x.set_defaults(f=cmd_walk)
+    x = sp.add_parser("loop", help="from a placement: waves of diagnose, screen and apply on the Photon server "
+                                   "alone, top down; then the changed modules placed again once, the stray cells "
+                                   "pulled in, and the result timed")
+    x.add_argument("dir")
+    x.add_argument("--screen", type=int, default=10, help="the best N rows of each module's diagnosis screened (default 10)")
+    x.add_argument("--per_module", type=int, default=2, help="block moves kept a module (default 2; stray-cell rows apart)")
+    x.add_argument("--wns_paths", type=int, default=50, help="the worst N endpoints diagnose follows (default 50)")
+    x.add_argument("--wns_tol", type=float, default=0.002,
+                   help="a move that gains TNS may cost WNS this much, ns (default 0.002)")
+    x.add_argument("--congest_tol", type=float, default=0.05,
+                   help="a move may not push its tiles' demand over max(before, 1.0) by more than this (default 0.05)")
+    x.add_argument("--min_cells", type=int, default=20000, help="a smaller child keeps the placer's arrangement (default 20000)")
+    x.add_argument("--min_share", type=float, default=0.01,
+                   help="a child with less of the die's placement blame is not diagnosed (default 0.01)")
+    x.add_argument("--min_um", type=float, default=40.0, help="stray cells: this far off their nets' route (default 40)")
+    x.add_argument("--no_strays", dest="strays", action="store_false",
+                   help="do not run place_stray_cells after the placement")
+    x.add_argument("--waves", type=int, default=0, help="stop after this many waves (default: until no child qualifies)")
+    x.add_argument("--skip", default="", help="startpoint globs diagnose leaves out, comma separated")
+    x.set_defaults(f=cmd_loop)
     x = sp.add_parser("verify", help="the plan and its starting point each through the tile's make place place_opt "
                                      "sta, as sibling tiles on LSF; --report compares them with the prediction")
     x.add_argument("dir")
@@ -3376,6 +3731,8 @@ def main():
     x.add_argument("--report", action="store_true", help="read the two runs and compare them")
     x.add_argument("--no_submit", action="store_true", help="write the sibling tiles and their make lines, submit nothing")
     x.add_argument("--min_gain", type=float, default=0.005, help="a TNS change under it is no real difference (default 0.005)")
+    x.add_argument("--base_from", default="",
+                   help="the tile's own make place place_opt sta output (an LSF .out) as the base: only the plan is run")
     verify_opts(x)
     x.set_defaults(f=cmd_verify)
     x = sp.add_parser("save"); x.add_argument("dir"); x.add_argument("--note", default=""); x.set_defaults(f=cmd_save)
