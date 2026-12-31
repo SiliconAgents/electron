@@ -1178,6 +1178,7 @@ foreach my $c ( qw(parent start end weight start_x start_y end_x end_y) ) {
   unless ( exists $col{$c} ) { print "ERR-TST-HR_PL_ALL : 141 : -block_pairs $file has no column $c: not a blockpairs table\n"; close($fh); return undef; }
 }
 my ($rows, $w) = (0, 0);
+my (%kn, %kw);
 while ( my $l = <$fh> ) {
   chomp($l);
   my @f = split(/\t/, $l);
@@ -1187,9 +1188,15 @@ while ( my $l = <$fh> ) {
   my ($st, $en) = map { my $x = $_; $x =~ s/^\\//; $x =~ s/\s+$//; $x } ( $f[$col{start}], $f[$col{end}] );
   push(@{$HIER_BLOCK_PAIRS{$par}}, [ $st, $en, $f[$col{weight}], @f[$col{start_x}, $col{start_y}, $col{end_x}, $col{end_y}] ]);
   $rows++; $w += $f[$col{weight}];
+  #<!-- kind (Photon's blockpairs -through): regs, a pair of the path's two
+  #     registers' blocks; through, two blocks the path crosses between.  Both
+  #     become the same PAIR/PULL lines; the split is only reported -->
+  my $k = exists $col{kind} && defined $f[$col{kind}] && $f[$col{kind}] ne "" ? $f[$col{kind}] : "regs";
+  $kn{$k}++; $kw{$k} += $f[$col{weight}];
 }
 close($fh);
-printf("INFO-TST-HR_PL_ALL : 142 : -block_pairs: %d block pair(s) of %d parent(s), weight %.1f, from %s\n", $rows, scalar(keys %HIER_BLOCK_PAIRS), $w, $file);
+my $kinds = join(", ", map { sprintf("%d %s weight %.1f", $kn{$_}, $_, $kw{$_}) } sort keys %kn);
+printf("INFO-TST-HR_PL_ALL : 142 : -block_pairs: %d block pair(s) of %d parent(s), weight %.1f (%s), from %s\n", $rows, scalar(keys %HIER_BLOCK_PAIRS), $w, $kinds, $file);
 return $rows;
 }# sub dbfTstgenHierReadBlockPairs
 

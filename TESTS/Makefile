@@ -163,7 +163,8 @@ block_legalize_pairs:
 # same run without it.  block_pairs/vedic.blockpairs.tsv is a blockpairs table
 # in the timing engine's format: a heavy pair between two multipliers on a
 # diagonal of the top's 2 x 2 (V9, V11), a port pulling adder A3 to the top
-# right, a row inside one block (skipped), and V9's own logic pulling its V5
+# right, a row inside one block (skipped; kind "through", so INFO 142 splits
+# the weight by kind), and V9's own logic pulling its V5
 # (vedic_8x8, four instances: only V9's path has a row).  Fails unless the
 # table is read, each module's legalizer gets its lines, V9 and V11 end up
 # side by side (centres 40 um or less apart; 88 without the table), nothing
@@ -175,7 +176,7 @@ nangate_block_pairs:
 	egrep -v "\(\*" rtls/vedic/vedic.vg > workarea/block_pairs/vedic_filter.vg
 	$(call BPH,nopairs)
 	$(call BPH,pairs)
-	$(call BPH_EXPECT,pairs,INFO-TST-HR_PL_ALL : 142 : -block_pairs: 4 block pair(s) of 2 parent(s), weight 67.0)
+	$(call BPH_EXPECT,pairs,INFO-TST-HR_PL_ALL : 142 : -block_pairs: 4 block pair(s) of 2 parent(s)$(COMMA) weight 67.0 (3 regs weight 58.0$(COMMA) 1 through weight 9.0))
 	$(call BPH_EXPECT,pairs,blocks of vedic_16x16 legalized: .* 0 overlap(s).*timing: 1 pair(s), 1 pull(s))
 	$(call BPH_EXPECT,pairs,blocks of vedic_8x8 legalized: .*timing: 0 pair(s), 1 pull(s))
 	$(call BPH_EXPECT,pairs,HR_PL_ALL : 016 : 11 module(s) placed)
@@ -464,11 +465,14 @@ nangate_plan_walk:
 # strays in and moves the server to the result.  The stand-in session's k-th
 # -block_pairs placement moves what line k of blocks_shifts.tsv says: pass 1
 # A 10 um right (+10: -1000 -> -990), pass 2 back 5 um (-990 -> -995): no
-# better, so it stops after pass 2 and names pass 1's table.  A --no_place
-# session is refused.
+# better, so it stops after pass 2 and names pass 1's table.  Pass 2 places
+# with its own table blended with pass 1's (--blend 0.5: A-B 20 + 10).  A --no_place
+# session is refused.  --through asks for blockpairs -through: the server's
+# summary is logged, and the blend keeps a through row apart from the regs
+# row of the same two blocks (A-B regs 20 + 10, through 8 + 4).
 PB = workarea/plan_blocks
 PB_RUN = python3 plan_audit/fake_session.py $(CURDIR)/$(1) $(CURDIR)/plan_audit > $(1)/fake_session.log 2>&1 & fs=$$! ; \
-	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) blocks $(1) --passes 3 > $(1)/blocks.out 2>&1 ; rc=$$? ; \
+	PATH=$(CURDIR)/plan_audit/bin:$$PATH python3 $(PLAN_PLACE) blocks $(1) --passes 3 $(2) > $(1)/blocks.out 2>&1 ; rc=$$? ; \
 	kill $$fs 2>/dev/null
 PB_EXPECT = grep -qF -- "$(2)" $(1)/plan.log || { echo "nangate_plan_blocks: expected \"$(2)\" in $(1)/plan.log"; cat $(1)/plan.log; exit 1; }
 nangate_plan_blocks:
@@ -483,7 +487,9 @@ nangate_plan_blocks:
 	$(call PB_EXPECT,$(PB),HR_PL_ALL : 142 : -block_pairs: 2 block pair(s))
 	$(call PB_EXPECT,$(PB),TNS -1000.0 -> -990.0 (+1.0%))
 	$(call PB_EXPECT,$(PB),PL_STRAY : 009 : 2 cell(s) moved)
-	$(call PB_EXPECT,$(PB),blocks 2: from WNS -0.5000 TNS -990.0)
+	$(call PB_EXPECT,$(PB),blocks 2: from WNS -0.5000 TNS -990.0 violating 100; blockpairs 2 row(s) in 0 s$(COMMA) blended with the passes before (x0.5))
+	grep -q "^hier_place_all .*-block_pairs $(CURDIR)/$(PB)/blocks/b2.blend.tsv" $(PB)/step_blocks2_*.tcl || { echo "nangate_plan_blocks: pass 2 not placed with the blended table"; cat $(PB)/step_blocks2_*.tcl; exit 1; }
+	grep -qP "^\(top\)\tA\tB\t10\t30.0\t" $(PB)/blocks/b2.blend.tsv || { echo "nangate_plan_blocks: A-B not 20 + 0.5 x 20 in the blend"; cat $(PB)/blocks/b2.blend.tsv; exit 1; }
 	$(call PB_EXPECT,$(PB),TNS -990.0 -> -995.0 (-0.5%))
 	$(call PB_EXPECT,$(PB),blocks 2: no better than its start -- stopping)
 	$(call PB_EXPECT,$(PB),blocks: best pass 1$(COMMA) TNS -990.0; make place takes its table: -block_pairs $(CURDIR)/$(PB)/blocks/b1.blockpairs.tsv)
@@ -493,6 +499,11 @@ nangate_plan_blocks:
 	! grep -q -- "--slice_blocks\|-only\|-depth" $(PB)/step_blocks1_*.tcl || { echo "nangate_plan_blocks: --slice_blocks kept, or not the whole hierarchy"; cat $(PB)/step_blocks1_*.tcl; exit 1; }
 	grep -q "^place_stray_cells -min_um 40.0 " $(PB)/step_blocks1_*.tcl && grep -q "^write_moves -all " $(PB)/step_blocks1_*.tcl || { echo "nangate_plan_blocks: no strays or no write_moves -all"; exit 1; }
 	$(call PW_TNS,$(PB),-995.0)
+	$(call PW_SETUP,$(PB)_thru,false)
+	printf 'SHIFT A 10000 0\nSHIFT A -5000 0\n' > $(PB)_thru/blocks_shifts.tsv
+	$(call PB_RUN,$(PB)_thru,--through) ; test $$rc = 0 || { echo "nangate_plan_blocks: blocks --through failed"; cat $(PB)_thru/blocks.out; exit 1; }
+	$(call PB_EXPECT,$(PB)_thru,blocks 1: blockpairs: 2 regs row(s)$(COMMA) 1 through row(s) of 1 parent(s)$(COMMA) weight 30.0 regs / 8.0 through)
+	grep -qP "^\(top\)\tA\tB\t10\t30.0\t.*\tregs$$" $(PB)_thru/blocks/b2.blend.tsv && grep -qP "^\(top\)\tA\tB\t4\t12.0\t.*\tthrough$$" $(PB)_thru/blocks/b2.blend.tsv || { echo "nangate_plan_blocks: --through blend did not keep regs and through apart"; cat $(PB)_thru/blocks/b2.blend.tsv; exit 1; }
 	@echo "nangate_plan_blocks: all expected results"
 
 PL = workarea/plan_loop

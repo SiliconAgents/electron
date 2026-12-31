@@ -2659,6 +2659,44 @@ def loop_replace(d, a, s, mods, changed):
 #     Photon's TNS right after placement (cells sized, no repeaters); it
 #     stops at the first pass that does not improve it, and names the best
 #     pass's table -- what make place takes (-block_pairs). -->
+#<!-- blocks --blend: a pass's table is its own blockpairs plus <blend> times the
+#     blend of the passes before it, row by (parent, start, end); the pull
+#     points weight-averaged.  A table timed on one placement alone pulls the
+#     blocks toward where their partners were in it; the next pass moves them,
+#     and its table pulls the other way (tsc: pass 1 +22% TNS, pass 2 -5%). -->
+BP_COLS = ["parent", "start", "end", "pairs", "weight", "worst_nowire", "sum_nowire", "worst_slack",
+           "sum_slack", "mean_um", "max_um", "start_x", "start_y", "end_x", "end_y"]
+
+
+def blend_blockpairs(prev, new, blend, out):
+    def rd(path):
+        rows = {}
+        with open(path) as f:
+            h = f.readline().rstrip("\n").split("\t")
+            for l in f:
+                r = dict(zip(h, l.rstrip("\n").split("\t")))
+                if all(c in r for c in BP_COLS):
+                    rows[(r["parent"], r["start"], r["end"], r.get("kind") or "regs")] = r
+        return rows
+    a, b = (rd(prev) if prev else {}), rd(new)
+    keys = list(b) + [k for k in a if k not in b]
+    with open(out, "w") as f:
+        f.write("\t".join(BP_COLS + ["kind"]) + "\n")
+        for k in keys:
+            rn, ro = b.get(k), a.get(k)
+            wn = float(rn["weight"]) if rn else 0.0
+            wo = blend * float(ro["weight"]) if ro else 0.0
+            w = wn + wo
+            if w <= 0:
+                continue
+            base = dict(rn or ro)
+            base["weight"] = f"{w:.1f}"
+            for c in ("start_x", "start_y", "end_x", "end_y"):
+                base[c] = f"{((float(rn[c]) * wn if rn else 0.0) + (float(ro[c]) * wo if ro else 0.0)) / w:.2f}"
+            f.write("\t".join([base[c] for c in BP_COLS] + [k[3]]) + "\n")
+    return len(keys)
+
+
 def cmd_blocks(a):
     d = os.path.abspath(a.dir); s = load(d)
     if s.get("walk"):
@@ -2681,17 +2719,30 @@ def cmd_blocks(a):
         t0 = time.time()
         start = now(s)
         bp = f"{d}/blocks/b{k}.blockpairs.tsv"
-        pq(s, f"blockpairs {bp} 0 depth {a.depth}", timeout=3600)
+        rep = pq(s, f"blockpairs {bp} 0 depth {a.depth}" + (" -through" if a.through else ""), timeout=3600)
+        if a.through and any(l.startswith("ERR") for l in rep):
+            log(d, f"blocks {k}: the server refused -through (a Photon without blockpairs -through?): "
+                   f"{next(l for l in rep if l.startswith('ERR'))}"); return 1
+        for l in rep:
+            if a.through and l.startswith("blockpairs:"):
+                log(d, f"blocks {k}: {l}")
         if not os.path.exists(bp) and os.path.exists(bp + ".gz"):
             with gzip.open(bp + ".gz", "rt") as fi, open(bp, "w") as fo:
                 shutil.copyfileobj(fi, fo)
         if not os.path.exists(bp):
             log(d, f"blocks {k}: the server wrote no blockpairs table ({bp})"); return 1
         rows = sum(1 for _ in open(bp)) - 1
+        prev = bl.get("table", "")
+        if a.blend > 0 and prev and os.path.exists(prev):
+            use = f"{d}/blocks/b{k}.blend.tsv"
+            blend_blockpairs(prev, bp, a.blend, use)
+        else:
+            use = bp
+        bl["table"] = use
         ts = time.time() - t0
         log(d, f"blocks {k}: from WNS {start['wns']:.4f} TNS {start['tns']:.1f} violating {start['violating']:,}; "
-               f"blockpairs {rows:,} row(s) in {ts:.0f} s")
-        lines = [" ".join(f"hier_place_all --keep_shapes {args} -block_pairs {bp} {s.get('place_extra', '')} {spec_opt(s)}".split())]
+               f"blockpairs {rows:,} row(s) in {ts:.0f} s" + (f", blended with the passes before (x{a.blend:g})" if use != bp else ""))
+        lines = [" ".join(f"hier_place_all --keep_shapes {args} -block_pairs {use} {s.get('place_extra', '')} {spec_opt(s)}".split())]
         if not a.no_strays:
             lines.append(f"place_stray_cells -min_um {a.min_um} -report {d}/blocks/b{k}.stray.tsv")
         pos = log_size(d)
@@ -2706,7 +2757,7 @@ def cmd_blocks(a):
         pq(s, f"moveby {d}/blocks/b{k}.moves")
         sz = [l for l in pq(s, "size moved 2") if "now:" in l]
         after = metrics(sz) or now(s)
-        rec = {"pass": k, "start": start, "placed": after, "blockpairs": bp,
+        rec = {"pass": k, "start": start, "placed": after, "blockpairs": use,
                "server_s": round(ts, 1), "electron_s": round(te or 0, 1), "seconds": round(time.time() - t0, 1)}
         bl["passes"].append(rec); save(d, s)
         gain = after["tns"] - start["tns"]
@@ -2714,7 +2765,7 @@ def cmd_blocks(a):
                f"TNS {start['tns']:.1f} -> {after['tns']:.1f} ({100 * gain / abs(start['tns']) if start['tns'] else 0:+.1f}%)  "
                f"violating {start['violating']:,} -> {after['violating']:,}; {time.time() - t0:.0f} s in all")
         if best is None or after["tns"] > best[1]["tns"]:
-            best = (k, after, bp)
+            best = (k, after, use)
         if gain <= 0:
             log(d, f"blocks {k}: no better than its start -- stopping")
             break
@@ -3783,6 +3834,11 @@ def main():
                       "the hierarchy placed again with -block_pairs, timed; pass after pass while TNS improves")
     x.add_argument("dir"); x.add_argument("--passes", type=int, default=3)
     x.add_argument("--depth", type=int, default=8, help="blockpairs' hierarchy depth")
+    x.add_argument("--blend", type=float, default=0.5,
+                   help="each pass's table plus this times the passes before (0: the pass's own table alone)")
+    x.add_argument("--through", action="store_true",
+                   help="blockpairs -through: also the pairs of blocks a failing path crosses between, not only "
+                        "its two registers' blocks (a Photon that has it)")
     x.add_argument("--min_um", type=float, default=40.0); x.add_argument("--no_strays", action="store_true")
     x.set_defaults(f=cmd_blocks)
     x = sp.add_parser("loop", help="from a placement: waves of diagnose, screen and apply on the Photon server "

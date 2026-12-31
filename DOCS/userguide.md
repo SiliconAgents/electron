@@ -347,6 +347,15 @@ without `-block_pairs`, are laid out as before, byte for byte. The pulls'
 points come from the placement the table was timed on: re-time after a large
 change.
 
+`blockpairs -through` (a Photon that has it) adds the pairs a path *crosses*
+between, not only its two registers' blocks: under the deepest module holding
+every logic cell of the path, each hop from one child to another is charged
+its share of the path's wire delay. A path that starts and ends in block A
+but runs through block B on the way -- a decode across the die and back -- is
+invisible to the register pairs (A to A) and is an A-B row here. Such rows
+carry `kind` = `through` (the others `regs`); `-block_pairs` treats both
+alike and INFO 142 reports the weight of each kind.
+
 ---
 
 ## 7. Synthesis — flat and hierarchical
@@ -871,7 +880,7 @@ it better — `verify`.
 pass after pass, from a placement:
 
 ```
-plan_place blocks <plan_dir> [--passes 3] [--depth 8] [--min_um 40] [--no_strays]
+plan_place blocks <plan_dir> [--passes 3] [--depth 8] [--blend 0.5] [--through] [--min_um 40] [--no_strays]
 ```
 
 Each pass asks the server for `blockpairs` (timed on the placement as it
@@ -883,6 +892,15 @@ sized). Judged on Photon's TNS right after placement; it stops at the first
 pass that does not improve it and names the best pass's table, which `make
 place` takes as `-block_pairs`. The session and server are left at the last
 pass, not the best.
+
+`--blend` (default 0.5) gives each pass its own table plus that fraction of
+the table the pass before used. A pass fixes the pairs it is shown, and the
+next table, timed on the result, no longer lists them; on its own that table
+lets them drift apart again and the passes swing (a 540k-cell tile: +22%, then
+-4.9%). Blended, the fixed pairs keep part of their weight (+8.8% and +3.1%
+after it). `--blend 0` is the pass's own table alone. `--through` asks for
+`blockpairs -through` (above); rows are blended by kind, so a through row and
+a regs row of the same two blocks stay two rows.
 
 **`plan_place loop`** — the fast pass: plan from a placement, and pay for one
 electron placement a pass:

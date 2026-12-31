@@ -169,11 +169,18 @@ def main():
         out.append(f"  WNS {w0:.4f} -> {st.get('wns', -0.5):.4f}   TNS {t0:.1f} -> {st['tns']:.1f}   violating 100 -> 100")
     elif f[0] == "blockpairs":
         #<!-- a table in Photon's columns: two of top_m's children, and one
-        #     child pulled by the top's own logic -->
-        open(f[1], "w").write("parent\tstart\tend\tpairs\tweight\tworst_nowire\tsum_nowire\tworst_slack\tsum_slack\tmean_um\tmax_um\tstart_x\tstart_y\tend_x\tend_y\n"
-                              "(top)\tA\tB\t10\t20.0\t0.1\t1.0\t-0.3\t-5.0\t40.0\t60.0\t10.0\t10.0\t50.0\t10.0\n"
-                              "(top)\tC\t*\t5\t10.0\t0.1\t1.0\t-0.2\t-2.0\t20.0\t30.0\t30.0\t40.0\t25.0\t25.0\n")
+        #     child pulled by the top's own logic;
+        #     -through adds Photon's kind column and one through row, A-B
+        #     again, so a blend must keep the two kinds apart -->
+        th = "-through" in f
+        k = lambda x: ("\t" + x if th else "")
+        open(f[1], "w").write("parent\tstart\tend\tpairs\tweight\tworst_nowire\tsum_nowire\tworst_slack\tsum_slack\tmean_um\tmax_um\tstart_x\tstart_y\tend_x\tend_y" + k("kind") + "\n"
+                              "(top)\tA\tB\t10\t20.0\t0.1\t1.0\t-0.3\t-5.0\t40.0\t60.0\t10.0\t10.0\t50.0\t10.0" + k("regs") + "\n"
+                              "(top)\tC\t*\t5\t10.0\t0.1\t1.0\t-0.2\t-2.0\t20.0\t30.0\t30.0\t40.0\t25.0\t25.0" + k("regs") + "\n" +
+                              ("(top)\tA\tB\t4\t8.0\t0.1\t1.0\t-0.3\t-2.0\t70.0\t90.0\t12.0\t12.0\t48.0\t12.0\tthrough\n" if th else ""))
         out.append(f"regpairs: 100 endpoint(s) with slack worse than 0.0 ns reach 40 start pin(s); 2 pair(s) of groups -- {f[1]}")
+        if th:
+            out.append("blockpairs: 2 regs row(s), 1 through row(s) of 1 parent(s), weight 30.0 regs / 8.0 through, from 100 failing endpoint(s) (1 ms)")
     elif f[0] == "diagnose":
         prefix = f[1]
         scopes = f[f.index("-scope") + 1].split(",") if "-scope" in f else ["/"]
